@@ -2,19 +2,18 @@ package dev.cajeta.ml.kernels.pattern;
 
 /**
  * The one reduction shape every form of {@link Reduce} follows, so a result has the same bits
- * on every device (kernel-patterns spec 5.1.1). A segment splits into `chunks(segLen)` chunks of
- * `ceil(segLen / chunks)` elements. In a chunk, lane `l` of 32 joins elements `l, l + 32, ...`
- * in order from the identity; lanes join as `l` with `l + m` for `m` = 16, 8, 4, 2, 1; chunks
- * join in order from the identity.
+ * on every device (kernel-patterns spec 5.1.1). A segment splits into `chunks(len)` chunks of
+ * `ceil(len / chunks)` elements. In a chunk, lane `l` of 32 joins elements `l, l + 32, ...`
+ * in order from the identity; lanes join as `l` with `l + m` for `m` = 16, 8, 4, 2, 1. The
+ * chunk partials of a segment are reduced again the same way until one is left.
  */
 public final class ReduceShape {
     public ReduceShape() { return; }
 
-    /** Chunks a segment of `segLen` elements: one per 4096 elements, 1 to 64. */
-    public static uint32 chunks(int64 segLen) {
-        int64 c = (segLen + 4095L) / 4096L;
+    /** Chunks a segment of `len` elements: one per 128 elements, at least 1. */
+    public static uint32 chunks(int64 len) {
+        int64 c = (len + 127L) / 128L;
         if (c < 1L) { c = 1L; }
-        if (c > 64L) { c = 64L; }
         return (uint32) c;
     }
 }

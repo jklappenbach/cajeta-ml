@@ -53,37 +53,55 @@ public class PatternReduceTest {
         return 0.0f;
     }
 
+    /** One chunk of the fixed shape: `vals[from .. end)` by 32 lanes and the lane tree, squaring first when `sq`. */
+    static float32 chunk(float32[] vals, int64 from, int64 end, int32 op, boolean sq) {
+        float32[] lane = heap float32[32];
+        int32 l = 0;
+        while (l < 32) { lane[l] = PatternReduceTest.identity(op); l = l + 1; }
+        int64 i = from;
+        while (i < end) {
+            float32 v = vals[(int32) i];
+            if (sq) { v = v * v; }
+            int32 k = (int32) ((i - from) % 32L);
+            lane[k] = PatternReduceTest.join(op, lane[k], v);
+            i = i + 1L;
+        }
+        int32 m = 16;
+        while (m > 0) {
+            l = 0;
+            while (l < m) { lane[l] = PatternReduceTest.join(op, lane[l], lane[l + m]); l = l + 1; }
+            m = m / 2;
+        }
+        return lane[0];
+    }
+
     /** The fixed shape of {@link ReduceShape} on the host, for one segment at `base`. */
     static float32 model(float32[] src, int64 base, int64 segLen, int32 op) {
-        int64 chunks = (int64) ReduceShape.chunks(segLen);
-        int64 per = (segLen + chunks - 1L) / chunks;
-        float32 total = PatternReduceTest.identity(op);
-        float32[] lane = heap float32[32];
-        int64 c = 0L;
-        while (c < chunks) {
-            int64 start = c * per;
-            int64 end = start + per;
-            if (end > segLen) { end = segLen; }
-            int32 l = 0;
-            while (l < 32) { lane[l] = PatternReduceTest.identity(op); l = l + 1; }
-            int64 i = start;
-            while (i < end) {
-                float32 v = src[(int32) (base + i)];
-                if (op == HandReduce.SUMSQ) { v = v * v; }
-                int32 k = (int32) ((i - start) % 32L);
-                lane[k] = PatternReduceTest.join(op, lane[k], v);
-                i = i + 1L;
+        int32 jop = op;
+        if (jop == HandReduce.SUMSQ) { jop = HandReduce.SUM; }
+        float32[] cur = heap float32[segLen];
+        int64 i = 0L;
+        while (i < segLen) { cur[(int32) i] = src[(int32) (base + i)]; i = i + 1L; }
+        int64 len = segLen;
+        boolean first = true;
+        while (first || len > 1L) {
+            int64 chunks = (int64) ReduceShape.chunks(len);
+            int64 per = (len + chunks - 1L) / chunks;
+            float32[] next = heap float32[chunks];
+            int64 c = 0L;
+            while (c < chunks) {
+                int64 end = c * per + per;
+                if (end > len) { end = len; }
+                int32 lop = jop;
+                if (first) { lop = op; }
+                next[(int32) c] = PatternReduceTest.chunk(cur, c * per, end, lop, first && op == HandReduce.SUMSQ);
+                c = c + 1L;
             }
-            int32 m = 16;
-            while (m > 0) {
-                l = 0;
-                while (l < m) { lane[l] = PatternReduceTest.join(op, lane[l], lane[l + m]); l = l + 1; }
-                m = m / 2;
-            }
-            total = PatternReduceTest.join(op, total, lane[0]);
-            c = c + 1L;
+            cur #= next;
+            len = chunks;
+            first = false;
         }
-        return total;
+        return cur[0];
     }
 
     static boolean sameBits(float32 a, float32 b) { return Cajeta.f32ToBits(a) == Cajeta.f32ToBits(b); }
