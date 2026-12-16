@@ -1,0 +1,88 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.Elementwise;
+import dev.cajeta.ml.kernels.pattern.Map;
+import dev.cajeta.ml.kernels.pattern.Raw;
+import dev.cajeta.ml.kernels.pattern.RawPlan;
+import dev.cajeta.ml.kernels.pattern.RawUnary;
+import dev.cajeta.ml.kernels.pattern.Rows;
+import dev.cajeta.ml.kernels.pattern.UnaryPlan;
+import dev.cajeta.ml.kernels.pattern.piece.Scale;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 2.1.4: a raw kernel behind the same prepare and run; no form where it has no device code. */
+public class PatternRawTest {
+    public PatternRawTest() { return; }
+
+    /** Runs `p` as application code would, knowing only the plan interface, and checks it against the hand kernel. */
+    static void runAndCheck(String what, UnaryPlan<float32> p) {
+        KernelBuffer<float32> x #= PatternMapTest.input();
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) PatternMapTest.N);
+        KernelStream s #= KernelStream.current();
+        p.run(s, out, x, PatternMapTest.N, 2.5f);
+        PatternMapTest.same(what, out, x, Elementwise.SCALE, 2.5f);
+    }
+
+    @Test
+    public void aRawKernelAndAPatternRunThroughTheSamePlanInterface() {
+        int64[] m #= ValueCheck.mark();
+        Map<Scale, Rows, float32> pattern = heap Map<Scale, Rows, float32>();
+        RawUnary<float32> raw = heap RawUnary<float32>(Elementwise.UNARY_F32, Elementwise.SCALE);
+        UnaryPlan<float32> a #= pattern.prepare();
+        UnaryPlan<float32> b #= raw.prepare();
+        PatternRawTest.runAndCheck("pattern", a);
+        PatternRawTest.runAndCheck("raw", b);
+        String k #= b.kernel();
+        Assert.isTrue(k.contains("unary"));
+        Assert.isTrue(!b.virtualWave());
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void prepareReportsNoFormWhereTheKernelHasNoDeviceCode() {
+        String none = "NoSuchKernel_kernel_patterns_2_1_4";
+        Assert.isTrue(!Raw.serves(none));
+        boolean threw = false;
+        try {
+            RawPlan p #= Raw.prepare(none);
+        } catch (XpuLaunchException e) {
+            threw = true;
+            Assert.isTrue(e.getMessage().contains(none));
+            Assert.isTrue(e.getMessage().contains("no form"));
+        }
+        Assert.isTrue(threw);
+    }
+
+    @Test
+    public void aDeviceOnlyKernelIsServedExactlyWhereItIsUsable() {
+        String k = "BlockGemmCoopTile_dev_cajeta_ml_kernels_quant_Q4kBlock_128_128_64_32_64_coopTile";
+        boolean usable = Device.kernelUsable(k);
+        Assert.isTrue(Raw.serves(k) == usable);
+        boolean threw = false;
+        try {
+            RawPlan p #= Raw.prepare(k);
+            String got #= p.kernel();
+            Assert.isTrue(got.equals(k));
+        } catch (XpuLaunchException e) {
+            threw = true;
+        }
+        Assert.isTrue(threw == !usable);
+    }
+
+    @Test
+    public void aRawOperationRefusesAtPrepareNotAtRun() {
+        RawUnary<float32> raw = heap RawUnary<float32>("NoSuchKernel_kernel_patterns_2_1_4", Elementwise.SCALE);
+        boolean threw = false;
+        try {
+            UnaryPlan<float32> p #= raw.prepare();
+        } catch (XpuLaunchException e) {
+            threw = true;
+        }
+        Assert.isTrue(threw);
+    }
+}

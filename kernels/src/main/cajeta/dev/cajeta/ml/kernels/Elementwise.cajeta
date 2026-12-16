@@ -20,6 +20,8 @@ public final class Elementwise {
     public static final int32 POW = 4;
     public static final int32 RECIP = 5;
     public static final int32 SCALE = 6;
+    /** The registered name of the float32 map kernel. */
+    public static final String UNARY_F32 = "unary_float32";
 
     @Device
     static float32 of(int32 kind, float32 x, float32 c) {
@@ -50,10 +52,15 @@ public final class Elementwise {
         if (i < n) { out[i] = (E) Elementwise.of(kind, (float32) x[i], c); }
     }
 
+    /** `out[i]` = the map `kind` of `x[i]` with scalar `c`; queued on `s`. */
+    public static void mapOn<E>(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, int64 n, int32 kind, float32 c) {
+        uint32 un = (uint32) n;
+        unary.launch(s, grid: [(un + 255) / 256], block: [256])(out, x, un, kind, c);
+    }
+
     /** `out[i]` = the map `kind` of `x[i]` with scalar `c`; queued on the current stream. */
     public static void map<E>(KernelBuffer<E> out, KernelBuffer<E> x, int64 n, int32 kind, float32 c) {
-        uint32 un = (uint32) n;
         KernelStream s #= KernelStream.current();
-        unary.launch(s, grid: [(un + 255) / 256], block: [256])(out, x, un, kind, c);
+        Elementwise.mapOn<E>(s, out, x, n, kind, c);
     }
 }
