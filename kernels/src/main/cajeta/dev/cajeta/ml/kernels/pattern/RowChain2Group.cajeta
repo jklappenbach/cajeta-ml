@@ -1,0 +1,69 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.Barrier;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Shared;
+import cajeta.xpu.Workgroup;
+
+/**
+ * Two-stage row chain, GPU workgroup form for a row of any length: 256 lanes own a row, stride
+ * it once per stage and once to write, and join in shared memory as `l` with `l + m` for
+ * m = 128 to 1.
+ */
+public final class RowChain2Group<S1, S2, F, V, E> {
+    public RowChain2Group() { return; }
+
+    @Kernel(targets = {"gpu"})
+    public static void group(KernelBuffer<E> out, KernelBuffer<E> x, uint32 cols, float32 c) {
+        Shared<float32> part = shared float32[256];
+        uint32 lane = KernelThread.x();
+        uint32 base = Workgroup.x() * cols;
+        float32 acc = S1.identity();
+        uint32 i = lane;
+        while (i < cols) {
+            acc = S1.combine(acc, S1.lift(V.load<E>(x, (int64) (base + i)), (int64) i));
+            i = i + 256;
+        }
+        part[lane] = acc;
+        Barrier.workgroup();
+        uint32 m = 128;
+        while (m > 0) {
+            if (lane < m) { part[lane] = S1.combine(part[lane], part[lane + m]); }
+            Barrier.workgroup();
+            m = m / 2;
+        }
+        float32 a = part[0];
+        Barrier.workgroup();
+        acc = S2.identity();
+        i = lane;
+        while (i < cols) {
+            acc = S2.combine(acc, S2.lift(V.load<E>(x, (int64) (base + i)), a));
+            i = i + 256;
+        }
+        part[lane] = acc;
+        Barrier.workgroup();
+        m = 128;
+        while (m > 0) {
+            if (lane < m) { part[lane] = S2.combine(part[lane], part[lane + m]); }
+            Barrier.workgroup();
+            m = m / 2;
+        }
+        float32 p = F.scale(a, part[0], cols, c);
+        uint32 j = lane;
+        while (j < cols) {
+            float32 v = V.load<E>(x, (int64) (base + j));
+            out[base + j] = (E) F.apply(v, S2.lift(v, a), a, p);
+            j = j + 256;
+        }
+    }
+
+    public #String kernel() { return "" + group.registeredName(); }
+
+    /** `rows` rows of `cols`; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, uint32 rows, uint32 cols, float32 c) {
+        group.launch(s, grid: [rows], block: [256])(out, x, cols, c);
+    }
+}

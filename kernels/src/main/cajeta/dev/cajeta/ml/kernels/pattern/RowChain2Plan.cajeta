@@ -1,0 +1,48 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+
+/** A prepared {@link RowChain2}: the forms this device has; the row length picks between the GPU forms. */
+public final class RowChain2Plan<S1, S2, F, V, O, E> implements RowsPlan<E> {
+    RowChain2Rows<S1, S2, F, V, O, E> rows;
+    RowChain2Wave<S1, S2, F, V, E, 32> wave;
+    RowChain2Held<S1, S2, F, V, E> held;
+    RowChain2Group<S1, S2, F, V, E> group;
+    boolean byRows;
+
+    public RowChain2Plan() {
+        this.rows #= heap RowChain2Rows<S1, S2, F, V, O, E>();
+        this.wave #= heap RowChain2Wave<S1, S2, F, V, E, 32>();
+        this.held #= heap RowChain2Held<S1, S2, F, V, E>();
+        this.group #= heap RowChain2Group<S1, S2, F, V, E>();
+        String rk #= this.rows.kernel();
+        this.byRows = Raw.serves(rk);
+        if (!this.byRows) {
+            String gk #= this.group.kernel();
+            RawPlan check #= Raw.prepare(gk);
+        }
+    }
+
+    public #String kernel() { return this.kernelFor(1000000L); }
+
+    /** The kernel that serves rows of `cols` here. */
+    public #String kernelFor(int64 cols) {
+        if (this.byRows) { return this.rows.kernel(); }
+        if (cols <= this.wave.maxCols()) { return this.wave.kernel(); }
+        if (cols <= this.held.maxCols()) { return this.held.kernel(); }
+        return this.group.kernel();
+    }
+
+    public boolean virtualWave() { return false; }
+
+    public int64 selections() { return 1L; }
+
+    public void run(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, int64 rows, int64 cols, float32 c) {
+        if (this.byRows) { this.rows.runOn(s, out, x, (uint32) rows, (uint32) cols, c); }
+        else if (cols <= this.wave.maxCols()) { this.wave.runOn(s, out, x, (uint32) rows, (uint32) cols, c); }
+        else if (cols <= this.held.maxCols()) { this.held.runOn(s, out, x, (uint32) rows, (uint32) cols, c); }
+        else { this.group.runOn(s, out, x, (uint32) rows, (uint32) cols, c); }
+    }
+}

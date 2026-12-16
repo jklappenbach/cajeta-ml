@@ -121,6 +121,24 @@ for order in Stable Exact; do
         exit 1
     fi
 done
+# kernel-patterns 4.1.3 (spec 6.4): a chain over a stage that cannot be built fails the build
+# naming the stage.
+rm -rf "$neg"; mkdir -p "$neg"
+cp -r "$here/src/negative-chain/." "$neg/"
+if "$CAJETA" --emit=exe --xpu-backend="${XPU_BACKEND}" --classpath="$out/kernels.cja,$unit_cja" \
+        -o "$out/negative-chain" dev.cajeta.ml.kernels.negative.ChainMain.main "$neg" "$out" > "$out/negative-chain.log" 2>&1 \
+        || ! grep -q BadStage "$out/negative-chain.log"; then
+    if ! grep -q BadStage "$out/negative-chain.log"; then
+        echo "a chain over an unbuildable stage built, or failed without naming it (kernel-patterns spec 6.4):" >&2
+        cat "$out/negative-chain.log" >&2
+        exit 1
+    fi
+fi
+if [ -x "$out/negative-chain" ]; then
+    echo "a chain over an unbuildable stage built (kernel-patterns spec 6.4)" >&2
+    exit 1
+fi
+echo ">> chains: a chain over a stage with no combine fails the build naming the stage"
 rm -rf "$neg"
 echo ">> order contract: a device-shaped form builds under Stable and is refused under Exact"
 

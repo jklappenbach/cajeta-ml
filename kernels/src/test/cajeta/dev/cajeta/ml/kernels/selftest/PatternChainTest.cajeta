@@ -1,0 +1,167 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.Cajeta;
+import cajeta.lang.System;
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.nn.Act;
+import dev.cajeta.ml.kernels.nn.Norm;
+import dev.cajeta.ml.kernels.pattern.RowChain;
+import dev.cajeta.ml.kernels.pattern.RowChain2;
+import dev.cajeta.ml.kernels.pattern.RowChain2Plan;
+import dev.cajeta.ml.kernels.pattern.RowPlan;
+import dev.cajeta.ml.kernels.pattern.RowsPlan;
+import dev.cajeta.ml.kernels.pattern.Rows;
+import dev.cajeta.ml.kernels.pattern.Stable;
+import dev.cajeta.ml.kernels.pattern.piece.ExpSum;
+import dev.cajeta.ml.kernels.pattern.piece.LogSoftmaxOut;
+import dev.cajeta.ml.kernels.pattern.piece.Max;
+import dev.cajeta.ml.kernels.pattern.piece.RmsScale;
+import dev.cajeta.ml.kernels.pattern.piece.SoftmaxOut;
+import dev.cajeta.ml.kernels.pattern.piece.SumSq;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 4.1.1: a reduce stage and a finish stage as one kernel give the values of the hand row kernels. */
+public class PatternChainTest {
+    public PatternChainTest() { return; }
+
+    static #float32[] values(int64 n, int64 salt) {
+        float32[] src = heap float32[n];
+        int64 i = 0L;
+        while (i < n) { src[(int32) i] = (float32) (((i + salt) * 7919L) % 2003L - 1001L) * 0.003f; i = i + 1L; }
+        return #src;
+    }
+
+    /** Asserts the RMS-norm chain equals `Norm.rms` within `tol` relative, and repeats bit for bit. */
+    static void rmsCase(int64 rows, int64 cols, float32 tol) {
+        float32[] hx #= PatternChainTest.values(rows * cols, 0L);
+        float32[] hw #= PatternChainTest.values(cols, 17L);
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> w = heap KernelBuffer<float32>((uint64) cols);
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> ref = heap KernelBuffer<float32>((uint64) (rows * cols));
+        x.upload(hx);
+        w.upload(hw);
+        RowChain<SumSq, RmsScale, Rows, Stable, float32> op = heap RowChain<SumSq, RmsScale, Rows, Stable, float32>();
+        RowPlan<float32> p #= op.prepare();
+        KernelStream s #= KernelStream.current();
+        p.run(s, a, x, w, rows, cols, 0.000001f);
+        p.run(s, b, x, w, rows, cols, 0.000001f);
+        Norm.rms<float32>(ref, x, w, rows, cols, 0.000001f);
+        s.sync();
+        float32[] ha = heap float32[rows * cols];
+        float32[] hb = heap float32[rows * cols];
+        float32[] hr = heap float32[rows * cols];
+        a.download(ha);
+        b.download(hb);
+        ref.download(hr);
+        int64 i = 0L;
+        while (i < rows * cols) {
+            float32 d = ha[(int32) i] - hr[(int32) i];
+            if (d < 0.0f) { d = 0.0f - d; }
+            float32 m = hr[(int32) i];
+            if (m < 0.0f) { m = 0.0f - m; }
+            boolean ok = d <= tol * m && Cajeta.f32ToBits(ha[(int32) i]) == Cajeta.f32ToBits(hb[(int32) i]);
+            if (!ok) { System.stdout.println("rms " + rows + "x" + cols + " at " + i + ": got " + ha[(int32) i] + " again " + hb[(int32) i] + " hand " + hr[(int32) i]); }
+            Assert.isTrue(ok);
+            i = i + 1L;
+        }
+        Assert.equals(1L, p.selections());
+    }
+
+    @Test
+    public void theRmsNormChainMatchesTheHandKernel() {
+        int64[] m #= ValueCheck.mark();
+        PatternChainTest.rmsCase(3L, 1L, 0.00001f);
+        PatternChainTest.rmsCase(5L, 255L, 0.00001f);
+        PatternChainTest.rmsCase(4L, 256L, 0.00001f);
+        PatternChainTest.rmsCase(7L, 1003L, 0.00001f);
+        PatternChainTest.rmsCase(33L, 4096L, 0.00001f);
+        ValueCheck.credit(m);
+    }
+
+    /** Asserts `p` equals the hand softmax (or log-softmax) within `tol` (relative, or absolute for the log), and repeats bit for bit. */
+    static void softCase(RowsPlan<float32> p, boolean log, int64 rows, int64 cols, float32 tol) {
+        float32[] hx #= PatternChainTest.values(rows * cols, 5L);
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> ref = heap KernelBuffer<float32>((uint64) (rows * cols));
+        x.upload(hx);
+        KernelStream s #= KernelStream.current();
+        p.run(s, a, x, rows, cols, 0.0f);
+        p.run(s, b, x, rows, cols, 0.0f);
+        if (log) { Act.logSoftmaxRows<float32>(ref, x, rows, cols); } else { Act.softmaxRows<float32>(ref, x, rows, cols); }
+        s.sync();
+        float32[] ha = heap float32[rows * cols];
+        float32[] hb = heap float32[rows * cols];
+        float32[] hr = heap float32[rows * cols];
+        a.download(ha);
+        b.download(hb);
+        ref.download(hr);
+        int64 i = 0L;
+        while (i < rows * cols) {
+            float32 d = ha[(int32) i] - hr[(int32) i];
+            if (d < 0.0f) { d = 0.0f - d; }
+            float32 m = hr[(int32) i];
+            if (m < 0.0f) { m = 0.0f - m; }
+            if (log) { m = 1.0f + m; }
+            boolean ok = d <= tol * m && Cajeta.f32ToBits(ha[(int32) i]) == Cajeta.f32ToBits(hb[(int32) i]);
+            if (!ok) { System.stdout.println("softmax log=" + log + " " + rows + "x" + cols + " at " + i + ": got " + ha[(int32) i] + " again " + hb[(int32) i] + " hand " + hr[(int32) i]); }
+            Assert.isTrue(ok);
+            i = i + 1L;
+        }
+    }
+
+    static void softSizes(RowsPlan<float32> p, boolean log) {
+        PatternChainTest.softCase(p, log, 3L, 1L, 0.00002f);
+        PatternChainTest.softCase(p, log, 21L, 10L, 0.00002f);
+        PatternChainTest.softCase(p, log, 9L, 511L, 0.00002f);
+        PatternChainTest.softCase(p, log, 8L, 512L, 0.00002f);
+        PatternChainTest.softCase(p, log, 5L, 513L, 0.00002f);
+        PatternChainTest.softCase(p, log, 3L, 2048L, 0.00002f);
+        PatternChainTest.softCase(p, log, 2L, 33001L, 0.00002f);
+    }
+
+    @Test
+    public void theSoftmaxChainsMatchTheHandKernel() {
+        int64[] m #= ValueCheck.mark();
+        RowChain2<Max, ExpSum, SoftmaxOut, Rows, Stable, float32> soft = heap RowChain2<Max, ExpSum, SoftmaxOut, Rows, Stable, float32>();
+        RowsPlan<float32> p #= soft.prepare();
+        PatternChainTest.softSizes(p, false);
+        RowChain2<Max, ExpSum, LogSoftmaxOut, Rows, Stable, float32> logs = heap RowChain2<Max, ExpSum, LogSoftmaxOut, Rows, Stable, float32>();
+        RowsPlan<float32> q #= logs.prepare();
+        PatternChainTest.softSizes(q, true);
+        ValueCheck.credit(m);
+    }
+
+    /** kernel-patterns 4.1.2: a run of the chain is one launch of one kernel, whatever the row length. */
+    @Test
+    public void aChainRunIsOneLaunchOfOneKernel() {
+        RowChain2<Max, ExpSum, SoftmaxOut, Rows, Stable, float32> soft = heap RowChain2<Max, ExpSum, SoftmaxOut, Rows, Stable, float32>();
+        RowChain2Plan<Max, ExpSum, SoftmaxOut, Rows, Stable, float32> p #= soft.prepare();
+        int64[] colsOf = heap int64[3];
+        colsOf[0] = 100L;
+        colsOf[1] = 1000L;
+        colsOf[2] = 5000L;
+        int32 k = 0;
+        while (k < 3) {
+            int64 cols = colsOf[k];
+            float32[] hx #= PatternChainTest.values(4L * cols, 9L);
+            KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (4L * cols));
+            KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) (4L * cols));
+            x.upload(hx);
+            KernelStream s #= KernelStream.current();
+            s.sync();
+            String kn #= p.kernelFor(cols);
+            int64 before = Device.kernelLaunchCount(kn);
+            p.run(s, out, x, 4L, cols, 0.0f);
+            s.sync();
+            Assert.equals(before + 1L, Device.kernelLaunchCount(kn));
+            k = k + 1;
+        }
+    }
+}

@@ -1,0 +1,37 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+
+/** A prepared {@link RowChain}: the form chosen for this device. */
+public final class RowChainPlan<S, F, V, O, E> implements RowPlan<E> {
+    RowChainRows<S, F, V, E> rows;
+    RowChainGroup<S, F, V, E> group;
+    boolean byRows;
+
+    public RowChainPlan() {
+        this.rows #= heap RowChainRows<S, F, V, E>();
+        this.group #= heap RowChainGroup<S, F, V, E>();
+        String rk #= this.rows.kernel();
+        this.byRows = Raw.serves(rk);
+        if (!this.byRows) {
+            String gk #= this.group.kernel();
+            RawPlan check #= Raw.prepare(gk);
+        }
+    }
+
+    public #String kernel() {
+        if (this.byRows) { return this.rows.kernel(); }
+        return this.group.kernel();
+    }
+
+    public boolean virtualWave() { return false; }
+
+    public int64 selections() { return 1L; }
+
+    public void run(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, int64 rows, int64 cols, float32 c) {
+        if (this.byRows) { this.rows.runOn(s, out, x, w, (uint32) rows, (uint32) cols, c); }
+        else { this.group.runOn(s, out, x, w, (uint32) rows, (uint32) cols, c); }
+    }
+}
