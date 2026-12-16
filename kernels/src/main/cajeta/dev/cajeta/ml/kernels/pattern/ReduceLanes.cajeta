@@ -1,0 +1,52 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+
+/**
+ * Reduce, GPU wave form for a device whose wave is `W` lanes (32 or 64): 32 lanes stride one
+ * chunk, then join in the fixed shape's tree ({@link ReduceShape}), which stays inside a half
+ * of a 64-lane wave; `C` carries a partial between lanes.
+ */
+@Unfused
+public final class ReduceLanes<R, V, E, A, C, uint32 W> {
+    public ReduceLanes() { return; }
+
+    @Kernel(targets = {"gpu"})
+    @Wave(width = W)
+    public static void lanes(KernelBuffer<A> part, KernelBuffer<E> x, uint32 segLen, uint32 chunks, uint32 blocks) {
+        uint32 g = KernelThread.globalIdX();
+        uint32 lane = g % 32;
+        uint32 b = g / 32;
+        A acc = R.identity();
+        if (b < blocks) {
+            uint32 seg = b / chunks;
+            uint32 chunk = b - seg * chunks;
+            int64 per = (int64) ((segLen + chunks - 1) / chunks);
+            int64 i = (int64) chunk * per;
+            int64 end = i + per;
+            if (end > (int64) segLen) { end = (int64) segLen; }
+            int64 base = (int64) seg * (int64) segLen;
+            i = i + (int64) lane;
+            while (i < end) {
+                acc = R.combine(acc, R.lift(V.load<E>(x, base + i), i));
+                i = i + 32L;
+            }
+        }
+        acc = R.combine(acc, C.swap(acc, 16));
+        acc = R.combine(acc, C.swap(acc, 8));
+        acc = R.combine(acc, C.swap(acc, 4));
+        acc = R.combine(acc, C.swap(acc, 2));
+        acc = R.combine(acc, C.swap(acc, 1));
+        if (lane == 0 && b < blocks) { part[b] = acc; }
+    }
+
+    public #String kernel() { return "" + lanes.registeredName(); }
+
+    /** The partials of `blocks` chunks (`chunks` a segment) into `part`; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<A> part, KernelBuffer<E> x, uint32 segLen, uint32 chunks, uint32 blocks) {
+        lanes.launch(s, grid: [(blocks + 7) / 8], block: [256])(part, x, segLen, chunks, blocks);
+    }
+}

@@ -1,0 +1,30 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+
+/** Reduce, last step: one work item a segment joins its chunk partials in chunk order. */
+@Unfused
+public final class ReduceFold<R, A> {
+    public ReduceFold() { return; }
+
+    @Kernel
+    public static void fold(KernelBuffer<A> out, KernelBuffer<A> part, uint32 chunks, uint32 segments) {
+        uint32 s = KernelThread.globalIdX();
+        if (s < segments) {
+            A acc = R.identity();
+            uint32 c = 0;
+            while (c < chunks) {
+                acc = R.combine(acc, part[s * chunks + c]);
+                c = c + 1;
+            }
+            out[s] = acc;
+        }
+    }
+
+    /** `out[s]` from the `chunks` partials of each of `segments` segments; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<A> out, KernelBuffer<A> part, uint32 chunks, uint32 segments) {
+        fold.launch(s, grid: [(segments + 63) / 64], block: [64])(out, part, chunks, segments);
+    }
+}

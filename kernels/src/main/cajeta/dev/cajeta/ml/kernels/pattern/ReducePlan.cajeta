@@ -1,0 +1,74 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+
+/** A prepared {@link Reduce} with partials of type `A` carried between lanes by `C`: the form chosen for this device. */
+public final class ReducePlan<R, V, O, E, A, C> implements SegmentPlan<E, A> {
+    ReduceRows<R, V, E, A> rows;
+    ReduceLanes<R, V, E, A, C, 32> lanes32;
+    ReduceLanes<R, V, E, A, C, 64> lanes64;
+    ReduceFold<R, A> fold;
+    int32 form;
+    boolean virt;
+    KernelBuffer<A> part;
+    uint64 partCap;
+    int64 selections;
+
+    /** The plan for a device whose wave is `waveWidth` lanes; throws where no form has device code. */
+    public ReducePlan(int32 waveWidth) {
+        this.rows #= heap ReduceRows<R, V, E, A>();
+        this.lanes32 #= heap ReduceLanes<R, V, E, A, C, 32>();
+        this.lanes64 #= heap ReduceLanes<R, V, E, A, C, 64>();
+        this.fold #= heap ReduceFold<R, A>();
+        this.virt = false;
+        String rk #= this.rows.kernel();
+        String k64 #= this.lanes64.kernel();
+        if (Raw.serves(rk)) {
+            this.form = 0;
+        } else if (waveWidth == 64 && Raw.serves(k64)) {
+            this.form = 2;
+        } else {
+            String k32 #= this.lanes32.kernel();
+            RawPlan check #= Raw.prepare(k32);
+            this.form = 1;
+            this.virt = waveWidth != 32;
+        }
+        this.part #= heap KernelBuffer<A>((uint64) 64L);
+        this.partCap = (uint64) 64L;
+        this.selections = 1L;
+    }
+
+    public #String kernel() {
+        if (this.form == 0) { return this.rows.kernel(); }
+        if (this.form == 2) { return this.lanes64.kernel(); }
+        return this.lanes32.kernel();
+    }
+
+    public boolean virtualWave() { return this.virt; }
+
+    /** How many times this plan has chosen a form: once, in `prepare`. */
+    public int64 selections() { return this.selections; }
+
+    /** Room for the partials of `segments` segments of `segLen`; call before a `run` larger than any before it. */
+    public void reserve(KernelStream s, int64 segLen, int64 segments) {
+        uint64 need = (uint64) (segments * (int64) ReduceShape.chunks(segLen));
+        if (need > this.partCap) {
+            s.sync();
+            this.part #= heap KernelBuffer<A>(need);
+            this.partCap = need;
+        }
+    }
+
+    /** `out[g]` = the reduction of segment `g` of `x`, `segments` segments of `segLen` elements; queued on `s`. */
+    public void run(KernelStream s, KernelBuffer<A> out, KernelBuffer<E> x, int64 segLen, int64 segments) {
+        this.reserve(s, segLen, segments);
+        uint32 chunks = ReduceShape.chunks(segLen);
+        uint32 blocks = (uint32) segments * chunks;
+        if (this.form == 0) { this.rows.runOn(s, this.part, x, (uint32) segLen, chunks, blocks); }
+        else if (this.form == 2) { this.lanes64.runOn(s, this.part, x, (uint32) segLen, chunks, blocks); }
+        else { this.lanes32.runOn(s, this.part, x, (uint32) segLen, chunks, blocks); }
+        this.fold.runOn(s, out, this.part, chunks, (uint32) segments);
+    }
+}

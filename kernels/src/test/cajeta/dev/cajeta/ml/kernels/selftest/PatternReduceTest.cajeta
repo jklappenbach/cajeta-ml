@@ -1,0 +1,312 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.Cajeta;
+import cajeta.lang.System;
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.Exact;
+import dev.cajeta.ml.kernels.pattern.Reduce;
+import dev.cajeta.ml.kernels.pattern.ReduceKeyed;
+import dev.cajeta.ml.kernels.pattern.SegmentPlan;
+import dev.cajeta.ml.kernels.pattern.ReduceShape;
+import dev.cajeta.ml.kernels.pattern.Rows;
+import dev.cajeta.ml.kernels.pattern.Stable;
+import dev.cajeta.ml.kernels.pattern.piece.ArgMaxKey;
+import dev.cajeta.ml.kernels.pattern.piece.Max;
+import dev.cajeta.ml.kernels.pattern.piece.Min;
+import dev.cajeta.ml.kernels.pattern.piece.Sum;
+import dev.cajeta.ml.kernels.pattern.piece.SumSq;
+import dev.cajeta.ml.kernels.ArgMax;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 3.1.1 to 3.1.3: Reduce gives the bits of the one fixed shape on every device, and the hand kernels' values. */
+public class PatternReduceTest {
+    public PatternReduceTest() { return; }
+
+    /** Values from 1e-3 to 1e4 in both signs, so a float32 sum depends on its order. */
+    static #float32[] values(int64 n) {
+        float32[] src = heap float32[n];
+        int64 i = 0L;
+        while (i < n) {
+            int64 h = (i * 7919L + 13L) % 100003L;
+            float32 mag = (float32) (h % 1000L + 1L) * 0.001f;
+            int64 e = h % 7L;
+            while (e > 0L) { mag = mag * 10.0f; e = e - 1L; }
+            if (h % 2L == 1L) { mag = 0.0f - mag; }
+            src[(int32) i] = mag;
+            i = i + 1L;
+        }
+        return #src;
+    }
+
+    static float32 join(int32 op, float32 a, float32 b) {
+        if (op == HandReduce.MIN) { if (b < a) { return b; } return a; }
+        if (op == HandReduce.MAX) { if (b > a) { return b; } return a; }
+        return a + b;
+    }
+
+    static float32 identity(int32 op) {
+        if (op == HandReduce.MIN) { return Cajeta.bitsToF32(2139095040); }
+        if (op == HandReduce.MAX) { return Cajeta.bitsToF32(-8388608); }
+        return 0.0f;
+    }
+
+    /** The fixed shape of {@link ReduceShape} on the host, for one segment at `base`. */
+    static float32 model(float32[] src, int64 base, int64 segLen, int32 op) {
+        int64 chunks = (int64) ReduceShape.chunks(segLen);
+        int64 per = (segLen + chunks - 1L) / chunks;
+        float32 total = PatternReduceTest.identity(op);
+        float32[] lane = heap float32[32];
+        int64 c = 0L;
+        while (c < chunks) {
+            int64 start = c * per;
+            int64 end = start + per;
+            if (end > segLen) { end = segLen; }
+            int32 l = 0;
+            while (l < 32) { lane[l] = PatternReduceTest.identity(op); l = l + 1; }
+            int64 i = start;
+            while (i < end) {
+                float32 v = src[(int32) (base + i)];
+                if (op == HandReduce.SUMSQ) { v = v * v; }
+                int32 k = (int32) ((i - start) % 32L);
+                lane[k] = PatternReduceTest.join(op, lane[k], v);
+                i = i + 1L;
+            }
+            int32 m = 16;
+            while (m > 0) {
+                l = 0;
+                while (l < m) { lane[l] = PatternReduceTest.join(op, lane[l], lane[l + m]); l = l + 1; }
+                m = m / 2;
+            }
+            total = PatternReduceTest.join(op, total, lane[0]);
+            c = c + 1L;
+        }
+        return total;
+    }
+
+    static boolean sameBits(float32 a, float32 b) { return Cajeta.f32ToBits(a) == Cajeta.f32ToBits(b); }
+
+    /** Runs `p` over `segments` segments of `segLen` and returns the results on the host. */
+    static #float32[] ran(SegmentPlan<float32, float32> p, float32[] src, int64 segLen, int64 segments) {
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (segLen * segments));
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) segments);
+        x.upload(src);
+        KernelStream s #= KernelStream.current();
+        p.run(s, out, x, segLen, segments);
+        s.sync();
+        float32[] h = heap float32[segments];
+        out.download(h);
+        return #h;
+    }
+
+    /** Asserts `Reduce<R, Rows, O>` equals the host model of the fixed shape, bit for bit, at one size. */
+    static void exactCase<R, O>(String what, int32 op, int64 segLen, int64 segments) {
+        PatternReduceTest.exactAt<R, O>(what, op, segLen, segments, Device.waveSize());
+    }
+
+    /** {@link #exactCase} with the plan a device of `width` lanes would get. */
+    static void exactAt<R, O>(String what, int32 op, int64 segLen, int64 segments, int32 width) {
+        float32[] src #= PatternReduceTest.values(segLen * segments);
+        Reduce<R, Rows, O, float32> r = heap Reduce<R, Rows, O, float32>();
+        SegmentPlan<float32, float32> p #= r.prepareFor(width);
+        float32[] got #= PatternReduceTest.ran(p, src, segLen, segments);
+        int64 g = 0L;
+        while (g < segments) {
+            float32 want = PatternReduceTest.model(src, g * segLen, segLen, op);
+            boolean ok = PatternReduceTest.sameBits(got[(int32) g], want);
+            if (!ok) { System.stdout.println(what + " " + segLen + "x" + segments + " segment " + g + ": got " + got[(int32) g] + " want " + want); }
+            Assert.isTrue(ok);
+            g = g + 1L;
+        }
+        Assert.equals(1L, p.selections());
+    }
+
+    static void exactSizes<R, O>(String what, int32 op) {
+        PatternReduceTest.exactCase<R, O>(what, op, 1L, 1L);
+        PatternReduceTest.exactCase<R, O>(what, op, 31L, 3L);
+        PatternReduceTest.exactCase<R, O>(what, op, 32L, 1L);
+        PatternReduceTest.exactCase<R, O>(what, op, 33L, 5L);
+        PatternReduceTest.exactCase<R, O>(what, op, 1003L, 7L);
+        PatternReduceTest.exactCase<R, O>(what, op, 4096L, 2L);
+        PatternReduceTest.exactCase<R, O>(what, op, 4097L, 1L);
+        PatternReduceTest.exactCase<R, O>(what, op, 100000L, 3L);
+        PatternReduceTest.exactCase<R, O>(what, op, 1000003L, 1L);
+    }
+
+    @Test
+    public void theInputsExposeReassociation() {
+        float32[] src #= PatternReduceTest.values(100000L);
+        float32 seq = 0.0f;
+        int64 i = 0L;
+        while (i < 100000L) { seq = seq + src[(int32) i]; i = i + 1L; }
+        Assert.isTrue(!PatternReduceTest.sameBits(seq, PatternReduceTest.model(src, 0L, 100000L, HandReduce.SUM)));
+    }
+
+    @Test
+    public void anExactSumHasTheBitsOfTheFixedShape() {
+        int64[] m #= ValueCheck.mark();
+        PatternReduceTest.exactSizes<Sum, Exact>("sum", HandReduce.SUM);
+        PatternReduceTest.exactSizes<SumSq, Exact>("sumsq", HandReduce.SUMSQ);
+        PatternReduceTest.exactAt<SumSq, Exact>("sumsq at 64", HandReduce.SUMSQ, 100000L, 3L, 64);
+        PatternReduceTest.exactAt<SumSq, Exact>("sumsq at 64", HandReduce.SUMSQ, 1003L, 7L, 64);
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void aStableSumRepeatsBitForBit() {
+        int64[] m #= ValueCheck.mark();
+        float32[] src #= PatternReduceTest.values(300000L);
+        Reduce<Sum, Rows, Stable, float32> r = heap Reduce<Sum, Rows, Stable, float32>();
+        SegmentPlan<float32, float32> p #= r.prepare();
+        float32[] first #= PatternReduceTest.ran(p, src, 100000L, 3L);
+        int32 run = 1;
+        while (run < 10) {
+            float32[] again #= PatternReduceTest.ran(p, src, 100000L, 3L);
+            int32 g = 0;
+            while (g < 3) { Assert.isTrue(PatternReduceTest.sameBits(first[g], again[g])); g = g + 1; }
+            run = run + 1;
+        }
+        Assert.equals(1L, p.selections());
+        ValueCheck.credit(m);
+    }
+
+    /** Asserts the pattern's results against the hand kernel's: equal for min and max, within `tol` relative for sums. */
+    static void handCase<R>(String what, int32 op, int64 segLen, int64 segments, float32 tol) {
+        float32[] src #= PatternReduceTest.values(segLen * segments);
+        Reduce<R, Rows, Exact, float32> r = heap Reduce<R, Rows, Exact, float32>();
+        SegmentPlan<float32, float32> p #= r.prepare();
+        float32[] got #= PatternReduceTest.ran(p, src, segLen, segments);
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (segLen * segments));
+        x.upload(src);
+        float32[] want #= HandReduce.segments(x, segLen, segments, op);
+        int64 g = 0L;
+        while (g < segments) {
+            float32 a = got[(int32) g];
+            float32 b = want[(int32) g];
+            float32 d = a - b;
+            if (d < 0.0f) { d = 0.0f - d; }
+            float32 scale = b;
+            if (scale < 0.0f) { scale = 0.0f - scale; }
+            boolean ok = d <= tol * scale;
+            if (!ok) { System.stdout.println(what + " segment " + g + ": got " + a + " hand " + b); }
+            Assert.isTrue(ok);
+            g = g + 1L;
+        }
+    }
+
+    @Test
+    public void maxMinAndNormMatchTheHandKernels() {
+        int64[] m #= ValueCheck.mark();
+        PatternReduceTest.exactSizes<Max, Exact>("max", HandReduce.MAX);
+        PatternReduceTest.exactSizes<Min, Exact>("min", HandReduce.MIN);
+        PatternReduceTest.exactAt<Max, Exact>("max at 64", HandReduce.MAX, 100000L, 3L, 64);
+        PatternReduceTest.exactAt<Min, Exact>("min at 64", HandReduce.MIN, 100000L, 3L, 64);
+        PatternReduceTest.handCase<Max>("max", HandReduce.MAX, 100000L, 3L, 0.0f);
+        PatternReduceTest.handCase<Min>("min", HandReduce.MIN, 100000L, 3L, 0.0f);
+        PatternReduceTest.handCase<Max>("max", HandReduce.MAX, 1003L, 7L, 0.0f);
+        PatternReduceTest.handCase<SumSq>("sumsq", HandReduce.SUMSQ, 100000L, 3L, 0.00001f);
+        PatternReduceTest.handCase<SumSq>("sumsq", HandReduce.SUMSQ, 1003L, 7L, 0.00001f);
+        ValueCheck.credit(m);
+    }
+
+    /** Asserts the keyed arg-max of each row equals the hand kernel's index. */
+    static void argCase(float32[] src, int64 cols, int64 rows) {
+        PatternReduceTest.argAt(src, cols, rows, Device.waveSize());
+        PatternReduceTest.argAt(src, cols, rows, 64);
+    }
+
+    /** {@link #argCase} with the plan a device of `width` lanes would get. */
+    static void argAt(float32[] src, int64 cols, int64 rows, int32 width) {
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (cols * rows));
+        x.upload(src);
+        KernelBuffer<int64> keys = heap KernelBuffer<int64>((uint64) rows);
+        KernelBuffer<int32> idx = heap KernelBuffer<int32>((uint64) rows);
+        ReduceKeyed<ArgMaxKey, Rows, Exact, float32> r = heap ReduceKeyed<ArgMaxKey, Rows, Exact, float32>();
+        SegmentPlan<float32, int64> p #= r.prepareFor(width);
+        KernelStream s #= KernelStream.current();
+        p.run(s, keys, x, cols, rows);
+        ArgMax.rows<float32>(idx, x, rows, cols);
+        s.sync();
+        int64[] hk = heap int64[rows];
+        int32[] hi = heap int32[rows];
+        keys.download(hk);
+        idx.download(hi);
+        int64 g = 0L;
+        while (g < rows) {
+            int64 got = ArgMaxKey.index(hk[(int32) g]);
+            boolean ok = got == (int64) hi[(int32) g];
+            if (!ok) { System.stdout.println("argmax " + cols + "x" + rows + " row " + g + ": got " + got + " hand " + hi[(int32) g]); }
+            Assert.isTrue(ok);
+            g = g + 1L;
+        }
+    }
+
+    @Test
+    public void aKeyedArgMaxMatchesTheHandKernelAndTiesKeepTheLowestIndex() {
+        int64[] m #= ValueCheck.mark();
+        float32[] a #= PatternReduceTest.values(1003L * 7L);
+        PatternReduceTest.argCase(a, 1003L, 7L);
+        float32[] b #= PatternReduceTest.values(100000L * 3L);
+        PatternReduceTest.argCase(b, 100000L, 3L);
+        float32[] flat = heap float32[5000L];
+        int64 i = 0L;
+        while (i < 5000L) { flat[(int32) i] = 0.0f - 2.5f; i = i + 1L; }
+        PatternReduceTest.argCase(flat, 5000L, 1L);
+        flat[4999] = 3.0f;
+        flat[77] = 3.0f;
+        flat[4100] = 3.0f;
+        flat[76] = 0.0f - 0.0f;
+        PatternReduceTest.argCase(flat, 5000L, 1L);
+        PatternReduceTest.argCase(flat, 2500L, 2L);
+        ValueCheck.credit(m);
+    }
+
+    /** Asserts a plan prepared for `width` gives the fixed shape's bits and is virtual exactly when it runs a member of another width; returns its kernel. */
+    static #String widthCase(int32 width, boolean cpu) {
+        Reduce<Sum, Rows, Exact, float32> r = heap Reduce<Sum, Rows, Exact, float32>();
+        SegmentPlan<float32, float32> p #= r.prepareFor(width);
+        String k #= p.kernel();
+        boolean other = !cpu && !k.contains("_" + width + "_");
+        if (p.virtualWave() != other) { System.stdout.println("width " + width + ": kernel " + k + " virtual " + p.virtualWave()); }
+        Assert.isTrue(p.virtualWave() == other);
+        float32[] src #= PatternReduceTest.values(100000L * 3L);
+        float32[] got #= PatternReduceTest.ran(p, src, 100000L, 3L);
+        int64 g = 0L;
+        while (g < 3L) {
+            float32 want = PatternReduceTest.model(src, g * 100000L, 100000L, HandReduce.SUM);
+            if (!PatternReduceTest.sameBits(got[(int32) g], want)) { System.stdout.println("width " + width + " (" + k + ") segment " + g + ": got " + got[(int32) g] + " want " + want); }
+            Assert.isTrue(PatternReduceTest.sameBits(got[(int32) g], want));
+            g = g + 1L;
+        }
+        Assert.equals(1L, p.selections());
+        return #k;
+    }
+
+    @Test
+    public void prepareSelectsTheMemberForTheWaveWidthAndFallsBackToAVirtualWave() {
+        int64[] m #= ValueCheck.mark();
+        boolean cpu = Device.activeBackend().equals("cpu");
+        String k32 #= PatternReduceTest.widthCase(32, cpu);
+        String k64 #= PatternReduceTest.widthCase(64, cpu);
+        String k8 #= PatternReduceTest.widthCase(8, cpu);
+        if (cpu) {
+            Assert.isTrue(k32.contains("ReduceRows") && k64.equals(k32) && k8.equals(k32));
+        } else {
+            Assert.isTrue(k32.contains("ReduceLanes") && k32.contains("_32_"));
+            Assert.isTrue(k8.equals(k32));
+            System.stdout.println("reduce members: 32 -> " + k32 + ", 64 -> " + k64);
+        }
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void aReducePlanNamesItsKernel() {
+        Reduce<Sum, Rows, Exact, float32> r = heap Reduce<Sum, Rows, Exact, float32>();
+        SegmentPlan<float32, float32> p #= r.prepare();
+        String k #= p.kernel();
+        Assert.isTrue(k.contains("Reduce"));
+        Assert.isTrue(!p.virtualWave());
+    }
+}

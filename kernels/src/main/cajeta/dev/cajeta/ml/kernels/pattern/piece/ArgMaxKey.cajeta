@@ -1,0 +1,27 @@
+package dev.cajeta.ml.kernels.pattern.piece;
+
+import cajeta.lang.Cajeta;
+
+/**
+ * Keyed reduce piece: the greatest value and the lowest index holding it. The key orders as the
+ * value does (-0 as +0), then as the index reversed. A NaN input is outside the comparison.
+ */
+public final class ArgMaxKey {
+    public ArgMaxKey() { return; }
+
+    @Device
+    public static int64 identity() { return 0L - 9223372036854775807L - 1L; }
+
+    @Device
+    public static int64 lift(float32 v, int64 i) {
+        int32 b = Cajeta.f32ToBits(v + 0.0f);
+        if (b < 0) { b = b ^ 2147483647; }
+        return (int64) b * 4294967296L + (4294967295L - i);
+    }
+
+    @Device
+    public static int64 combine(int64 a, int64 b) { if (b > a) { return b; } return a; }
+
+    /** The index a key carries. */
+    public static int64 index(int64 key) { return 4294967295L - (key & 4294967295L); }
+}

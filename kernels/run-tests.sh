@@ -97,6 +97,33 @@ echo ">> building the kernels library .cja"
 "$CAJETA" --emit=cja -o "$out/kernels.cja" --classpath="$unit_cja" \
     dev.cajeta.ml.kernels.Kernels.version "$here/src/main/cajeta" "$out" >/dev/null
 
+# kernel-patterns 3.1.4 (spec 5.1.1): a form whose shape follows the device builds under Stable
+# and is refused under Exact.
+neg="$(mktemp -d)"
+for order in Stable Exact; do
+    rm -rf "$neg"; mkdir -p "$neg"
+    cp -r "$here/src/negative/." "$neg/"
+    sed -i "s/ORDER/$order/g" "$neg/dev/cajeta/ml/kernels/negative/Main.cajeta"
+    if "$CAJETA" --emit=exe --xpu-backend="${XPU_BACKEND}" --classpath="$out/kernels.cja,$unit_cja" \
+            -o "$out/negative-$order" dev.cajeta.ml.kernels.negative.Main.main "$neg" "$out" > "$out/negative-$order.log" 2>&1; then
+        built=yes
+    else
+        built=no
+    fi
+    if [ "$order" = Stable ] && [ "$built" = no ]; then
+        echo "a device-shaped form does not build under Stable (kernel-patterns spec 5.1.2):" >&2
+        cat "$out/negative-$order.log" >&2
+        exit 1
+    fi
+    if [ "$order" = Exact ] && { [ "$built" = yes ] || ! grep -q allowsDeviceShape "$out/negative-$order.log"; }; then
+        echo "a device-shaped form was not refused under Exact (kernel-patterns spec 5.1.1):" >&2
+        cat "$out/negative-$order.log" >&2
+        exit 1
+    fi
+done
+rm -rf "$neg"
+echo ">> order contract: a device-shaped form builds under Stable and is refused under Exact"
+
 echo ">> building + running the test binary (${XPU_BACKEND})"
 "$CAJETA" --emit=exe --profile=test --xpu-backend="${XPU_BACKEND}" \
     --classpath="$out/kernels.cja,$unit_cja" \

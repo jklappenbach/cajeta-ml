@@ -1,0 +1,24 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.Reduce;
+
+/** The hand-written reduce kernels, for tests that also name the pattern of the same simple name. */
+public final class HandReduce {
+    public static final int32 SUM = 0;
+    public static final int32 MIN = 1;
+    public static final int32 MAX = 2;
+    public static final int32 SUMSQ = 3;
+
+    /** `op` over each of `segments` segments of `segLen` elements of `x`, on the host. */
+    public static #float32[] segments(KernelBuffer<float32> x, int64 segLen, int64 segments, int32 op) {
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) segments);
+        Reduce.segments<float32>(out, x, segLen, segments, op);
+        KernelStream s #= KernelStream.current();
+        s.sync();
+        float32[] h = heap float32[segments];
+        out.download(h);
+        return #h;
+    }
+}
