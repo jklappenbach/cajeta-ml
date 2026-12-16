@@ -9,16 +9,37 @@ public final class RowChainPlan<S, F, V, O, E> implements RowPlan<E> {
     RowChainRows<S, F, V, E> rows;
     RowChainGroup<S, F, V, E> group;
     boolean byRows;
+    KernelBuffer<int32> aux;
+    KernelBuffer<int32> none;
+    uint32 p0;
+    uint32 p1;
 
     public RowChainPlan() {
         this.rows #= heap RowChainRows<S, F, V, E>();
         this.group #= heap RowChainGroup<S, F, V, E>();
+        this.none #= heap KernelBuffer<int32>((uint64) 1L);
+        this.aux = null;
+        this.p0 = 0;
+        this.p1 = 0;
         String rk #= this.rows.kernel();
         this.byRows = Raw.serves(rk);
         if (!this.byRows) {
             String gk #= this.group.kernel();
             RawPlan check #= Raw.prepare(gk);
         }
+    }
+
+    /** The view's arguments for the runs that follow: its index or page table and its two numbers; the plan borrows `aux`. */
+    public void bind(^KernelBuffer<int32> aux, uint32 p0, uint32 p1) {
+        this.aux = aux;
+        this.p0 = p0;
+        this.p1 = p1;
+    }
+
+    /** The bound view buffer, or the plan's own placeholder when none is bound. */
+    KernelBuffer<int32> bound() {
+        if (this.aux == null) { return this.none; }
+        return this.aux;
     }
 
     public #String kernel() {
@@ -31,7 +52,7 @@ public final class RowChainPlan<S, F, V, O, E> implements RowPlan<E> {
     public int64 selections() { return 1L; }
 
     public void run(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, int64 rows, int64 cols, float32 c) {
-        if (this.byRows) { this.rows.runOn(s, out, x, w, (uint32) rows, (uint32) cols, c); }
-        else { this.group.runOn(s, out, x, w, (uint32) rows, (uint32) cols, c); }
+        if (this.byRows) { this.rows.runOn(s, out, x, this.bound(), this.p0, this.p1, w, (uint32) rows, (uint32) cols, c); }
+        else { this.group.runOn(s, out, x, this.bound(), this.p0, this.p1, w, (uint32) rows, (uint32) cols, c); }
     }
 }

@@ -17,14 +17,14 @@ public final class RowChain2Group<S1, S2, F, V, E> {
     public RowChain2Group() { return; }
 
     @Kernel(targets = {"gpu"})
-    public static void group(KernelBuffer<E> out, KernelBuffer<E> x, uint32 cols, float32 c) {
+    public static void group(KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, uint32 cols, float32 c) {
         Shared<float32> part = shared float32[256];
         uint32 lane = KernelThread.x();
         uint32 base = Workgroup.x() * cols;
         float32 acc = S1.identity();
         uint32 i = lane;
         while (i < cols) {
-            acc = S1.combine(acc, S1.lift(V.load<E>(x, (int64) (base + i)), (int64) i));
+            acc = S1.combine(acc, S1.lift(V.load<E>(x, aux, p0, p1, (int64) (base + i)), (int64) i));
             i = i + 256;
         }
         part[lane] = acc;
@@ -40,7 +40,7 @@ public final class RowChain2Group<S1, S2, F, V, E> {
         acc = S2.identity();
         i = lane;
         while (i < cols) {
-            acc = S2.combine(acc, S2.lift(V.load<E>(x, (int64) (base + i)), a));
+            acc = S2.combine(acc, S2.lift(V.load<E>(x, aux, p0, p1, (int64) (base + i)), a));
             i = i + 256;
         }
         part[lane] = acc;
@@ -54,7 +54,7 @@ public final class RowChain2Group<S1, S2, F, V, E> {
         float32 p = F.scale(a, part[0], cols, c);
         uint32 j = lane;
         while (j < cols) {
-            float32 v = V.load<E>(x, (int64) (base + j));
+            float32 v = V.load<E>(x, aux, p0, p1, (int64) (base + j));
             out[base + j] = (E) F.apply(v, S2.lift(v, a), a, p);
             j = j + 256;
         }
@@ -63,7 +63,7 @@ public final class RowChain2Group<S1, S2, F, V, E> {
     public #String kernel() { return "" + group.registeredName(); }
 
     /** `rows` rows of `cols`; queued on `s`. */
-    public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, uint32 rows, uint32 cols, float32 c) {
-        group.launch(s, grid: [rows], block: [256])(out, x, cols, c);
+    public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, uint32 rows, uint32 cols, float32 c) {
+        group.launch(s, grid: [rows], block: [256])(out, x, aux, p0, p1, cols, c);
     }
 }

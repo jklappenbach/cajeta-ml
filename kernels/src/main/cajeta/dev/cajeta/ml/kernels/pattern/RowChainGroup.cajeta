@@ -17,14 +17,14 @@ public final class RowChainGroup<S, F, V, E> {
     public RowChainGroup() { return; }
 
     @Kernel(targets = {"gpu"})
-    public static void group(KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, uint32 cols, float32 c) {
+    public static void group(KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, KernelBuffer<E> w, uint32 cols, float32 c) {
         Shared<float32> part = shared float32[256];
         uint32 lane = KernelThread.x();
         uint32 base = Workgroup.x() * cols;
         float32 acc = S.identity();
         uint32 i = lane;
         while (i < cols) {
-            acc = S.combine(acc, S.lift(V.load<E>(x, (int64) (base + i)), (int64) i));
+            acc = S.combine(acc, S.lift(V.load<E>(x, aux, p0, p1, (int64) (base + i)), (int64) i));
             i = i + 256;
         }
         part[lane] = acc;
@@ -38,7 +38,7 @@ public final class RowChainGroup<S, F, V, E> {
         float32 p = F.scale(part[0], cols, c);
         uint32 j = lane;
         while (j < cols) {
-            out[base + j] = (E) F.apply(V.load<E>(x, (int64) (base + j)), p, (float32) w[j]);
+            out[base + j] = (E) F.apply(V.load<E>(x, aux, p0, p1, (int64) (base + j)), p, (float32) w[j]);
             j = j + 256;
         }
     }
@@ -46,7 +46,7 @@ public final class RowChainGroup<S, F, V, E> {
     public #String kernel() { return "" + group.registeredName(); }
 
     /** `rows` rows of `cols`; queued on `s`. */
-    public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, uint32 rows, uint32 cols, float32 c) {
-        group.launch(s, grid: [rows], block: [256])(out, x, w, cols, c);
+    public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, KernelBuffer<E> w, uint32 rows, uint32 cols, float32 c) {
+        group.launch(s, grid: [rows], block: [256])(out, x, aux, p0, p1, w, cols, c);
     }
 }

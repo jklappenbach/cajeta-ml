@@ -7,8 +7,31 @@ import cajeta.xpu.KernelStream;
 /** A prepared {@link Map}: the form chosen for this device. */
 public final class MapPlan<F, V, E> implements UnaryPlan<E> {
     MapItems<F, V, E> items;
+    KernelBuffer<int32> aux;
+    KernelBuffer<int32> none;
+    uint32 p0;
+    uint32 p1;
 
-    public MapPlan() { this.items #= heap MapItems<F, V, E>(); }
+    public MapPlan() {
+        this.items #= heap MapItems<F, V, E>();
+        this.none #= heap KernelBuffer<int32>((uint64) 1L);
+        this.aux = null;
+        this.p0 = 0;
+        this.p1 = 0;
+    }
+
+    /** The view's arguments for the runs that follow: its index or page table and its two numbers; the plan borrows `aux`. */
+    public void bind(^KernelBuffer<int32> aux, uint32 p0, uint32 p1) {
+        this.aux = aux;
+        this.p0 = p0;
+        this.p1 = p1;
+    }
+
+    /** The bound view buffer, or the plan's own placeholder when none is bound. */
+    KernelBuffer<int32> bound() {
+        if (this.aux == null) { return this.none; }
+        return this.aux;
+    }
 
     public #String kernel() { return this.items.kernel(); }
 
@@ -18,6 +41,6 @@ public final class MapPlan<F, V, E> implements UnaryPlan<E> {
 
     /** `out[i] = F(x[i], c)` for `n` elements, queued on `s`; makes no selection. */
     public void run(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, int64 n, float32 c) {
-        this.items.runOn(s, out, x, n, c);
+        this.items.runOn(s, out, x, this.bound(), this.p0, this.p1, n, c);
     }
 }

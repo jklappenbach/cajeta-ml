@@ -20,7 +20,7 @@ public final class RowChain2Held<S1, S2, F, V, E> {
 
     @Kernel(targets = {"gpu"})
     @Wave(width = 32)
-    public static void held(KernelBuffer<E> out, KernelBuffer<E> x, uint32 cols, float32 c) {
+    public static void held(KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, uint32 cols, float32 c) {
         Shared<float32> part = shared float32[256];
         uint32 lane = KernelThread.x();
         uint32 base = Workgroup.x() * cols;
@@ -33,21 +33,21 @@ public final class RowChain2Held<S1, S2, F, V, E> {
         uint32 i6 = lane + 1536;
         uint32 i7 = lane + 1792;
         float32 v0 = 0.0f;
-        if (i0 < cols) { v0 = V.load<E>(x, (int64) (base + i0)); }
+        if (i0 < cols) { v0 = V.load<E>(x, aux, p0, p1, (int64) (base + i0)); }
         float32 v1 = 0.0f;
-        if (i1 < cols) { v1 = V.load<E>(x, (int64) (base + i1)); }
+        if (i1 < cols) { v1 = V.load<E>(x, aux, p0, p1, (int64) (base + i1)); }
         float32 v2 = 0.0f;
-        if (i2 < cols) { v2 = V.load<E>(x, (int64) (base + i2)); }
+        if (i2 < cols) { v2 = V.load<E>(x, aux, p0, p1, (int64) (base + i2)); }
         float32 v3 = 0.0f;
-        if (i3 < cols) { v3 = V.load<E>(x, (int64) (base + i3)); }
+        if (i3 < cols) { v3 = V.load<E>(x, aux, p0, p1, (int64) (base + i3)); }
         float32 v4 = 0.0f;
-        if (i4 < cols) { v4 = V.load<E>(x, (int64) (base + i4)); }
+        if (i4 < cols) { v4 = V.load<E>(x, aux, p0, p1, (int64) (base + i4)); }
         float32 v5 = 0.0f;
-        if (i5 < cols) { v5 = V.load<E>(x, (int64) (base + i5)); }
+        if (i5 < cols) { v5 = V.load<E>(x, aux, p0, p1, (int64) (base + i5)); }
         float32 v6 = 0.0f;
-        if (i6 < cols) { v6 = V.load<E>(x, (int64) (base + i6)); }
+        if (i6 < cols) { v6 = V.load<E>(x, aux, p0, p1, (int64) (base + i6)); }
         float32 v7 = 0.0f;
-        if (i7 < cols) { v7 = V.load<E>(x, (int64) (base + i7)); }
+        if (i7 < cols) { v7 = V.load<E>(x, aux, p0, p1, (int64) (base + i7)); }
         float32 acc = S1.identity();
         if (i0 < cols) { acc = S1.combine(acc, S1.lift(v0, (int64) i0)); }
         if (i1 < cols) { acc = S1.combine(acc, S1.lift(v1, (int64) i1)); }
@@ -103,7 +103,7 @@ public final class RowChain2Held<S1, S2, F, V, E> {
     public int64 maxCols() { return 2048L; }
 
     /** `rows` rows of `cols`; queued on `s`. */
-    public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, uint32 rows, uint32 cols, float32 c) {
-        held.launch(s, grid: [rows], block: [256])(out, x, cols, c);
+    public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, uint32 rows, uint32 cols, float32 c) {
+        held.launch(s, grid: [rows], block: [256])(out, x, aux, p0, p1, cols, c);
     }
 }

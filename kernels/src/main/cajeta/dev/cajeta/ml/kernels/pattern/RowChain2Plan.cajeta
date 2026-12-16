@@ -11,18 +11,39 @@ public final class RowChain2Plan<S1, S2, F, V, O, E> implements RowsPlan<E> {
     RowChain2Held<S1, S2, F, V, E> held;
     RowChain2Group<S1, S2, F, V, E> group;
     boolean byRows;
+    KernelBuffer<int32> aux;
+    KernelBuffer<int32> none;
+    uint32 p0;
+    uint32 p1;
 
     public RowChain2Plan() {
         this.rows #= heap RowChain2Rows<S1, S2, F, V, O, E>();
         this.wave #= heap RowChain2Wave<S1, S2, F, V, E, 32>();
         this.held #= heap RowChain2Held<S1, S2, F, V, E>();
         this.group #= heap RowChain2Group<S1, S2, F, V, E>();
+        this.none #= heap KernelBuffer<int32>((uint64) 1L);
+        this.aux = null;
+        this.p0 = 0;
+        this.p1 = 0;
         String rk #= this.rows.kernel();
         this.byRows = Raw.serves(rk);
         if (!this.byRows) {
             String gk #= this.group.kernel();
             RawPlan check #= Raw.prepare(gk);
         }
+    }
+
+    /** The view's arguments for the runs that follow: its index or page table and its two numbers; the plan borrows `aux`. */
+    public void bind(^KernelBuffer<int32> aux, uint32 p0, uint32 p1) {
+        this.aux = aux;
+        this.p0 = p0;
+        this.p1 = p1;
+    }
+
+    /** The bound view buffer, or the plan's own placeholder when none is bound. */
+    KernelBuffer<int32> bound() {
+        if (this.aux == null) { return this.none; }
+        return this.aux;
     }
 
     public #String kernel() { return this.kernelFor(1000000L); }
@@ -40,9 +61,9 @@ public final class RowChain2Plan<S1, S2, F, V, O, E> implements RowsPlan<E> {
     public int64 selections() { return 1L; }
 
     public void run(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, int64 rows, int64 cols, float32 c) {
-        if (this.byRows) { this.rows.runOn(s, out, x, (uint32) rows, (uint32) cols, c); }
-        else if (cols <= this.wave.maxCols()) { this.wave.runOn(s, out, x, (uint32) rows, (uint32) cols, c); }
-        else if (cols <= this.held.maxCols()) { this.held.runOn(s, out, x, (uint32) rows, (uint32) cols, c); }
-        else { this.group.runOn(s, out, x, (uint32) rows, (uint32) cols, c); }
+        if (this.byRows) { this.rows.runOn(s, out, x, this.bound(), this.p0, this.p1, (uint32) rows, (uint32) cols, c); }
+        else if (cols <= this.wave.maxCols()) { this.wave.runOn(s, out, x, this.bound(), this.p0, this.p1, (uint32) rows, (uint32) cols, c); }
+        else if (cols <= this.held.maxCols()) { this.held.runOn(s, out, x, this.bound(), this.p0, this.p1, (uint32) rows, (uint32) cols, c); }
+        else { this.group.runOn(s, out, x, this.bound(), this.p0, this.p1, (uint32) rows, (uint32) cols, c); }
     }
 }

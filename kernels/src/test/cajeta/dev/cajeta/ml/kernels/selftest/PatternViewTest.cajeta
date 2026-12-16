@@ -1,0 +1,105 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.Exact;
+import dev.cajeta.ml.kernels.pattern.Indexed;
+import dev.cajeta.ml.kernels.pattern.Map;
+import dev.cajeta.ml.kernels.pattern.Paged;
+import dev.cajeta.ml.kernels.pattern.Reduce;
+import dev.cajeta.ml.kernels.pattern.SegmentPlan;
+import dev.cajeta.ml.kernels.pattern.Strided;
+import dev.cajeta.ml.kernels.pattern.UnaryPlan;
+import dev.cajeta.ml.kernels.pattern.piece.Scale;
+import dev.cajeta.ml.kernels.pattern.piece.Sum;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 5.1.1: Map and Reduce through the Strided, Indexed and Paged views match a host reference. */
+public class PatternViewTest {
+    public PatternViewTest() { return; }
+
+    static final int64 SRC = 40000L;
+    static final int64 N = 9001L;
+
+    /** Asserts `map` scaled the viewed elements `want` by 2.5 and `red` summed them in the fixed shape. */
+    static void check(String what, UnaryPlan<float32> map, SegmentPlan<float32, float32> red, KernelBuffer<float32> x, float32[] want) {
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) PatternViewTest.N);
+        KernelBuffer<float32> sum = heap KernelBuffer<float32>((uint64) 1L);
+        KernelStream s #= KernelStream.current();
+        map.run(s, out, x, PatternViewTest.N, 2.5f);
+        red.run(s, sum, x, PatternViewTest.N, 1L);
+        s.sync();
+        float32[] ho = heap float32[PatternViewTest.N];
+        float32[] hs = heap float32[1];
+        out.download(ho);
+        sum.download(hs);
+        int64 i = 0L;
+        while (i < PatternViewTest.N) {
+            boolean ok = ho[(int32) i] == want[(int32) i] * 2.5f;
+            if (!ok) { System.stdout.println(what + " map at " + i + ": got " + ho[(int32) i] + " want " + (want[(int32) i] * 2.5f)); }
+            Assert.isTrue(ok);
+            i = i + 1L;
+        }
+        float32 model = PatternReduceTest.model(want, 0L, PatternViewTest.N, HandReduce.SUM);
+        if (!PatternReduceTest.sameBits(hs[0], model)) { System.stdout.println(what + " reduce: got " + hs[0] + " want " + model); }
+        Assert.isTrue(PatternReduceTest.sameBits(hs[0], model));
+    }
+
+    @Test
+    public void mapAndReduceReadThroughStridedIndexedAndPaged() {
+        int64[] m #= ValueCheck.mark();
+        float32[] src #= PatternReduceTest.values(PatternViewTest.SRC);
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) PatternViewTest.SRC);
+        x.upload(src);
+        float32[] want = heap float32[PatternViewTest.N];
+        int32[] table = heap int32[PatternViewTest.N];
+        KernelBuffer<int32> aux = heap KernelBuffer<int32>((uint64) PatternViewTest.N);
+
+        int64 i = 0L;
+        while (i < PatternViewTest.N) { want[(int32) i] = src[(int32) (7L + i * 4L)]; i = i + 1L; }
+        Map<Scale, Strided, float32> ms = heap Map<Scale, Strided, float32>();
+        Reduce<Sum, Strided, Exact, float32> rs = heap Reduce<Sum, Strided, Exact, float32>();
+        UnaryPlan<float32> pms #= ms.prepare();
+        SegmentPlan<float32, float32> prs #= rs.prepare();
+        pms.bind(aux, 4, 7);
+        prs.bind(aux, 4, 7);
+        PatternViewTest.check("strided", pms, prs, x, want);
+
+        i = 0L;
+        while (i < PatternViewTest.N) {
+            int64 at = (i * 7919L + 31L) % PatternViewTest.SRC;
+            table[(int32) i] = (int32) at;
+            want[(int32) i] = src[(int32) at];
+            i = i + 1L;
+        }
+        aux.upload(table);
+        Map<Scale, Indexed, float32> mi = heap Map<Scale, Indexed, float32>();
+        Reduce<Sum, Indexed, Exact, float32> ri = heap Reduce<Sum, Indexed, Exact, float32>();
+        UnaryPlan<float32> pmi #= mi.prepare();
+        SegmentPlan<float32, float32> pri #= ri.prepare();
+        pmi.bind(aux, 0, 0);
+        pri.bind(aux, 0, 0);
+        PatternViewTest.check("indexed", pmi, pri, x, want);
+
+        int64 page = 64L;
+        int64 pages = PatternViewTest.SRC / page;
+        i = 0L;
+        while (i * page < PatternViewTest.N) { table[(int32) i] = (int32) ((i * 37L + 5L) % pages); i = i + 1L; }
+        i = 0L;
+        while (i < PatternViewTest.N) {
+            want[(int32) i] = src[(int32) ((int64) table[(int32) (i / page)] * page + i % page)];
+            i = i + 1L;
+        }
+        aux.upload(table);
+        Map<Scale, Paged, float32> mp = heap Map<Scale, Paged, float32>();
+        Reduce<Sum, Paged, Exact, float32> rp = heap Reduce<Sum, Paged, Exact, float32>();
+        UnaryPlan<float32> pmp #= mp.prepare();
+        SegmentPlan<float32, float32> prp #= rp.prepare();
+        pmp.bind(aux, 64, 0);
+        prp.bind(aux, 64, 0);
+        PatternViewTest.check("paged", pmp, prp, x, want);
+        ValueCheck.credit(m);
+    }
+}

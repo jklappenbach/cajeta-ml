@@ -16,7 +16,7 @@ public final class ReduceLanes<R, V, E, A, C, uint32 W> {
 
     @Kernel(targets = {"gpu"})
     @Wave(width = W)
-    public static void lanes(KernelBuffer<A> part, KernelBuffer<E> x, uint32 segLen, uint32 chunks, uint32 blocks) {
+    public static void lanes(KernelBuffer<A> part, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, uint32 segLen, uint32 chunks, uint32 blocks) {
         uint32 g = KernelThread.globalIdX();
         uint32 lane = g % 32;
         uint32 b = g / 32;
@@ -31,7 +31,7 @@ public final class ReduceLanes<R, V, E, A, C, uint32 W> {
             uint32 base = seg * segLen;
             i = i + lane;
             while (i < end) {
-                acc = R.combine(acc, R.lift(V.load<E>(x, (int64) (base + i)), (int64) i));
+                acc = R.combine(acc, R.lift(V.load<E>(x, aux, p0, p1, (int64) (base + i)), (int64) i));
                 i = i + 32;
             }
         }
@@ -46,7 +46,7 @@ public final class ReduceLanes<R, V, E, A, C, uint32 W> {
     public #String kernel() { return "" + lanes.registeredName(); }
 
     /** The partials of `blocks` chunks (`chunks` a segment) into `part`; queued on `s`. */
-    public void runOn(KernelStream s, KernelBuffer<A> part, KernelBuffer<E> x, uint32 segLen, uint32 chunks, uint32 blocks) {
-        lanes.launch(s, grid: [(blocks + 7) / 8], block: [256])(part, x, segLen, chunks, blocks);
+    public void runOn(KernelStream s, KernelBuffer<A> part, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, uint32 segLen, uint32 chunks, uint32 blocks) {
+        lanes.launch(s, grid: [(blocks + 7) / 8], block: [256])(part, x, aux, p0, p1, segLen, chunks, blocks);
     }
 }
