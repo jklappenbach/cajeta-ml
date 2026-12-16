@@ -1,0 +1,27 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.KernelBuffer;
+
+/**
+ * Chunk bounds for ragged segments, from a table built in `prepare`: `cut[b]` is where block `b`
+ * starts in the data and `cut[blocks + 1 + b]` where its segment does; a block ends where the
+ * next starts.
+ */
+public final class Cut {
+    public Cut() { return; }
+
+    @Device
+    public static int64 base(KernelBuffer<int32> cut, uint32 segLen, uint32 chunks, uint32 blocks, uint32 b) {
+        return (int64) cut[blocks + 1 + b];
+    }
+
+    @Device
+    public static int64 first(KernelBuffer<int32> cut, uint32 segLen, uint32 chunks, uint32 blocks, uint32 b) {
+        return (int64) (cut[b] - cut[blocks + 1 + b]);
+    }
+
+    @Device
+    public static int64 last(KernelBuffer<int32> cut, uint32 segLen, uint32 chunks, uint32 blocks, uint32 b) {
+        return (int64) (cut[b + 1] - cut[blocks + 1 + b]);
+    }
+}

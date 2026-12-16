@@ -1,0 +1,142 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.collection.ArrayList;
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+
+/**
+ * A prepared {@link ReduceSegments}: the form for this device and, for each level of the shape,
+ * the table of chunk bounds built from the offsets.
+ */
+public final class SegmentsPlan<R, V, O, E, A, C> implements Plan {
+    ReduceRows<R, V, Cut, E, A> rows;
+    ReduceLanes<R, V, Cut, E, A, C, 32> lanes;
+    ReduceRows<Join<R, A>, Same, Cut, A, A> joinRows;
+    ReduceLanes<Join<R, A>, Same, Cut, A, A, C, 32> joinLanes;
+    boolean byRows;
+    KernelBuffer<int32> aux;
+    KernelBuffer<int32> none;
+    uint32 p0;
+    uint32 p1;
+    ArrayList<KernelBuffer<int32>> cuts;
+    ArrayList<int32> blocksAt;
+    KernelBuffer<A> part;
+    KernelBuffer<A> part2;
+    int64 segments;
+
+    /** The plan for segments `g` = `[offsets[g], offsets[g + 1])`. */
+    public SegmentsPlan(int32[] offsets) {
+        this.rows #= heap ReduceRows<R, V, Cut, E, A>();
+        this.lanes #= heap ReduceLanes<R, V, Cut, E, A, C, 32>();
+        this.joinRows #= heap ReduceRows<Join<R, A>, Same, Cut, A, A>();
+        this.joinLanes #= heap ReduceLanes<Join<R, A>, Same, Cut, A, A, C, 32>();
+        String rk #= this.rows.kernel();
+        this.byRows = Raw.serves(rk);
+        if (!this.byRows) {
+            String lk #= this.lanes.kernel();
+            RawPlan check #= Raw.prepare(lk);
+        }
+        this.none #= heap KernelBuffer<int32>((uint64) 1L);
+        this.aux = null;
+        this.p0 = 0;
+        this.p1 = 0;
+        this.cuts #= heap ArrayList<KernelBuffer<int32>>();
+        this.blocksAt #= heap ArrayList<int32>();
+        this.segments = (int64) offsets.count() - 1L;
+        int32[] off #= heap int32[this.segments + 1L];
+        int64 g = 0L;
+        while (g <= this.segments) { off[(int32) g] = offsets[(int32) g]; g = g + 1L; }
+        int64 most = 1L;
+        boolean more = true;
+        while (more) {
+            int64 blocks = 0L;
+            g = 0L;
+            while (g < this.segments) {
+                blocks = blocks + (int64) ReduceShape.chunks((int64) (off[(int32) (g + 1L)] - off[(int32) g]));
+                g = g + 1L;
+            }
+            int32[] table #= heap int32[2L * (blocks + 1L)];
+            int32[] next #= heap int32[this.segments + 1L];
+            int64 b = 0L;
+            more = false;
+            g = 0L;
+            while (g < this.segments) {
+                int64 start = (int64) off[(int32) g];
+                int64 len = (int64) off[(int32) (g + 1L)] - start;
+                int64 chunks = (int64) ReduceShape.chunks(len);
+                int64 per = (len + chunks - 1L) / chunks;
+                next[(int32) g] = (int32) b;
+                if (chunks > 1L) { more = true; }
+                int64 c = 0L;
+                while (c < chunks) {
+                    int64 at = c * per;
+                    if (at > len) { at = len; }
+                    table[(int32) b] = (int32) (start + at);
+                    table[(int32) (blocks + 1L + b)] = (int32) start;
+                    b = b + 1L;
+                    c = c + 1L;
+                }
+                g = g + 1L;
+            }
+            table[(int32) blocks] = off[(int32) this.segments];
+            table[(int32) (2L * blocks + 1L)] = off[(int32) this.segments];
+            next[(int32) this.segments] = (int32) blocks;
+            KernelBuffer<int32> cut = heap KernelBuffer<int32>((uint64) (2L * (blocks + 1L)));
+            cut.upload(table);
+            this.cuts.add(#cut);
+            this.blocksAt.add((int32) blocks);
+            if (blocks > most) { most = blocks; }
+            off #= next;
+        }
+        this.part #= heap KernelBuffer<A>((uint64) most);
+        this.part2 #= heap KernelBuffer<A>((uint64) most);
+    }
+
+    /** The bound view buffer, or the plan's own placeholder when none is bound. */
+    KernelBuffer<int32> bound() {
+        if (this.aux == null) { return this.none; }
+        return this.aux;
+    }
+
+    public void bind(^KernelBuffer<int32> aux, uint32 p0, uint32 p1) {
+        this.aux = aux;
+        this.p0 = p0;
+        this.p1 = p1;
+    }
+
+    public #String kernel() {
+        if (this.byRows) { return this.rows.kernel(); }
+        return this.lanes.kernel();
+    }
+
+    public boolean virtualWave() { return false; }
+
+    public int64 selections() { return 1L; }
+
+    /** How many segments the offsets describe. */
+    public int64 segments() { return this.segments; }
+
+    /** `out[g]` = the reduction of segment `g` of `x`; queued on `s`. */
+    public void run(KernelStream s, KernelBuffer<A> out, KernelBuffer<E> x) {
+        int32 levels = (int32) this.cuts.count();
+        uint32 blocks = (uint32) this.blocksAt.get(0);
+        KernelBuffer<A> dst = this.part;
+        if (levels == 1) { dst = out; }
+        KernelBuffer<int32> cut = this.cuts.get(0);
+        if (this.byRows) { this.rows.runOn(s, dst, x, this.bound(), this.p0, this.p1, cut, 0, 1, blocks); }
+        else { this.lanes.runOn(s, dst, x, this.bound(), this.p0, this.p1, cut, 0, 1, blocks); }
+        int32 k = 1;
+        while (k < levels) {
+            blocks = (uint32) this.blocksAt.get(k);
+            KernelBuffer<A> src = this.part2;
+            KernelBuffer<A> to = this.part;
+            if (k % 2 == 1) { src = this.part; to = this.part2; }
+            if (k == levels - 1) { to = out; }
+            KernelBuffer<int32> ck = this.cuts.get(k);
+            if (this.byRows) { this.joinRows.runOn(s, to, src, this.none, 0, 0, ck, 0, 1, blocks); }
+            else { this.joinLanes.runOn(s, to, src, this.none, 0, 0, ck, 0, 1, blocks); }
+            k = k + 1;
+        }
+    }
+}

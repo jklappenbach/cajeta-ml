@@ -1,0 +1,27 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.Vector;
+
+/**
+ * View: fixed-size quantized blocks decoded on read by the block piece `P` (a `quant/*Block`
+ * class); element `i` is value `i % n` of block `i / n`, `n` the values a block holds. The data
+ * is an int8 buffer in the file layout; the bound arguments are unused
+ * (kernel-patterns spec 3.2).
+ */
+public final class Blocks<P> {
+    public Blocks() { return; }
+
+    @Device
+    public static float32 load<E>(KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, int64 i) {
+        int64 per = (int64) (P.subBlocks() * P.subValues());
+        int64 blk = i / per;
+        uint32 k = (uint32) (i - blk * per);
+        int64 at = blk * (int64) P.blockBytes();
+        Vector<int32,4> ha = x.vload<16>(at + (int64) P.headOffset()).asWords();
+        Vector<int32,4> hb = x.vload<16>(at + (int64) P.head2Offset()).asWords();
+        uint32 j = k / P.subValues();
+        int32 q = P.quant((int32) x[at + (int64) P.quantByte(k)] & 255, (int32) x[at + (int64) P.planeByte(k)] & 255, k);
+        return P.add(0.0f, P.dOf(ha, hb), P.dminOf(ha, hb), 1.0f, P.scaleOf(ha, hb, j) * q, P.minOf(ha, hb, j));
+    }
+}

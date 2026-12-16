@@ -1,0 +1,189 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.Blocks;
+import dev.cajeta.ml.kernels.pattern.Exact;
+import dev.cajeta.ml.kernels.pattern.Reduce;
+import dev.cajeta.ml.kernels.pattern.SegmentPlan;
+import dev.cajeta.ml.kernels.pattern.piece.Sum;
+import dev.cajeta.ml.kernels.quant.Q2kBlock;
+import dev.cajeta.ml.kernels.quant.Q3kBlock;
+import dev.cajeta.ml.kernels.quant.Q4kBlock;
+import dev.cajeta.ml.kernels.quant.Q5kBlock;
+import dev.cajeta.ml.kernels.quant.Q6kBlock;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 5.1.2: a pattern reading Blocks over a block piece sees the values the format defines, for each format by naming its piece. */
+public class PatternBlocksTest {
+    public PatternBlocksTest() { return; }
+
+    /** Asserts `got` is `want` within float32 rounding of the format's two products. */
+    static void near(String what, int64 i, float32 got, float64 want) {
+        float64 d = (float64) got - want;
+        if (d < 0.0) { d = 0.0 - d; }
+        float64 m = want;
+        if (m < 0.0) { m = 0.0 - m; }
+        boolean ok = d <= 0.000002 * m + 0.0000001;
+        if (!ok) { System.stdout.println(what + " value " + i + ": got " + got + " want " + want); }
+        Assert.isTrue(ok);
+    }
+
+    static void caseQ4kBlock() {
+        int64 blocks = 6L;
+        int8[] raw #= BlockGemmRefTest.weight(blocks);
+        int64 bb = (int64) Q4kBlock.blockBytes();
+        KernelBuffer<int8> w = heap KernelBuffer<int8>((uint64) (blocks * bb));
+        w.upload(raw);
+        Reduce<Sum, Blocks<Q4kBlock>, Exact, int8> op = heap Reduce<Sum, Blocks<Q4kBlock>, Exact, int8>();
+        int64 n = blocks * 256L;
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> out64 = heap KernelBuffer<float32>((uint64) n);
+        SegmentPlan<int8, float32> p #= op.prepare();
+        SegmentPlan<int8, float32> p64 #= op.prepareFor(64);
+        KernelStream s #= KernelStream.current();
+        p.run(s, out, w, 1L, n);
+        p64.run(s, out64, w, 1L, n);
+        s.sync();
+        float32[] h = heap float32[n];
+        float32[] h64 = heap float32[n];
+        out.download(h);
+        out64.download(h64);
+        int64 i = 0L;
+        while (i < n) {
+            Assert.isTrue(h[(int32) i] == h64[(int32) i]);
+            float64 want = BlockGemmRefTest.element(raw, (i / 256L) * bb, i % 256L);
+            PatternBlocksTest.near("Q4kBlock", i, h[(int32) i], want);
+            i = i + 1L;
+        }
+    }
+
+    static void caseQ2kBlock() {
+        int64 blocks = 6L;
+        int8[] raw #= Q2kBlockTest.weight(blocks);
+        int64 bb = (int64) Q2kBlock.blockBytes();
+        KernelBuffer<int8> w = heap KernelBuffer<int8>((uint64) (blocks * bb));
+        w.upload(raw);
+        Reduce<Sum, Blocks<Q2kBlock>, Exact, int8> op = heap Reduce<Sum, Blocks<Q2kBlock>, Exact, int8>();
+        int64 n = blocks * 256L;
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> out64 = heap KernelBuffer<float32>((uint64) n);
+        SegmentPlan<int8, float32> p #= op.prepare();
+        SegmentPlan<int8, float32> p64 #= op.prepareFor(64);
+        KernelStream s #= KernelStream.current();
+        p.run(s, out, w, 1L, n);
+        p64.run(s, out64, w, 1L, n);
+        s.sync();
+        float32[] h = heap float32[n];
+        float32[] h64 = heap float32[n];
+        out.download(h);
+        out64.download(h64);
+        int64 i = 0L;
+        while (i < n) {
+            Assert.isTrue(h[(int32) i] == h64[(int32) i]);
+            float64 want = Q2kBlockTest.element(raw, (i / 256L) * bb, i % 256L);
+            PatternBlocksTest.near("Q2kBlock", i, h[(int32) i], want);
+            i = i + 1L;
+        }
+    }
+
+    static void caseQ3kBlock() {
+        int64 blocks = 6L;
+        int8[] raw #= Q3kBlockTest.weight(blocks);
+        int64 bb = (int64) Q3kBlock.blockBytes();
+        KernelBuffer<int8> w = heap KernelBuffer<int8>((uint64) (blocks * bb));
+        w.upload(raw);
+        Reduce<Sum, Blocks<Q3kBlock>, Exact, int8> op = heap Reduce<Sum, Blocks<Q3kBlock>, Exact, int8>();
+        int64 n = blocks * 256L;
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> out64 = heap KernelBuffer<float32>((uint64) n);
+        SegmentPlan<int8, float32> p #= op.prepare();
+        SegmentPlan<int8, float32> p64 #= op.prepareFor(64);
+        KernelStream s #= KernelStream.current();
+        p.run(s, out, w, 1L, n);
+        p64.run(s, out64, w, 1L, n);
+        s.sync();
+        float32[] h = heap float32[n];
+        float32[] h64 = heap float32[n];
+        out.download(h);
+        out64.download(h64);
+        int64 i = 0L;
+        while (i < n) {
+            Assert.isTrue(h[(int32) i] == h64[(int32) i]);
+            float64 want = Q3kBlockTest.element(raw, (i / 256L) * bb, i % 256L);
+            PatternBlocksTest.near("Q3kBlock", i, h[(int32) i], want);
+            i = i + 1L;
+        }
+    }
+
+    static void caseQ5kBlock() {
+        int64 blocks = 6L;
+        int8[] raw #= Q5kBlockTest.weight(blocks);
+        int64 bb = (int64) Q5kBlock.blockBytes();
+        KernelBuffer<int8> w = heap KernelBuffer<int8>((uint64) (blocks * bb));
+        w.upload(raw);
+        Reduce<Sum, Blocks<Q5kBlock>, Exact, int8> op = heap Reduce<Sum, Blocks<Q5kBlock>, Exact, int8>();
+        int64 n = blocks * 256L;
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> out64 = heap KernelBuffer<float32>((uint64) n);
+        SegmentPlan<int8, float32> p #= op.prepare();
+        SegmentPlan<int8, float32> p64 #= op.prepareFor(64);
+        KernelStream s #= KernelStream.current();
+        p.run(s, out, w, 1L, n);
+        p64.run(s, out64, w, 1L, n);
+        s.sync();
+        float32[] h = heap float32[n];
+        float32[] h64 = heap float32[n];
+        out.download(h);
+        out64.download(h64);
+        int64 i = 0L;
+        while (i < n) {
+            Assert.isTrue(h[(int32) i] == h64[(int32) i]);
+            float64 want = Q5kBlockTest.element(raw, (i / 256L) * bb, i % 256L);
+            PatternBlocksTest.near("Q5kBlock", i, h[(int32) i], want);
+            i = i + 1L;
+        }
+    }
+
+    static void caseQ6kBlock() {
+        int64 blocks = 6L;
+        int8[] raw #= Q6kBlockTest.weight(blocks);
+        int64 bb = (int64) Q6kBlock.blockBytes();
+        KernelBuffer<int8> w = heap KernelBuffer<int8>((uint64) (blocks * bb));
+        w.upload(raw);
+        Reduce<Sum, Blocks<Q6kBlock>, Exact, int8> op = heap Reduce<Sum, Blocks<Q6kBlock>, Exact, int8>();
+        int64 n = blocks * 256L;
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> out64 = heap KernelBuffer<float32>((uint64) n);
+        SegmentPlan<int8, float32> p #= op.prepare();
+        SegmentPlan<int8, float32> p64 #= op.prepareFor(64);
+        KernelStream s #= KernelStream.current();
+        p.run(s, out, w, 1L, n);
+        p64.run(s, out64, w, 1L, n);
+        s.sync();
+        float32[] h = heap float32[n];
+        float32[] h64 = heap float32[n];
+        out.download(h);
+        out64.download(h64);
+        int64 i = 0L;
+        while (i < n) {
+            Assert.isTrue(h[(int32) i] == h64[(int32) i]);
+            float64 want = Q6kBlockTest.element(raw, (i / 256L) * bb, i % 256L);
+            PatternBlocksTest.near("Q6kBlock", i, h[(int32) i], want);
+            i = i + 1L;
+        }
+    }
+
+    @Test
+    public void everyFormatDecodesThroughItsBlockPiece() {
+        int64[] m #= ValueCheck.mark();
+        PatternBlocksTest.caseQ4kBlock();
+        PatternBlocksTest.caseQ2kBlock();
+        PatternBlocksTest.caseQ3kBlock();
+        PatternBlocksTest.caseQ5kBlock();
+        PatternBlocksTest.caseQ6kBlock();
+        ValueCheck.credit(m);
+    }
+}

@@ -8,10 +8,11 @@ import cajeta.xpu.Vector;
 
 /**
  * Reduce, cpu form: a work item owns one chunk and keeps the 32 lane partials of the fixed
- * shape ({@link ReduceShape}) in two vectors, then joins them in the shape's tree.
+ * shape ({@link ReduceShape}) in two vectors, then joins them in the shape's tree. `B` gives a
+ * chunk's bounds: {@link Even} by arithmetic, {@link Cut} from a table.
  */
 @Unfused(deep = true)
-public final class ReduceRows<R, V, E, A> {
+public final class ReduceRows<R, V, B, E, A> {
     public ReduceRows() { return; }
 
     @Device
@@ -37,16 +38,12 @@ public final class ReduceRows<R, V, E, A> {
     }
 
     @Kernel(targets = {"cpu"})
-    public static void rows(KernelBuffer<A> part, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, uint32 segLen, uint32 chunks, uint32 blocks) {
+    public static void rows(KernelBuffer<A> part, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, KernelBuffer<int32> cut, uint32 segLen, uint32 chunks, uint32 blocks) {
         uint32 b = KernelThread.globalIdX();
         if (b < blocks) {
-            uint32 seg = b / chunks;
-            uint32 chunk = b - seg * chunks;
-            int64 per = (int64) ((segLen + chunks - 1) / chunks);
-            int64 i = (int64) chunk * per;
-            int64 end = i + per;
-            if (end > (int64) segLen) { end = (int64) segLen; }
-            int64 base = (int64) seg * (int64) segLen;
+            int64 base = B.base(cut, segLen, chunks, blocks, b);
+            int64 i = B.first(cut, segLen, chunks, blocks, b);
+            int64 end = B.last(cut, segLen, chunks, blocks, b);
             A id = R.identity();
             Vector<A,16> a0 = heap Vector<A,16>(id, id, id, id, id, id, id, id, id, id, id, id, id, id, id, id);
             Vector<A,16> a1 = a0;
@@ -69,7 +66,7 @@ public final class ReduceRows<R, V, E, A> {
     public #String kernel() { return "" + rows.registeredName(); }
 
     /** The partials of `blocks` chunks (`chunks` a segment) into `part`; queued on `s`. */
-    public void runOn(KernelStream s, KernelBuffer<A> part, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, uint32 segLen, uint32 chunks, uint32 blocks) {
-        rows.launch(s, grid: [(blocks + 7) / 8], block: [8])(part, x, aux, p0, p1, segLen, chunks, blocks);
+    public void runOn(KernelStream s, KernelBuffer<A> part, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, KernelBuffer<int32> cut, uint32 segLen, uint32 chunks, uint32 blocks) {
+        rows.launch(s, grid: [(blocks + 7) / 8], block: [8])(part, x, aux, p0, p1, cut, segLen, chunks, blocks);
     }
 }

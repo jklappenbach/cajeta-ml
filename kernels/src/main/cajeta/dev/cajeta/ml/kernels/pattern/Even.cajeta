@@ -1,0 +1,30 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.KernelBuffer;
+
+/** Chunk bounds for equal segments: block `b` is chunk `b % chunks` of segment `b / chunks`; `cut` is unused. */
+public final class Even {
+    public Even() { return; }
+
+    /** Where the block's segment starts in the data. */
+    @Device
+    public static int64 base(KernelBuffer<int32> cut, uint32 segLen, uint32 chunks, uint32 blocks, uint32 b) {
+        return (int64) (b / chunks) * (int64) segLen;
+    }
+
+    /** The block's first element, counted from its segment's start. */
+    @Device
+    public static int64 first(KernelBuffer<int32> cut, uint32 segLen, uint32 chunks, uint32 blocks, uint32 b) {
+        uint32 per = (segLen + chunks - 1) / chunks;
+        return (int64) ((b - (b / chunks) * chunks) * per);
+    }
+
+    /** One past the block's last element, counted from its segment's start. */
+    @Device
+    public static int64 last(KernelBuffer<int32> cut, uint32 segLen, uint32 chunks, uint32 blocks, uint32 b) {
+        uint32 per = (segLen + chunks - 1) / chunks;
+        uint32 end = (b - (b / chunks) * chunks) * per + per;
+        if (end > segLen) { end = segLen; }
+        return (int64) end;
+    }
+}
