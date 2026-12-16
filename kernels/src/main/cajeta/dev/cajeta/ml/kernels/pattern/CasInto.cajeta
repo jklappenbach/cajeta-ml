@@ -1,0 +1,24 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.KernelBuffer;
+
+/**
+ * Combine class for {@link Accumulate}: the combine of piece `R` in a compare-exchange loop. `R`
+ * must declare `commutative()`, since writers arrive in any order (kernel-patterns spec 5.1.3).
+ * The destination is an integer buffer: the device's compare-exchange takes no other.
+ */
+public final class CasInto<R> {
+    public CasInto() { return; }
+
+    @Device
+    public static void into<T>(KernelBuffer<T> out, int64 at, T v) {
+        int32 ok = R.commutative();
+        T seen = out[at];
+        boolean done = false;
+        while (!done) {
+            T want = (T) R.combine((float32) seen, (float32) v);
+            T was = out.atomicCompareExchange(at, seen, want);
+            if (was == seen) { done = true; } else { seen = was; }
+        }
+    }
+}

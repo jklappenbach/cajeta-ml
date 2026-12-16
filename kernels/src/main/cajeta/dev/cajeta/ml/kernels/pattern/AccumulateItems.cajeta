@@ -1,0 +1,24 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+
+/** Accumulate: `L.lift(x[i], i)` combined into `out[G.at(i)]` by the atomic of class `K`, one item a work item. */
+public final class AccumulateItems<G, L, K, E, T> {
+    public AccumulateItems() { return; }
+
+    @Kernel
+    public static void run(KernelBuffer<T> out, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, uint32 n) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < n) { K.into<T>(out, G.at(aux, p0, p1, (int64) i), (T) L.lift((float32) x[i], (int64) i)); }
+    }
+
+    public #String kernel() { return "" + run.registeredName(); }
+
+    public void runOn(KernelStream s, KernelBuffer<T> out, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, int64 n) {
+        uint32 un = (uint32) n;
+        run.launch(s, grid: [(un + 255) / 256], block: [256])(out, x, aux, p0, p1, un);
+    }
+}

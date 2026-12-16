@@ -1,0 +1,252 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.Accumulate;
+import dev.cajeta.ml.kernels.pattern.AddInto;
+import dev.cajeta.ml.kernels.pattern.CasInto;
+import dev.cajeta.ml.kernels.pattern.Gather;
+import dev.cajeta.ml.kernels.pattern.MaxInto;
+import dev.cajeta.ml.kernels.pattern.MinInto;
+import dev.cajeta.ml.kernels.pattern.MovePlan;
+import dev.cajeta.ml.kernels.pattern.OneWriter;
+import dev.cajeta.ml.kernels.pattern.SameValue;
+import dev.cajeta.ml.kernels.pattern.Scatter;
+import dev.cajeta.ml.kernels.pattern.Stored;
+import dev.cajeta.ml.kernels.pattern.piece.ArgMaxKey;
+import dev.cajeta.ml.kernels.pattern.piece.Pass;
+import dev.cajeta.ml.kernels.pattern.piece.Sum;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 6.1.1 to 6.1.5: Gather, Scatter and Accumulate against the hand kernels and a host reference. */
+public class PatternMoveTest {
+    public PatternMoveTest() { return; }
+
+    static final int64 N = 20000L;
+    static final int64 BINS = 257L;
+
+    static #float32[] floats() {
+        float32[] h = heap float32[PatternMoveTest.N];
+        int64 i = 0L;
+        while (i < PatternMoveTest.N) { h[(int32) i] = (float32) ((i * 7919L) % 2003L - 1001L) * 0.25f; i = i + 1L; }
+        return #h;
+    }
+
+    /** A permutation of 0..N-1. */
+    static #int32[] permutation() {
+        int32[] h = heap int32[PatternMoveTest.N];
+        int64 i = 0L;
+        while (i < PatternMoveTest.N) { h[(int32) i] = (int32) ((i * 7919L + 11L) % PatternMoveTest.N); i = i + 1L; }
+        return #h;
+    }
+
+    /** Destinations in 0..BINS-1, many items each. */
+    static #int32[] bins() {
+        int32[] h = heap int32[PatternMoveTest.N];
+        int64 i = 0L;
+        while (i < PatternMoveTest.N) { h[(int32) i] = (int32) ((i * 31L + (i / 7L)) % PatternMoveTest.BINS); i = i + 1L; }
+        return #h;
+    }
+
+    static void sameFloats(String what, KernelBuffer<float32> a, KernelBuffer<float32> b, int64 n) {
+        float32[] ha = heap float32[n];
+        float32[] hb = heap float32[n];
+        a.download(ha);
+        b.download(hb);
+        int64 i = 0L;
+        while (i < n) {
+            if (ha[(int32) i] != hb[(int32) i]) { System.stdout.println(what + " at " + i + ": got " + ha[(int32) i] + " want " + hb[(int32) i]); }
+            Assert.isTrue(ha[(int32) i] == hb[(int32) i]);
+            i = i + 1L;
+        }
+    }
+
+    @Test
+    public void gatherAndScatterMatchTheHandKernels() {
+        int64[] m #= ValueCheck.mark();
+        float32[] hx #= PatternMoveTest.floats();
+        int32[] hp #= PatternMoveTest.permutation();
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) PatternMoveTest.N);
+        KernelBuffer<int32> idx = heap KernelBuffer<int32>((uint64) PatternMoveTest.N);
+        x.upload(hx);
+        idx.upload(hp);
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) PatternMoveTest.N);
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) PatternMoveTest.N);
+        KernelStream s #= KernelStream.current();
+
+        Gather<Stored, float32> g = heap Gather<Stored, float32>();
+        MovePlan<float32, float32> pg #= g.prepare();
+        pg.bind(idx, 0, 0);
+        pg.run(s, a, x, PatternMoveTest.N);
+        HandMoves.gather(b, x, idx, PatternMoveTest.N);
+        s.sync();
+        PatternMoveTest.sameFloats("gather", a, b, PatternMoveTest.N);
+
+        Scatter<Stored, OneWriter, float32> sc = heap Scatter<Stored, OneWriter, float32>();
+        MovePlan<float32, float32> ps #= sc.prepare();
+        ps.bind(idx, 0, 0);
+        ps.run(s, a, x, PatternMoveTest.N);
+        HandMoves.scatter(b, x, idx, PatternMoveTest.N);
+        s.sync();
+        PatternMoveTest.sameFloats("scatter", a, b, PatternMoveTest.N);
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void aSameValueScatterLeavesTheSharedValue() {
+        int64[] m #= ValueCheck.mark();
+        int32[] hb #= PatternMoveTest.bins();
+        float32[] hx = heap float32[PatternMoveTest.N];
+        int64 i = 0L;
+        while (i < PatternMoveTest.N) { hx[(int32) i] = (float32) hb[(int32) i] * 3.0f + 1.0f; i = i + 1L; }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) PatternMoveTest.N);
+        KernelBuffer<int32> idx = heap KernelBuffer<int32>((uint64) PatternMoveTest.N);
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) PatternMoveTest.BINS);
+        x.upload(hx);
+        idx.upload(hb);
+        Scatter<Stored, SameValue, float32> sc = heap Scatter<Stored, SameValue, float32>();
+        MovePlan<float32, float32> p #= sc.prepare();
+        p.bind(idx, 0, 0);
+        KernelStream s #= KernelStream.current();
+        p.run(s, out, x, PatternMoveTest.N);
+        s.sync();
+        float32[] h = heap float32[PatternMoveTest.BINS];
+        out.download(h);
+        i = 0L;
+        while (i < PatternMoveTest.BINS) { Assert.isTrue(h[(int32) i] == (float32) i * 3.0f + 1.0f); i = i + 1L; }
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void accumulateByEachCombineClassMatchesTheHost() {
+        int64[] m #= ValueCheck.mark();
+        int32[] hb #= PatternMoveTest.bins();
+        int32[] hv = heap int32[PatternMoveTest.N];
+        int64 i = 0L;
+        while (i < PatternMoveTest.N) { hv[(int32) i] = (int32) ((i * 7919L) % 2003L - 1001L); i = i + 1L; }
+        int32[] wantAdd = heap int32[PatternMoveTest.BINS];
+        int32[] wantMin = heap int32[PatternMoveTest.BINS];
+        int32[] wantMax = heap int32[PatternMoveTest.BINS];
+        i = 0L;
+        while (i < PatternMoveTest.BINS) { wantMin[(int32) i] = 1000000; wantMax[(int32) i] = 0 - 1000000; i = i + 1L; }
+        i = 0L;
+        while (i < PatternMoveTest.N) {
+            int32 d = hb[(int32) i];
+            int32 v = hv[(int32) i];
+            wantAdd[d] = wantAdd[d] + v;
+            if (v < wantMin[d]) { wantMin[d] = v; }
+            if (v > wantMax[d]) { wantMax[d] = v; }
+            i = i + 1L;
+        }
+        KernelBuffer<int32> x = heap KernelBuffer<int32>((uint64) PatternMoveTest.N);
+        KernelBuffer<int32> idx = heap KernelBuffer<int32>((uint64) PatternMoveTest.N);
+        x.upload(hv);
+        idx.upload(hb);
+        KernelBuffer<int32> oa = heap KernelBuffer<int32>((uint64) PatternMoveTest.BINS);
+        KernelBuffer<int32> ob = heap KernelBuffer<int32>((uint64) PatternMoveTest.BINS);
+        KernelBuffer<int32> omin = heap KernelBuffer<int32>((uint64) PatternMoveTest.BINS);
+        KernelBuffer<int32> omax = heap KernelBuffer<int32>((uint64) PatternMoveTest.BINS);
+        int32[] zero = heap int32[PatternMoveTest.BINS];
+        oa.upload(zero);
+        ob.upload(zero);
+        omin.upload(wantMin);
+        omax.upload(wantMax);
+        int32[] big = heap int32[PatternMoveTest.BINS];
+        int32[] small = heap int32[PatternMoveTest.BINS];
+        i = 0L;
+        while (i < PatternMoveTest.BINS) { big[(int32) i] = 1000000; small[(int32) i] = 0 - 1000000; i = i + 1L; }
+        omin.upload(big);
+        omax.upload(small);
+        KernelStream s #= KernelStream.current();
+        Accumulate<Stored, Pass, AddInto, int32, int32> add = heap Accumulate<Stored, Pass, AddInto, int32, int32>();
+        Accumulate<Stored, Pass, MinInto, int32, int32> mn = heap Accumulate<Stored, Pass, MinInto, int32, int32>();
+        Accumulate<Stored, Pass, MaxInto, int32, int32> mx = heap Accumulate<Stored, Pass, MaxInto, int32, int32>();
+        MovePlan<int32, int32> pa #= add.prepare();
+        MovePlan<int32, int32> pn #= mn.prepare();
+        MovePlan<int32, int32> px #= mx.prepare();
+        pa.bind(idx, 0, 0);
+        pn.bind(idx, 0, 0);
+        px.bind(idx, 0, 0);
+        pa.run(s, oa, x, PatternMoveTest.N);
+        pn.run(s, omin, x, PatternMoveTest.N);
+        px.run(s, omax, x, PatternMoveTest.N);
+        HandMoves.scatterAdd(ob, x, idx, PatternMoveTest.N);
+        s.sync();
+        int32[] ha = heap int32[PatternMoveTest.BINS];
+        int32[] hh = heap int32[PatternMoveTest.BINS];
+        int32[] hn = heap int32[PatternMoveTest.BINS];
+        int32[] hx = heap int32[PatternMoveTest.BINS];
+        oa.download(ha);
+        ob.download(hh);
+        omin.download(hn);
+        omax.download(hx);
+        i = 0L;
+        while (i < PatternMoveTest.BINS) {
+            Assert.isTrue(ha[(int32) i] == wantAdd[(int32) i] && ha[(int32) i] == hh[(int32) i]);
+            Assert.isTrue(hn[(int32) i] == wantMin[(int32) i]);
+            Assert.isTrue(hx[(int32) i] == wantMax[(int32) i]);
+            i = i + 1L;
+        }
+
+        KernelBuffer<int32> oc = heap KernelBuffer<int32>((uint64) PatternMoveTest.BINS);
+        oc.upload(zero);
+        Accumulate<Stored, Pass, CasInto<Sum>, int32, int32> cas = heap Accumulate<Stored, Pass, CasInto<Sum>, int32, int32>();
+        MovePlan<int32, int32> pc #= cas.prepare();
+        pc.bind(idx, 0, 0);
+        pc.run(s, oc, x, PatternMoveTest.N);
+        s.sync();
+        int32[] hc = heap int32[PatternMoveTest.BINS];
+        oc.download(hc);
+        i = 0L;
+        while (i < PatternMoveTest.BINS) {
+            if (hc[(int32) i] != wantAdd[(int32) i]) { System.stdout.println("cas bin " + i + ": got " + hc[(int32) i] + " want " + wantAdd[(int32) i]); }
+            Assert.isTrue(hc[(int32) i] == wantAdd[(int32) i]);
+            i = i + 1L;
+        }
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void aPackedKeyWinnerLeavesTheWinnersPayload() {
+        int64[] m #= ValueCheck.mark();
+        int32[] hb #= PatternMoveTest.bins();
+        float32[] hv #= PatternMoveTest.floats();
+        int64[] want = heap int64[PatternMoveTest.BINS];
+        float32[] best = heap float32[PatternMoveTest.BINS];
+        int64 i = 0L;
+        while (i < PatternMoveTest.BINS) { want[(int32) i] = -1L; i = i + 1L; }
+        i = 0L;
+        while (i < PatternMoveTest.N) {
+            int32 d = hb[(int32) i];
+            if (want[d] < 0L || hv[(int32) i] > best[d]) { want[d] = i; best[d] = hv[(int32) i]; }
+            i = i + 1L;
+        }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) PatternMoveTest.N);
+        KernelBuffer<int32> idx = heap KernelBuffer<int32>((uint64) PatternMoveTest.N);
+        KernelBuffer<int64> out = heap KernelBuffer<int64>((uint64) PatternMoveTest.BINS);
+        int64[] low = heap int64[PatternMoveTest.BINS];
+        i = 0L;
+        while (i < PatternMoveTest.BINS) { low[(int32) i] = 0L - 9223372036854775807L - 1L; i = i + 1L; }
+        x.upload(hv);
+        idx.upload(hb);
+        out.upload(low);
+        Accumulate<Stored, ArgMaxKey, MaxInto, float32, int64> win = heap Accumulate<Stored, ArgMaxKey, MaxInto, float32, int64>();
+        MovePlan<float32, int64> p #= win.prepare();
+        p.bind(idx, 0, 0);
+        KernelStream s #= KernelStream.current();
+        p.run(s, out, x, PatternMoveTest.N);
+        s.sync();
+        int64[] h = heap int64[PatternMoveTest.BINS];
+        out.download(h);
+        i = 0L;
+        while (i < PatternMoveTest.BINS) {
+            int64 got = ArgMaxKey.index(h[(int32) i]);
+            if (got != want[(int32) i]) { System.stdout.println("winner bin " + i + ": got " + got + " want " + want[(int32) i]); }
+            Assert.isTrue(got == want[(int32) i]);
+            i = i + 1L;
+        }
+        ValueCheck.credit(m);
+    }
+}
