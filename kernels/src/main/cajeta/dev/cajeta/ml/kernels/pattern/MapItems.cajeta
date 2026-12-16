@@ -1,0 +1,25 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+
+/** Map form: one element a work item, piece `F` over view `V` at element type `E`. */
+public final class MapItems<F, V, E> {
+    public MapItems() { return; }
+
+    @Kernel
+    public static void run(KernelBuffer<E> out, KernelBuffer<E> x, uint32 n, float32 c) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < n) { out[i] = (E) F.apply(V.load<E>(x, (int64) i), c); }
+    }
+
+    public #String kernel() { return "" + run.registeredName(); }
+
+    /** `out[i] = F(x[i], c)` for `n` elements, queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, int64 n, float32 c) {
+        uint32 un = (uint32) n;
+        run.launch(s, grid: [(un + 255) / 256], block: [256])(out, x, un, c);
+    }
+}

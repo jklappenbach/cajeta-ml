@@ -1,0 +1,90 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.Elementwise;
+import dev.cajeta.ml.kernels.pattern.Map;
+import dev.cajeta.ml.kernels.pattern.MapPlan;
+import dev.cajeta.ml.kernels.pattern.Rows;
+import dev.cajeta.ml.kernels.pattern.piece.Exp;
+import dev.cajeta.ml.kernels.pattern.piece.Log;
+import dev.cajeta.ml.kernels.pattern.piece.Neg;
+import dev.cajeta.ml.kernels.pattern.piece.Pow;
+import dev.cajeta.ml.kernels.pattern.piece.Recip;
+import dev.cajeta.ml.kernels.pattern.piece.Scale;
+import dev.cajeta.ml.kernels.pattern.piece.Sqrt;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 2.1.1: Map over Rows gives the bits of Elementwise's kernel for each of its operations. */
+public class PatternMapTest {
+    public PatternMapTest() { return; }
+
+    static final int64 N = 1003L;
+
+    /** Values in [-6.2, 6.3] stepping by 0.1, with zero. */
+    static #KernelBuffer<float32> input() {
+        float32[] src = heap float32[PatternMapTest.N];
+        int64 i = 0L;
+        while (i < PatternMapTest.N) { src[(int32) i] = (float32) ((i * 37L) % 126L - 62L) * 0.1f; i = i + 1L; }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) PatternMapTest.N);
+        x.upload(src);
+        return #x;
+    }
+
+    /** Asserts `got` holds the hand kernel's result for `kind` and `c` on `x`, NaN matching NaN. */
+    static void same(String what, KernelBuffer<float32> got, KernelBuffer<float32> x, int32 kind, float32 c) {
+        KernelBuffer<float32> ref = heap KernelBuffer<float32>((uint64) PatternMapTest.N);
+        Elementwise.map<float32>(ref, x, PatternMapTest.N, kind, c);
+        KernelStream s #= KernelStream.current();
+        s.sync();
+        float32[] a = heap float32[PatternMapTest.N];
+        float32[] b = heap float32[PatternMapTest.N];
+        got.download(a);
+        ref.download(b);
+        int64 i = 0L;
+        while (i < PatternMapTest.N) {
+            float32 u = a[(int32) i];
+            float32 w = b[(int32) i];
+            boolean ok = u == w || (u != u && w != w);
+            if (!ok) { System.stdout.println(what + " at " + i + ": got " + u + " want " + w); }
+            Assert.isTrue(ok);
+            i = i + 1L;
+        }
+    }
+
+    static void mapCase<F>(String what, int32 kind, float32 c) {
+        KernelBuffer<float32> x #= PatternMapTest.input();
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) PatternMapTest.N);
+        int64[] m #= ValueCheck.mark();
+        Map<F, Rows, float32> op = heap Map<F, Rows, float32>();
+        MapPlan<F, Rows, float32> p #= op.prepare();
+        KernelStream s #= KernelStream.current();
+        p.run(s, out, x, PatternMapTest.N, c);
+        PatternMapTest.same(what, out, x, kind, c);
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void mapOverRowsMatchesTheElementwiseKernel() {
+        PatternMapTest.mapCase<Neg>("neg", Elementwise.NEG, 0.0f);
+        PatternMapTest.mapCase<Exp>("exp", Elementwise.EXP, 0.0f);
+        PatternMapTest.mapCase<Log>("log", Elementwise.LOG, 0.0f);
+        PatternMapTest.mapCase<Sqrt>("sqrt", Elementwise.SQRT, 0.0f);
+        PatternMapTest.mapCase<Pow>("pow 3", Elementwise.POW, 3.0f);
+        PatternMapTest.mapCase<Pow>("pow 2", Elementwise.POW, 2.0f);
+        PatternMapTest.mapCase<Pow>("pow 1.5", Elementwise.POW, 1.5f);
+        PatternMapTest.mapCase<Recip>("recip", Elementwise.RECIP, 0.0f);
+        PatternMapTest.mapCase<Scale>("scale", Elementwise.SCALE, 2.5f);
+    }
+
+    @Test
+    public void aPlanNamesItsKernelAndTakesNoVirtualWave() {
+        Map<Neg, Rows, float32> op = heap Map<Neg, Rows, float32>();
+        MapPlan<Neg, Rows, float32> p #= op.prepare();
+        String k #= p.kernel();
+        Assert.isTrue(k.contains("MapItems"));
+        Assert.isTrue(!p.virtualWave());
+    }
+}

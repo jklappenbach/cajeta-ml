@@ -82,6 +82,17 @@ if bad=$(grep -nE '\b(Shared|Barrier|KernelThread|Workgroup|CooperativeMatrix|Ti
 fi
 echo ">> pieces: quant/ names no tile, barrier, shared memory or work-item index"
 
+# kernel-patterns 2.1.5 (spec 2.2): a pattern piece is plain arithmetic, so pattern/piece/ names
+# no wave, tile, barrier, shared memory or work-item index. PIECE_DIR overrides the directory.
+piece_dir="${PIECE_DIR:-$here/src/main/cajeta/dev/cajeta/ml/kernels/pattern/piece}"
+if bad=$(grep -HnE '\b(Wave|Group|Shared|Barrier|KernelThread|Workgroup|CooperativeMatrix|TileOps|WaveVector|AsyncCopy)\b|\bshared[[:space:]]' \
+        "$piece_dir"/*.cajeta); then
+    echo "a pattern piece names a device construct (kernel-patterns spec 2.2):" >&2
+    echo "$bad" >&2
+    exit 1
+fi
+echo ">> pieces: pattern/piece/ names no wave, tile, barrier, shared memory or work-item index"
+
 echo ">> building the kernels library .cja"
 "$CAJETA" --emit=cja -o "$out/kernels.cja" --classpath="$unit_cja" \
     dev.cajeta.ml.kernels.Kernels.version "$here/src/main/cajeta" "$out" >/dev/null
