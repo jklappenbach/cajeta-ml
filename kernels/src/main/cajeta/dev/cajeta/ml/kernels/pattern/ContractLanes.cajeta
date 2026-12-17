@@ -23,12 +23,12 @@ public final class ContractLanes<L, X, S, A, B> {
         uint32 lane = KernelThread.x();
         uint32 g = Workgroup.x();
         uint32 t = g / nrows;
-        uint32 wb = (g - t * nrows) * cols;
+        uint32 r = g - t * nrows;
         uint32 xb = t * cols;
         float32 acc = S.identity();
         uint32 k = lane;
         while (k < cols) {
-            acc = S.sum(acc, S.mul(L.load<A>(w, none, 0, 0, (int64) (wb + k)), X.load<B>(x, none, 0, 0, (int64) (xb + k))));
+            acc = S.sum(acc, S.mul(L.load<A>(w, none, 0, 0, L.cell(r, k, nrows, cols)), X.load<B>(x, none, 0, 0, (int64) (xb + k))));
             k = k + 32;
         }
         part[lane] = acc;

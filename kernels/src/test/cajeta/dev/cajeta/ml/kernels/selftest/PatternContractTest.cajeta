@@ -5,6 +5,7 @@ import cajeta.lang.System;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.Columns;
 import dev.cajeta.ml.kernels.pattern.Contract;
 import dev.cajeta.ml.kernels.pattern.ContractPlan;
 import dev.cajeta.ml.kernels.pattern.Rows;
@@ -48,12 +49,22 @@ public class PatternContractTest {
     }
 
     static void contractCase(ContractPlan<float32, float32> p, boolean minPlus, int64 tokens, int64 rows, int64 cols) {
+        PatternContractTest.layoutCase(p, minPlus, tokens, rows, cols, false);
+    }
+
+    /** One size against the host model; `byColumns` uploads the left operand column by column. */
+    static void layoutCase(ContractPlan<float32, float32> p, boolean minPlus, int64 tokens, int64 rows, int64 cols, boolean byColumns) {
         float32[] hw #= PatternChainTest.values(rows * cols, 3L);
         float32[] hx #= PatternChainTest.values(tokens * cols, 11L);
         KernelBuffer<float32> w = heap KernelBuffer<float32>((uint64) (rows * cols));
         KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (tokens * cols));
         KernelBuffer<float32> y = heap KernelBuffer<float32>((uint64) (tokens * rows));
-        w.upload(hw);
+        if (byColumns) {
+            float32[] hc = heap float32[rows * cols];
+            int64 q = 0L;
+            while (q < rows * cols) { hc[(int32) ((q % cols) * rows + q / cols)] = hw[(int32) q]; q = q + 1L; }
+            w.upload(hc);
+        } else { w.upload(hw); }
         x.upload(hx);
         KernelStream s #= KernelStream.current();
         p.run(s, y, w, x, tokens, rows, cols);
@@ -97,5 +108,59 @@ public class PatternContractTest {
         PatternContractTest.contractCase(p, false, 3L, 129L, 4096L);
         PatternContractTest.contractCase(p, false, 1L, 1L, 33L);
         ValueCheck.credit(m);
+    }
+
+    /** kernel-patterns 7.1.2: over dense rows and columns, the mat-vec's and the dense GEMM's values. */
+    @Test
+    public void aDenseContractGivesTheMatVecAndTheGemm() {
+        int64[] m #= ValueCheck.mark();
+        Contract<Columns, Rows, AddMul, float32, float32> byCols = heap Contract<Columns, Rows, AddMul, float32, float32>();
+        ContractPlan<float32, float32> pc #= byCols.prepare();
+        PatternContractTest.layoutCase(pc, false, 5L, 37L, 1000L, true);
+        PatternContractTest.layoutCase(pc, false, 2L, 129L, 64L, true);
+
+        int64 tokens = 130L;
+        int64 rows = 200L;
+        int64 cols = 384L;
+        float32[] hw #= PatternChainTest.values(rows * cols, 3L);
+        float32[] hx #= PatternChainTest.values(tokens * cols, 11L);
+        KernelBuffer<float32> w = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (tokens * cols));
+        KernelBuffer<float32> ya = heap KernelBuffer<float32>((uint64) (tokens * rows));
+        KernelBuffer<float32> yb = heap KernelBuffer<float32>((uint64) (tokens * rows));
+        w.upload(hw);
+        x.upload(hx);
+        KernelStream s #= KernelStream.current();
+        pc.run(s, ya, w, x, tokens, rows, cols);
+        HandContract.gemm(yb, x, w, tokens, rows, cols);
+        s.sync();
+        PatternContractTest.close("gemm", ya, yb, tokens * rows);
+
+        Contract<Rows, Rows, AddMul, float32, float32> byRows = heap Contract<Rows, Rows, AddMul, float32, float32>();
+        ContractPlan<float32, float32> pr #= byRows.prepare();
+        KernelBuffer<float32> va = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> vb = heap KernelBuffer<float32>((uint64) rows);
+        pr.run(s, va, w, x, 1L, rows, cols);
+        HandContract.matvec(vb, w, x, rows, cols);
+        s.sync();
+        PatternContractTest.close("matvec", va, vb, rows);
+        ValueCheck.credit(m);
+    }
+
+    /** Asserts `a` and `b` agree within 1e-4 relative over `n` values. */
+    static void close(String what, KernelBuffer<float32> a, KernelBuffer<float32> b, int64 n) {
+        float32[] ha = heap float32[n];
+        float32[] hb = heap float32[n];
+        a.download(ha);
+        b.download(hb);
+        int64 i = 0L;
+        while (i < n) {
+            float32 d = ha[(int32) i] - hb[(int32) i];
+            if (d < 0.0f) { d = 0.0f - d; }
+            float32 mag = hb[(int32) i] < 0.0f ? 0.0f - hb[(int32) i] : hb[(int32) i];
+            if (d > 0.0001f * (1.0f + mag)) { System.stdout.println(what + " at " + i + ": got " + ha[(int32) i] + " want " + hb[(int32) i]); }
+            Assert.isTrue(d <= 0.0001f * (1.0f + mag));
+            i = i + 1L;
+        }
     }
 }
