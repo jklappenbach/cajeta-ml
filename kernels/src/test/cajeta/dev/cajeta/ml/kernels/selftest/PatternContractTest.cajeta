@@ -1,0 +1,101 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.Contract;
+import dev.cajeta.ml.kernels.pattern.ContractPlan;
+import dev.cajeta.ml.kernels.pattern.Rows;
+import dev.cajeta.ml.kernels.pattern.piece.AddMul;
+import dev.cajeta.ml.kernels.pattern.piece.MinPlus;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 7.1.3 and the general form of 7.1.2: Contract over dense rows against a host model of its fixed shape. */
+public class PatternContractTest {
+    public PatternContractTest() { return; }
+
+    /** The host's `y[t][r]` in the fixed shape: 32 strided partials, each folded in order, joined `l` with `l + m`. */
+    static float32 model(float32[] w, float32[] x, int64 r, int64 t, int64 cols, boolean minPlus) {
+        float32[] part = heap float32[32];
+        int32 l = 0;
+        while (l < 32) {
+            float32 acc = 0.0f;
+            if (minPlus) { acc = MinPlus.identity(); }
+            int64 k = (int64) l;
+            while (k < cols) {
+                float32 a = w[(int32) (r * cols + k)];
+                float32 b = x[(int32) (t * cols + k)];
+                if (minPlus) { float32 p = a + b; if (p < acc) { acc = p; } }
+                else { float32 p = a * b; acc = acc + p; }
+                k = k + 32L;
+            }
+            part[l] = acc;
+            l = l + 1;
+        }
+        int32 m = 16;
+        while (m > 0) {
+            l = 0;
+            while (l < m) {
+                if (minPlus) { if (part[l + m] < part[l]) { part[l] = part[l + m]; } }
+                else { part[l] = part[l] + part[l + m]; }
+                l = l + 1;
+            }
+            m = m / 2;
+        }
+        return part[0];
+    }
+
+    static void contractCase(ContractPlan<float32, float32> p, boolean minPlus, int64 tokens, int64 rows, int64 cols) {
+        float32[] hw #= PatternChainTest.values(rows * cols, 3L);
+        float32[] hx #= PatternChainTest.values(tokens * cols, 11L);
+        KernelBuffer<float32> w = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (tokens * cols));
+        KernelBuffer<float32> y = heap KernelBuffer<float32>((uint64) (tokens * rows));
+        w.upload(hw);
+        x.upload(hx);
+        KernelStream s #= KernelStream.current();
+        p.run(s, y, w, x, tokens, rows, cols);
+        s.sync();
+        float32[] hy = heap float32[tokens * rows];
+        y.download(hy);
+        int64 t = 0L;
+        while (t < tokens) {
+            int64 r = 0L;
+            while (r < rows) {
+                float32 want = PatternContractTest.model(hw, hx, r, t, cols, minPlus);
+                boolean ok = PatternReduceTest.sameBits(hy[(int32) (t * rows + r)], want);
+                if (!ok) { System.stdout.println("contract " + tokens + "x" + rows + "x" + cols + " at " + t + "," + r + ": got " + hy[(int32) (t * rows + r)] + " want " + want); }
+                Assert.isTrue(ok);
+                r = r + 1L;
+            }
+            t = t + 1L;
+        }
+    }
+
+    @Test
+    public void aMinPlusContractMatchesTheHostAndUsesTheGeneralForm() {
+        int64[] m #= ValueCheck.mark();
+        Contract<Rows, Rows, MinPlus, float32, float32> op = heap Contract<Rows, Rows, MinPlus, float32, float32>();
+        ContractPlan<float32, float32> p #= op.prepare();
+        String k #= p.kernel();
+        Assert.isTrue(k.startsWith("ContractRows_") || k.startsWith("ContractLanes_"));
+        PatternContractTest.contractCase(p, true, 5L, 37L, 1000L);
+        PatternContractTest.contractCase(p, true, 1L, 3L, 7L);
+        PatternContractTest.contractCase(p, true, 2L, 300L, 64L);
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void anAddMulContractHasTheFixedShapeOnEveryDevice() {
+        int64[] m #= ValueCheck.mark();
+        Contract<Rows, Rows, AddMul, float32, float32> op = heap Contract<Rows, Rows, AddMul, float32, float32>();
+        ContractPlan<float32, float32> p #= op.prepare();
+        PatternContractTest.contractCase(p, false, 5L, 37L, 1000L);
+        PatternContractTest.contractCase(p, false, 1L, 3L, 7L);
+        PatternContractTest.contractCase(p, false, 3L, 129L, 4096L);
+        PatternContractTest.contractCase(p, false, 1L, 1L, 33L);
+        ValueCheck.credit(m);
+    }
+}

@@ -1,0 +1,51 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.Barrier;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Shared;
+import cajeta.xpu.Workgroup;
+
+/**
+ * Contract, GPU form: a workgroup of 32 lanes owns one output; lane `l` folds the products at
+ * `k = l, l + 32, ...` in order and the lanes join `l` with `l + m` for m = 16 to 1 in shared
+ * memory, the shape of {@link ContractRows}.
+ */
+@Unfused(deep = true)
+public final class ContractLanes<L, X, S, A, B> {
+    public ContractLanes() { return; }
+
+    @Kernel(targets = {"gpu"})
+    public static void lanes(KernelBuffer<float32> y, KernelBuffer<A> w, KernelBuffer<B> x, KernelBuffer<int32> none, uint32 nrows, uint32 cols) {
+        Shared<float32> part = shared float32[32];
+        uint32 lane = KernelThread.x();
+        uint32 g = Workgroup.x();
+        uint32 t = g / nrows;
+        uint32 wb = (g - t * nrows) * cols;
+        uint32 xb = t * cols;
+        float32 acc = S.identity();
+        uint32 k = lane;
+        while (k < cols) {
+            acc = S.sum(acc, S.mul(L.load<A>(w, none, 0, 0, (int64) (wb + k)), X.load<B>(x, none, 0, 0, (int64) (xb + k))));
+            k = k + 32;
+        }
+        part[lane] = acc;
+        Barrier.workgroup();
+        uint32 m = 16;
+        while (m > 0) {
+            if (lane < m) { part[lane] = S.sum(part[lane], part[lane + m]); }
+            Barrier.workgroup();
+            m = m / 2;
+        }
+        if (lane == 0) { y[g] = part[0]; }
+    }
+
+    public #String kernel() { return "" + lanes.registeredName(); }
+
+    /** `tokens` by `rows` outputs over `cols`; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<float32> y, KernelBuffer<A> w, KernelBuffer<B> x, KernelBuffer<int32> none, uint32 tokens, uint32 rows, uint32 cols) {
+        lanes.launch(s, grid: [tokens * rows], block: [32])(y, w, x, none, rows, cols);
+    }
+}

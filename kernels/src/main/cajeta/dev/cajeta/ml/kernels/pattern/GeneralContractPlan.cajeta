@@ -1,0 +1,42 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+
+/** A prepared {@link Contract} in its general form: the cpu rows or the GPU lanes, whichever the device has. */
+public final class GeneralContractPlan<L, X, S, A, B> implements ContractPlan<A, B> {
+    ContractRows<L, X, S, A, B> rows;
+    ContractLanes<L, X, S, A, B> lanes;
+    boolean byRows;
+    KernelBuffer<int32> none;
+
+    public GeneralContractPlan() {
+        this.rows #= heap ContractRows<L, X, S, A, B>();
+        this.lanes #= heap ContractLanes<L, X, S, A, B>();
+        String rk #= this.rows.kernel();
+        this.byRows = Raw.serves(rk);
+        if (!this.byRows) {
+            String lk #= this.lanes.kernel();
+            RawPlan check #= Raw.prepare(lk);
+        }
+        this.none #= heap KernelBuffer<int32>((uint64) 1L);
+    }
+
+    public #String kernel() {
+        if (this.byRows) { return this.rows.kernel(); }
+        return this.lanes.kernel();
+    }
+
+    public boolean virtualWave() { return false; }
+
+    public int64 selections() { return 1L; }
+
+    /** Refused: the general form's operand views take no arguments yet. */
+    public void bind(ViewArgs args) { args.expect(ViewArgs.ROWS); }
+
+    public void run(KernelStream s, KernelBuffer<float32> y, KernelBuffer<A> w, KernelBuffer<B> x, int64 tokens, int64 rows, int64 cols) {
+        if (this.byRows) { this.rows.runOn(s, y, w, x, this.none, (uint32) tokens, (uint32) rows, (uint32) cols); }
+        else { this.lanes.runOn(s, y, w, x, this.none, (uint32) tokens, (uint32) rows, (uint32) cols); }
+    }
+}
