@@ -1,0 +1,149 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.Exact;
+import dev.cajeta.ml.kernels.pattern.Map;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.Reduce;
+import dev.cajeta.ml.kernels.pattern.ReduceKeyed;
+import dev.cajeta.ml.kernels.pattern.RowChain;
+import dev.cajeta.ml.kernels.pattern.RowChain2;
+import dev.cajeta.ml.kernels.pattern.RowPlan;
+import dev.cajeta.ml.kernels.pattern.Rows;
+import dev.cajeta.ml.kernels.pattern.RowsPlan;
+import dev.cajeta.ml.kernels.pattern.SegmentPlan;
+import dev.cajeta.ml.kernels.pattern.Stable;
+import dev.cajeta.ml.kernels.pattern.Strided;
+import dev.cajeta.ml.kernels.pattern.UnaryPlan;
+import dev.cajeta.ml.kernels.pattern.piece.ArgMaxKey;
+import dev.cajeta.ml.kernels.pattern.piece.ExpSum;
+import dev.cajeta.ml.kernels.pattern.piece.LogSoftmaxOut;
+import dev.cajeta.ml.kernels.pattern.piece.Max;
+import dev.cajeta.ml.kernels.pattern.piece.Min;
+import dev.cajeta.ml.kernels.pattern.piece.RmsScale;
+import dev.cajeta.ml.kernels.pattern.piece.Scale;
+import dev.cajeta.ml.kernels.pattern.piece.SoftmaxOut;
+import dev.cajeta.ml.kernels.pattern.piece.Sum;
+import dev.cajeta.ml.kernels.pattern.piece.SumSq;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 6.1.7 to 6.1.9: named entry points, typed view bindings and the one-step form. */
+public class PatternSpellingTest {
+    public PatternSpellingTest() { return; }
+
+    static final int64 LEN = 5000L;
+    static final int64 SEGS = 7L;
+
+    /** Asserts `named` runs the kernel of `generic` and gives its bits. */
+    static void sameReduce(String what, SegmentPlan<float32, float32> named, SegmentPlan<float32, float32> generic, float32[] src) {
+        String kn #= named.kernel();
+        String kg #= generic.kernel();
+        if (!kn.equals(kg)) { System.stdout.println(what + ": " + kn + " is not " + kg); }
+        Assert.isTrue(kn.equals(kg));
+        float32[] a #= PatternReduceTest.ran(named, src, PatternSpellingTest.LEN, PatternSpellingTest.SEGS);
+        float32[] b #= PatternReduceTest.ran(generic, src, PatternSpellingTest.LEN, PatternSpellingTest.SEGS);
+        int32 g = 0;
+        while (g < (int32) PatternSpellingTest.SEGS) { Assert.isTrue(PatternReduceTest.sameBits(a[g], b[g])); g = g + 1; }
+    }
+
+    @Test
+    public void aNamedEntryPointRunsTheGenericKernel() {
+        int64[] m #= ValueCheck.mark();
+        float32[] src #= PatternReduceTest.values(PatternSpellingTest.LEN * PatternSpellingTest.SEGS);
+        Reduce<Sum, Rows, Exact, float32> rs = heap Reduce<Sum, Rows, Exact, float32>();
+        Reduce<SumSq, Rows, Exact, float32> rq = heap Reduce<SumSq, Rows, Exact, float32>();
+        Reduce<Max, Rows, Exact, float32> rx = heap Reduce<Max, Rows, Exact, float32>();
+        Reduce<Min, Rows, Exact, float32> rn = heap Reduce<Min, Rows, Exact, float32>();
+        SegmentPlan<float32, float32> gs #= rs.prepare();
+        SegmentPlan<float32, float32> gq #= rq.prepare();
+        SegmentPlan<float32, float32> gx #= rx.prepare();
+        SegmentPlan<float32, float32> gn #= rn.prepare();
+        SegmentPlan<float32, float32> ns #= Patterns.sum();
+        SegmentPlan<float32, float32> nq #= Patterns.sumSq();
+        SegmentPlan<float32, float32> nx #= Patterns.max();
+        SegmentPlan<float32, float32> nn #= Patterns.min();
+        PatternSpellingTest.sameReduce("sum", ns, gs, src);
+        PatternSpellingTest.sameReduce("sumSq", nq, gq, src);
+        PatternSpellingTest.sameReduce("max", nx, gx, src);
+        PatternSpellingTest.sameReduce("min", nn, gn, src);
+
+        ReduceKeyed<ArgMaxKey, Rows, Exact, float32> ra = heap ReduceKeyed<ArgMaxKey, Rows, Exact, float32>();
+        SegmentPlan<float32, int64> ga #= ra.prepare();
+        SegmentPlan<float32, int64> na #= Patterns.argMax();
+        String ka #= na.kernel();
+        String kb #= ga.kernel();
+        Assert.isTrue(ka.equals(kb));
+
+        Map<Scale, Rows, float32> ms = heap Map<Scale, Rows, float32>();
+        UnaryPlan<float32> gm #= ms.prepare();
+        UnaryPlan<float32> nm #= Patterns.scale();
+        String km #= nm.kernel();
+        String kg #= gm.kernel();
+        Assert.isTrue(km.equals(kg));
+
+        RowChain<SumSq, RmsScale, Rows, Stable, float32> cr = heap RowChain<SumSq, RmsScale, Rows, Stable, float32>();
+        RowPlan<float32> gr #= cr.prepare();
+        RowPlan<float32> nr #= Patterns.rmsNorm();
+        String kr #= nr.kernel();
+        String kh #= gr.kernel();
+        Assert.isTrue(kr.equals(kh));
+
+        RowChain2<Max, ExpSum, SoftmaxOut, Rows, Stable, float32> cs = heap RowChain2<Max, ExpSum, SoftmaxOut, Rows, Stable, float32>();
+        RowChain2<Max, ExpSum, LogSoftmaxOut, Rows, Stable, float32> cl = heap RowChain2<Max, ExpSum, LogSoftmaxOut, Rows, Stable, float32>();
+        RowsPlan<float32> gsm #= cs.prepare();
+        RowsPlan<float32> glm #= cl.prepare();
+        RowsPlan<float32> nsm #= Patterns.softmax();
+        RowsPlan<float32> nlm #= Patterns.logSoftmax();
+        String k1 #= nsm.kernel();
+        String k2 #= gsm.kernel();
+        String k3 #= nlm.kernel();
+        String k4 #= glm.kernel();
+        Assert.isTrue(k1.equals(k2));
+        Assert.isTrue(k3.equals(k4));
+        PatternChainTest.softCase(nsm, false, 64L, 1000L, 0.00002f);
+        PatternChainTest.softCase(nlm, true, 64L, 1000L, 0.00002f);
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void bindingAViewThePlanWasNotBuiltOverIsRefused() {
+        SegmentPlan<float32, float32> p #= Patterns.sum();
+        boolean threw = false;
+        try {
+            p.bind(Strided.of(4, 7));
+        } catch (XpuLaunchException e) {
+            threw = true;
+            Assert.isTrue(e.getMessage().contains("Strided"));
+            Assert.isTrue(e.getMessage().contains("Rows"));
+        }
+        Assert.isTrue(threw);
+    }
+
+    @Test
+    public void theOneStepFormGivesThePlansBitsAndSelectsOnce() {
+        int64[] m #= ValueCheck.mark();
+        float32[] src #= PatternReduceTest.values(PatternSpellingTest.LEN * PatternSpellingTest.SEGS);
+        SegmentPlan<float32, float32> p #= Patterns.sum();
+        float32[] want #= PatternReduceTest.ran(p, src, PatternSpellingTest.LEN, PatternSpellingTest.SEGS);
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (PatternSpellingTest.LEN * PatternSpellingTest.SEGS));
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) PatternSpellingTest.SEGS);
+        x.upload(src);
+        KernelStream s #= KernelStream.current();
+        Patterns.sum(s, out, x, PatternSpellingTest.LEN, PatternSpellingTest.SEGS);
+        int64 after = Patterns.selections();
+        Patterns.sum(s, out, x, PatternSpellingTest.LEN, PatternSpellingTest.SEGS);
+        Patterns.sum(s, out, x, PatternSpellingTest.LEN, PatternSpellingTest.SEGS);
+        s.sync();
+        Assert.equals(after, Patterns.selections());
+        float32[] h = heap float32[PatternSpellingTest.SEGS];
+        out.download(h);
+        int32 g = 0;
+        while (g < (int32) PatternSpellingTest.SEGS) { Assert.isTrue(PatternReduceTest.sameBits(h[g], want[g])); g = g + 1; }
+        ValueCheck.credit(m);
+    }
+}

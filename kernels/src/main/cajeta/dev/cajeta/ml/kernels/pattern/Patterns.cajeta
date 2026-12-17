@@ -1,0 +1,133 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.pattern.piece.ArgMaxKey;
+import dev.cajeta.ml.kernels.pattern.piece.Exp;
+import dev.cajeta.ml.kernels.pattern.piece.ExpSum;
+import dev.cajeta.ml.kernels.pattern.piece.Log;
+import dev.cajeta.ml.kernels.pattern.piece.LogSoftmaxOut;
+import dev.cajeta.ml.kernels.pattern.piece.Max;
+import dev.cajeta.ml.kernels.pattern.piece.Min;
+import dev.cajeta.ml.kernels.pattern.piece.Neg;
+import dev.cajeta.ml.kernels.pattern.piece.Pow;
+import dev.cajeta.ml.kernels.pattern.piece.Recip;
+import dev.cajeta.ml.kernels.pattern.piece.RmsScale;
+import dev.cajeta.ml.kernels.pattern.piece.Scale;
+import dev.cajeta.ml.kernels.pattern.piece.SoftmaxOut;
+import dev.cajeta.ml.kernels.pattern.piece.Sqrt;
+import dev.cajeta.ml.kernels.pattern.piece.Sum;
+import dev.cajeta.ml.kernels.pattern.piece.SumSq;
+
+/**
+ * The common operations by name, over dense float32 rows: the no-argument form gives a plan to
+ * hold, the form taking a stream runs on a plan this class keeps (kernel-patterns plan 6.1.7, 6.1.9).
+ */
+public final class Patterns {
+    static SegmentPlan<float32, float32> sumPlan;
+    static SegmentPlan<float32, float32> sumSqPlan;
+    static SegmentPlan<float32, float32> maxPlan;
+    static SegmentPlan<float32, float32> minPlan;
+    static SegmentPlan<float32, int64> argMaxPlan;
+    static RowsPlan<float32> softmaxPlan;
+    static RowsPlan<float32> logSoftmaxPlan;
+    static RowPlan<float32> rmsNormPlan;
+    static int64 made;
+
+    /** How many plans the one-step forms have prepared. */
+    public static int64 selections() { return Patterns.made; }
+
+    /** The sum of each segment, in the fixed shape: the same bits on every device. */
+    public static #SegmentPlan<float32, float32> sum() { return heap ReducePlan<Sum, Rows, Exact, float32, float32, F32Lanes>(Device.waveSize()); }
+
+    /** `out[g]` = the sum of segment `g` of `x`, queued on `s`. */
+    public static void sum(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 segLen, int64 segments) {
+        if (Patterns.sumPlan == null) { Patterns.sumPlan #= Patterns.sum(); Patterns.made = Patterns.made + 1L; }
+        Patterns.sumPlan.run(s, out, x, segLen, segments);
+    }
+
+    /** The sum of squares of each segment, in the fixed shape: the same bits on every device. */
+    public static #SegmentPlan<float32, float32> sumSq() { return heap ReducePlan<SumSq, Rows, Exact, float32, float32, F32Lanes>(Device.waveSize()); }
+
+    /** `out[g]` = the sum of squares of segment `g` of `x`, queued on `s`. */
+    public static void sumSq(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 segLen, int64 segments) {
+        if (Patterns.sumSqPlan == null) { Patterns.sumSqPlan #= Patterns.sumSq(); Patterns.made = Patterns.made + 1L; }
+        Patterns.sumSqPlan.run(s, out, x, segLen, segments);
+    }
+
+    /** The largest of each segment, in the fixed shape: the same bits on every device. */
+    public static #SegmentPlan<float32, float32> max() { return heap ReducePlan<Max, Rows, Exact, float32, float32, F32Lanes>(Device.waveSize()); }
+
+    /** `out[g]` = the largest of segment `g` of `x`, queued on `s`. */
+    public static void max(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 segLen, int64 segments) {
+        if (Patterns.maxPlan == null) { Patterns.maxPlan #= Patterns.max(); Patterns.made = Patterns.made + 1L; }
+        Patterns.maxPlan.run(s, out, x, segLen, segments);
+    }
+
+    /** The smallest of each segment, in the fixed shape: the same bits on every device. */
+    public static #SegmentPlan<float32, float32> min() { return heap ReducePlan<Min, Rows, Exact, float32, float32, F32Lanes>(Device.waveSize()); }
+
+    /** `out[g]` = the smallest of segment `g` of `x`, queued on `s`. */
+    public static void min(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 segLen, int64 segments) {
+        if (Patterns.minPlan == null) { Patterns.minPlan #= Patterns.min(); Patterns.made = Patterns.made + 1L; }
+        Patterns.minPlan.run(s, out, x, segLen, segments);
+    }
+
+    /** The packed key of the largest of each segment; `ArgMaxKey.index(key)` is where it was. */
+    public static #SegmentPlan<float32, int64> argMax() { return heap ReducePlan<ArgMaxKey, Rows, Exact, float32, int64, I64Lanes>(Device.waveSize()); }
+
+    /** `out[g]` = the packed key of the largest of segment `g` of `x`, queued on `s`. */
+    public static void argMax(KernelStream s, KernelBuffer<int64> out, KernelBuffer<float32> x, int64 segLen, int64 segments) {
+        if (Patterns.argMaxPlan == null) { Patterns.argMaxPlan #= Patterns.argMax(); Patterns.made = Patterns.made + 1L; }
+        Patterns.argMaxPlan.run(s, out, x, segLen, segments);
+    }
+
+    /** Softmax of each row. */
+    public static #RowsPlan<float32> softmax() { return heap RowChain2Plan<Max, ExpSum, SoftmaxOut, Rows, Stable, float32>(); }
+
+    /** `out` = the softmax of each of `rows` rows of `cols` in `x`, queued on `s`. */
+    public static void softmax(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 rows, int64 cols) {
+        if (Patterns.softmaxPlan == null) { Patterns.softmaxPlan #= Patterns.softmax(); Patterns.made = Patterns.made + 1L; }
+        Patterns.softmaxPlan.run(s, out, x, rows, cols, 0.0f);
+    }
+
+    /** Log-softmax of each row. */
+    public static #RowsPlan<float32> logSoftmax() { return heap RowChain2Plan<Max, ExpSum, LogSoftmaxOut, Rows, Stable, float32>(); }
+
+    /** `out` = the log-softmax of each of `rows` rows of `cols` in `x`, queued on `s`. */
+    public static void logSoftmax(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 rows, int64 cols) {
+        if (Patterns.logSoftmaxPlan == null) { Patterns.logSoftmaxPlan #= Patterns.logSoftmax(); Patterns.made = Patterns.made + 1L; }
+        Patterns.logSoftmaxPlan.run(s, out, x, rows, cols, 0.0f);
+    }
+
+    /** RMS normalization of each row, scaled by a weight row. */
+    public static #RowPlan<float32> rmsNorm() { return heap RowChainPlan<SumSq, RmsScale, Rows, Stable, float32>(); }
+
+    /** `out` = each of `rows` rows of `cols` in `x` over its root mean square (plus `eps`), times `w`; queued on `s`. */
+    public static void rmsNorm(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, KernelBuffer<float32> w, int64 rows, int64 cols, float32 eps) {
+        if (Patterns.rmsNormPlan == null) { Patterns.rmsNormPlan #= Patterns.rmsNorm(); Patterns.made = Patterns.made + 1L; }
+        Patterns.rmsNormPlan.run(s, out, x, w, rows, cols, eps);
+    }
+
+    /** Each element through `Neg.apply(value, c)`. */
+    public static #UnaryPlan<float32> neg() { return heap MapPlan<Neg, Rows, float32>(); }
+
+    /** Each element through `Scale.apply(value, c)`. */
+    public static #UnaryPlan<float32> scale() { return heap MapPlan<Scale, Rows, float32>(); }
+
+    /** Each element through `Recip.apply(value, c)`. */
+    public static #UnaryPlan<float32> recip() { return heap MapPlan<Recip, Rows, float32>(); }
+
+    /** Each element through `Sqrt.apply(value, c)`. */
+    public static #UnaryPlan<float32> sqrt() { return heap MapPlan<Sqrt, Rows, float32>(); }
+
+    /** Each element through `Exp.apply(value, c)`. */
+    public static #UnaryPlan<float32> exp() { return heap MapPlan<Exp, Rows, float32>(); }
+
+    /** Each element through `Log.apply(value, c)`. */
+    public static #UnaryPlan<float32> log() { return heap MapPlan<Log, Rows, float32>(); }
+
+    /** Each element through `Pow.apply(value, c)`. */
+    public static #UnaryPlan<float32> pow() { return heap MapPlan<Pow, Rows, float32>(); }
+}
