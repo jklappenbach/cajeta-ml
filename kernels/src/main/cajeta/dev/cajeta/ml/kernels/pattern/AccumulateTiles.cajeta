@@ -1,0 +1,58 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.Barrier;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Shared;
+import cajeta.xpu.Workgroup;
+
+/**
+ * Accumulate by add, cpu form: a workgroup sums 4096 items of one segment into its own `span`
+ * slots (at most 4096) and merges each nonzero slot once, so writers do not contend per item.
+ */
+public final class AccumulateTiles<G, L, E, T> {
+    public AccumulateTiles() { return; }
+
+    @Kernel(targets = {"cpu"})
+    public static void tile(KernelBuffer<T> out, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1,
+                            uint32 segLen, uint32 tiles, uint32 span, uint32 n) {
+        Shared<T> acc = shared T[4096];
+        uint32 t = KernelThread.x();
+        uint32 b = Workgroup.x();
+        uint32 g = b / tiles;
+        uint32 i = t;
+        while (i < span) { acc[i] = (T) 0; i = i + 256; }
+        Barrier.workgroup();
+        uint32 start = (b - g * tiles) * 4096;
+        uint32 end = start + 4096;
+        if (end > segLen) { end = segLen; }
+        uint32 base = g * segLen;
+        i = start + t;
+        while (i < end && base + i < n) {
+            int32 slot = G.slot(aux, p0, p1, base + i);
+            if (slot >= 0) { acc.atomicAdd((uint32) slot, (T) L.lift((float32) x[base + i], (int64) (base + i))); }
+            i = i + 256;
+        }
+        Barrier.workgroup();
+        i = t;
+        while (i < span) {
+            T c = acc[i];
+            if (c != (T) 0) { out.atomicAdd(g * span + i, c); }
+            i = i + 256;
+        }
+    }
+
+    public #String kernel() { return "" + tile.registeredName(); }
+
+    /** `n` items in segments of `segLen` (0 for one segment), `span` slots a segment; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<T> out, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, uint32 segLen, uint32 span, int64 n) {
+        uint32 un = (uint32) n;
+        uint32 len = segLen;
+        if (len == 0) { len = un; }
+        uint32 tiles = (len + 4095) / 4096;
+        uint32 segments = (un + len - 1) / len;
+        tile.launch(s, grid: [segments * tiles], block: [256])(out, x, aux, p0, p1, len, tiles, span, un);
+    }
+}

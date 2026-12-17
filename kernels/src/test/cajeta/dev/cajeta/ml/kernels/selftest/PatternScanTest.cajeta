@@ -5,8 +5,6 @@ import cajeta.lang.System;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import dev.cajeta.unit.Assert;
-import dev.cajeta.ml.kernels.pattern.Accumulate;
-import dev.cajeta.ml.kernels.pattern.AddInto;
 import dev.cajeta.ml.kernels.pattern.Binned;
 import dev.cajeta.ml.kernels.pattern.MovePlan;
 import dev.cajeta.ml.kernels.pattern.PickPlan;
@@ -15,7 +13,10 @@ import dev.cajeta.ml.kernels.pattern.Rows;
 import dev.cajeta.ml.kernels.pattern.Scan;
 import dev.cajeta.ml.kernels.pattern.Select;
 import dev.cajeta.ml.kernels.pattern.SplitPlan;
+import dev.cajeta.ml.kernels.pattern.Tally;
+import dev.cajeta.ml.kernels.pattern.Stored;
 import dev.cajeta.ml.kernels.pattern.Top;
+import dev.cajeta.ml.kernels.pattern.piece.Ascending;
 import dev.cajeta.ml.kernels.pattern.piece.Descending;
 import dev.cajeta.ml.kernels.pattern.piece.Max;
 import dev.cajeta.ml.kernels.pattern.piece.One;
@@ -24,7 +25,7 @@ import dev.cajeta.ml.kernels.pattern.piece.Sum;
 import dev.cajeta.ml.kernels.pattern.piece.SumInt;
 import dev.cajeta.ml.kernels.testing.ValueCheck;
 
-/** kernel-patterns 6.1.1 and 6.1.6: Scan, Select, Top and the histogram through Accumulate against the hand kernels and the host. */
+/** kernel-patterns 6.1.1 and 6.1.6: Scan, Select, Top and the histogram through Tally against the hand kernels and the host. */
 public class PatternScanTest {
     public PatternScanTest() { return; }
 
@@ -206,11 +207,25 @@ public class PatternScanTest {
             Assert.isTrue(ha[(int32) i] == hb[(int32) i]);
             i = i + 1L;
         }
+
+        Top<Ascending, Rows, float32> low = heap Top<Ascending, Rows, float32>();
+        PickPlan<float32> pl #= low.prepare();
+        pl.run(s, a, x, rows, cols, 1L);
+        s.sync();
+        a.download(ha);
+        int64 r = 0L;
+        while (r < rows) {
+            int32 want = 0;
+            int64 c = 1L;
+            while (c < cols) { if (src[(int32) (r * cols + c)] < src[(int32) (r * cols + (int64) want)]) { want = (int32) c; } c = c + 1L; }
+            Assert.isTrue(ha[(int32) r] == want);
+            r = r + 1L;
+        }
         ValueCheck.credit(m);
     }
 
     @Test
-    public void theHistogramThroughAccumulateMatchesTheHandKernel() {
+    public void theHistogramThroughTallyMatchesTheHandKernel() {
         int64[] m #= ValueCheck.mark();
         int64 segLen = 4000L;
         int64 segments = 6L;
@@ -229,7 +244,7 @@ public class PatternScanTest {
         bins.upload(hb);
         int64[] zero = heap int64[segments * nbins];
         a.upload(zero);
-        Accumulate<Binned, One, AddInto, int32, int64> op = heap Accumulate<Binned, One, AddInto, int32, int64>();
+        Tally<Binned, One, int32, int64> op = heap Tally<Binned, One, int32, int64>();
         MovePlan<int32, int64> p #= op.prepare();
         p.bind(Binned.of(bins, (uint32) segLen, (uint32) nbins));
         KernelStream s #= KernelStream.current();
@@ -244,6 +259,49 @@ public class PatternScanTest {
         int64 total = 0L;
         while (i < segments * nbins) { Assert.isTrue(ha[(int32) i] == hh[(int32) i]); total = total + ha[(int32) i]; i = i + 1L; }
         Assert.isTrue(total > 0L);
+
+        KernelBuffer<int64> c = heap KernelBuffer<int64>((uint64) nbins);
+        c.upload(zero);
+        Tally<Stored, One, int32, int64> flat = heap Tally<Stored, One, int32, int64>();
+        MovePlan<int32, int64> pf #= flat.prepare();
+        pf.bind(Stored.of(bins, (uint32) nbins));
+        pf.run(s, c, bins, n);
+        s.sync();
+        int64[] hc = heap int64[nbins];
+        c.download(hc);
+        i = 0L;
+        while (i < nbins) {
+            int64 want = 0L;
+            int64 g = 0L;
+            while (g < segments) { want = want + hh[(int32) (g * nbins + i)]; g = g + 1L; }
+            Assert.isTrue(hc[(int32) i] == want);
+            i = i + 1L;
+        }
+
+        c.upload(zero);
+        pf.bind(Stored.of(bins));
+        pf.run(s, c, bins, n);
+        s.sync();
+        int64[] hd = heap int64[nbins];
+        c.download(hd);
+        i = 0L;
+        while (i < nbins) { Assert.isTrue(hd[(int32) i] == hc[(int32) i]); i = i + 1L; }
+
+        int64 wide = 5000L;
+        KernelBuffer<int64> w = heap KernelBuffer<int64>((uint64) (segments * wide));
+        int64[] wz = heap int64[segments * wide];
+        w.upload(wz);
+        p.bind(Binned.of(bins, (uint32) segLen, (uint32) wide));
+        p.run(s, w, bins, n);
+        s.sync();
+        int64[] hw = heap int64[segments * wide];
+        w.download(hw);
+        int64 g2 = 0L;
+        while (g2 < segments) {
+            i = 0L;
+            while (i < nbins) { Assert.isTrue(hw[(int32) (g2 * wide + i)] == hh[(int32) (g2 * nbins + i)]); i = i + 1L; }
+            g2 = g2 + 1L;
+        }
         ValueCheck.credit(m);
     }
 }

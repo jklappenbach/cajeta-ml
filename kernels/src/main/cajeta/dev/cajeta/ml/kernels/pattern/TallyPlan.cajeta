@@ -1,0 +1,59 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+
+/** A prepared {@link Tally}: the item form, or the tiled form where the device has it and the binding states at most 4096 destinations. */
+public final class TallyPlan<G, L, E, T> implements MovePlan<E, T> {
+    AccumulateItems<G, L, AddInto, E, T> items;
+    AccumulateTiles<G, L, E, T> tiles;
+    boolean tiled;
+    KernelBuffer<int32> aux;
+    KernelBuffer<int32> none;
+    uint32 p0;
+    uint32 p1;
+
+    public TallyPlan() {
+        this.items #= heap AccumulateItems<G, L, AddInto, E, T>();
+        this.tiles #= heap AccumulateTiles<G, L, E, T>();
+        String k #= this.items.kernel();
+        RawPlan check #= Raw.prepare(k);
+        String kt #= this.tiles.kernel();
+        this.tiled = Raw.serves(kt);
+        this.none #= heap KernelBuffer<int32>((uint64) 1L);
+        this.aux = null;
+        this.p0 = 0;
+        this.p1 = 0;
+    }
+
+    /** Whether the runs that follow take the tiled form. */
+    public boolean tiled() { return this.tiled && this.p1 > 0 && this.p1 <= 4096; }
+
+    public #String kernel() {
+        if (this.tiled()) { return this.tiles.kernel(); }
+        return this.items.kernel();
+    }
+
+    KernelBuffer<int32> bound() {
+        if (this.aux == null) { return this.none; }
+        return this.aux;
+    }
+
+    /** The position piece's arguments for the runs that follow; the plan borrows their table. */
+    public void bind(ViewArgs args) {
+        args.expect(G.kind());
+        this.aux #= args.table();
+        this.p0 = args.first();
+        this.p1 = args.second();
+    }
+
+    public boolean virtualWave() { return false; }
+
+    public int64 selections() { return 1L; }
+
+    public void run(KernelStream s, KernelBuffer<T> out, KernelBuffer<E> x, int64 n) {
+        if (this.tiled()) { this.tiles.runOn(s, out, x, this.bound(), this.p0, this.p1, this.p0, this.p1, n); }
+        else { this.items.runOn(s, out, x, this.bound(), this.p0, this.p1, n); }
+    }
+}
