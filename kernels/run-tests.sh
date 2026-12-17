@@ -139,6 +139,18 @@ if [ -x "$out/negative-chain" ]; then
     exit 1
 fi
 echo ">> chains: a chain over a stage with no combine fails the build naming the stage"
+# kernel-patterns 6.1.4 (spec 5.1.3): an Accumulate whose combine does not declare commutative()
+# fails the build naming the piece.
+rm -rf "$neg"; mkdir -p "$neg"
+cp -r "$here/src/negative-accumulate/." "$neg/"
+"$CAJETA" --emit=exe --xpu-backend="${XPU_BACKEND}" --classpath="$out/kernels.cja,$unit_cja" \
+        -o "$out/negative-accumulate" dev.cajeta.ml.kernels.negative.AccumulateMain.main "$neg" "$out" > "$out/negative-accumulate.log" 2>&1 || true
+if [ -x "$out/negative-accumulate" ] || ! grep -q "KeepLast.*commutative" "$out/negative-accumulate.log"; then
+    echo "an Accumulate over a combine with no commutative() built, or failed without naming it (kernel-patterns spec 5.1.3):" >&2
+    cat "$out/negative-accumulate.log" >&2
+    exit 1
+fi
+echo ">> accumulate: a combine with no commutative() fails the build naming the piece"
 rm -rf "$neg"
 echo ">> order contract: a device-shaped form builds under Stable and is refused under Exact"
 

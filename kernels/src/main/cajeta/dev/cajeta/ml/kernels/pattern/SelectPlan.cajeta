@@ -1,0 +1,60 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+
+/** A prepared {@link Select}: a scan of the kept count, then the move; it keeps the count buffer between runs. */
+public final class SelectPlan<P, V, E> implements SplitPlan<E> {
+    ScanPlan<Kept<P>, V, E, int32> scan;
+    SelectMoves<P, V, E> moves;
+    KernelBuffer<int32> prefix;
+    uint64 cap;
+    KernelBuffer<int32> aux;
+    KernelBuffer<int32> none;
+    uint32 p0;
+    uint32 p1;
+
+    public SelectPlan() {
+        this.scan #= heap ScanPlan<Kept<P>, V, E, int32>();
+        this.moves #= heap SelectMoves<P, V, E>();
+        String k #= this.moves.kernel();
+        RawPlan check #= Raw.prepare(k);
+        this.cap = (uint64) 256L;
+        this.prefix #= heap KernelBuffer<int32>(this.cap);
+        this.none #= heap KernelBuffer<int32>((uint64) 1L);
+        this.aux = null;
+        this.p0 = 0;
+        this.p1 = 0;
+    }
+
+    public #String kernel() { return this.moves.kernel(); }
+
+    KernelBuffer<int32> bound() {
+        if (this.aux == null) { return this.none; }
+        return this.aux;
+    }
+
+    /** The view's arguments for the runs that follow; the plan borrows their table. */
+    public void bind(ViewArgs args) {
+        this.scan.bind(args);
+        this.aux #= args.table();
+        this.p0 = args.first();
+        this.p1 = args.second();
+    }
+
+    public boolean virtualWave() { return false; }
+
+    public int64 selections() { return 1L; }
+
+    public void run(KernelStream s, KernelBuffer<E> out, KernelBuffer<int32> counts, KernelBuffer<E> x, int64 segLen, int64 segments) {
+        uint64 n = (uint64) (segLen * segments);
+        if (n > this.cap) {
+            s.sync();
+            this.prefix #= heap KernelBuffer<int32>(n);
+            this.cap = n;
+        }
+        this.scan.run(s, this.prefix, x, segLen, segments, false);
+        this.moves.runOn(s, out, counts, x, this.bound(), this.p0, this.p1, this.prefix, (uint32) segLen, (uint32) segments);
+    }
+}

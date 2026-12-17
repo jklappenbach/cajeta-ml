@@ -1,0 +1,67 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.Barrier;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Shared;
+import cajeta.xpu.Workgroup;
+
+/**
+ * Top form: a workgroup owns a row and makes `k` passes; each pass takes the first element in
+ * the ranking of piece `B` that ranks after the previous pick, by a strided best per lane and a
+ * shared-memory tree.
+ */
+public final class TopRows<B, V, E> {
+    public TopRows() { return; }
+
+    @Kernel
+    public static void pick(KernelBuffer<int32> idx, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, uint32 cols, uint32 k) {
+        Shared<float32> bv = shared float32[256];
+        Shared<int32> bi = shared int32[256];
+        uint32 t = KernelThread.x();
+        uint32 r = Workgroup.x();
+        float32 vLast = 0.0f;
+        int32 iLast = -1;
+        uint32 j = 0;
+        while (j < k) {
+            float32 best = 0.0f;
+            int32 bestI = -1;
+            uint32 c = t;
+            while (c < cols) {
+                float32 v = V.load<E>(x, aux, p0, p1, (int64) (r * cols + c));
+                boolean ok = iLast < 0 || B.before(vLast, iLast, v, (int32) c) != 0;
+                if (ok && (bestI < 0 || B.before(v, (int32) c, best, bestI) != 0)) { best = v; bestI = (int32) c; }
+                c = c + 256;
+            }
+            bv[t] = best;
+            bi[t] = bestI;
+            Barrier.workgroup();
+            uint32 rs = 128;
+            while (rs > 0) {
+                if (t < rs) {
+                    float32 ov = bv[t + rs];
+                    int32 oi = bi[t + rs];
+                    float32 mv = bv[t];
+                    int32 mi = bi[t];
+                    if (oi >= 0 && (mi < 0 || B.before(ov, oi, mv, mi) != 0)) { bv[t] = ov; bi[t] = oi; }
+                }
+                Barrier.workgroup();
+                rs = rs / 2;
+            }
+            vLast = bv[0];
+            iLast = bi[0];
+            if (t == 0) { idx[r * k + j] = iLast; }
+            Barrier.workgroup();
+            j = j + 1;
+        }
+    }
+
+    public #String kernel() { return "" + pick.registeredName(); }
+
+    /** `rows` rows of `cols`, `k` picks a row; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<int32> idx, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, uint32 rows, uint32 cols, uint32 k) {
+        pick.launch(s, grid: [rows], block: [256])(idx, x, aux, p0, p1, cols, k);
+    }
+}

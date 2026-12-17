@@ -1,0 +1,47 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+
+/** A prepared {@link Top}. */
+public final class TopPlan<B, V, E> implements PickPlan<E> {
+    TopRows<B, V, E> rows;
+    KernelBuffer<int32> aux;
+    KernelBuffer<int32> none;
+    uint32 p0;
+    uint32 p1;
+
+    public TopPlan() {
+        this.rows #= heap TopRows<B, V, E>();
+        String k #= this.rows.kernel();
+        RawPlan check #= Raw.prepare(k);
+        this.none #= heap KernelBuffer<int32>((uint64) 1L);
+        this.aux = null;
+        this.p0 = 0;
+        this.p1 = 0;
+    }
+
+    public #String kernel() { return this.rows.kernel(); }
+
+    KernelBuffer<int32> bound() {
+        if (this.aux == null) { return this.none; }
+        return this.aux;
+    }
+
+    /** The view's arguments for the runs that follow; the plan borrows their table. */
+    public void bind(ViewArgs args) {
+        args.expect(V.kind());
+        this.aux #= args.table();
+        this.p0 = args.first();
+        this.p1 = args.second();
+    }
+
+    public boolean virtualWave() { return false; }
+
+    public int64 selections() { return 1L; }
+
+    public void run(KernelStream s, KernelBuffer<int32> idx, KernelBuffer<E> x, int64 rows, int64 cols, int64 k) {
+        this.rows.runOn(s, idx, x, this.bound(), this.p0, this.p1, (uint32) rows, (uint32) cols, (uint32) k);
+    }
+}

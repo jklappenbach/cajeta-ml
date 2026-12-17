@@ -1,0 +1,21 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.KernelBuffer;
+
+/** Position piece: item `i` goes to bin `aux[i]` of its segment's `p1` bins, segments of `p0` items; a negative bin goes nowhere. */
+public final class Binned {
+    public Binned() { return; }
+
+    /** The id `Plan.bind` checks a binding against. */
+    public static int32 kind() { return ViewArgs.BINNED; }
+
+    /** Bins read from `bins`, `nbins` to each segment of `segLen` items; the binding borrows `bins`. */
+    public static #ViewArgs of(^KernelBuffer<int32> bins, uint32 segLen, uint32 nbins) { return heap ViewArgs(ViewArgs.BINNED, bins, segLen, nbins); }
+
+    @Device
+    public static int64 at(KernelBuffer<int32> aux, uint32 p0, uint32 p1, int64 i) {
+        int32 b = aux[i];
+        if (b < 0) { return 0L - 1L; }
+        return (i / (int64) p0) * (int64) p1 + (int64) b;
+    }
+}

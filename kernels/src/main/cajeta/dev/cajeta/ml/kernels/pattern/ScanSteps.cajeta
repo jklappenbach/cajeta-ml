@@ -1,0 +1,91 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.Barrier;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Shared;
+import cajeta.xpu.Workgroup;
+
+/**
+ * Scan forms: a workgroup scans its 256 elements in shared memory honouring segment heads, one
+ * lane carries the block totals in order, and each element before its block's first head takes
+ * its block's carry. The order is fixed, so a result repeats bit for bit on every device.
+ */
+public final class ScanSteps<R, V, E, A> {
+    public ScanSteps() { return; }
+
+    @Kernel
+    public static void block(KernelBuffer<A> out, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1,
+                             KernelBuffer<A> sums, KernelBuffer<int32> heads, uint32 n, uint32 segLen, int32 inclusive) {
+        Shared<A> tile = shared A[256];
+        Shared<int32> flag = shared int32[256];
+        uint32 t = KernelThread.x();
+        uint32 i = Workgroup.x() * 256 + t;
+        A v = R.identity();
+        int32 head = 0;
+        if (i < n) {
+            uint32 j = i - (i / segLen) * segLen;
+            v = R.lift(V.load<E>(x, aux, p0, p1, (int64) i), (int64) j);
+            if (j == 0) { head = 1; }
+        }
+        tile[t] = v;
+        flag[t] = head;
+        Barrier.workgroup();
+        uint32 offset = 1;
+        while (offset < 256) {
+            A add = R.identity();
+            int32 f = 0;
+            if (t >= offset && flag[t] == 0) { add = tile[t - offset]; f = flag[t - offset]; }
+            Barrier.workgroup();
+            tile[t] = R.combine(add, tile[t]);
+            if (f != 0) { flag[t] = 1; }
+            Barrier.workgroup();
+            offset = offset * 2;
+        }
+        if (i < n) {
+            if (inclusive != 0) { out[i] = tile[t]; }
+            else if (head != 0 || t == 0) { out[i] = R.identity(); }
+            else { out[i] = tile[t - 1]; }
+        }
+        if (t == 255) {
+            sums[Workgroup.x()] = tile[255];
+            heads[Workgroup.x()] = flag[255];
+        }
+    }
+
+    @Kernel
+    public static void totals(KernelBuffer<A> carry, KernelBuffer<A> sums, KernelBuffer<int32> heads, uint32 blocks) {
+        if (KernelThread.globalIdX() == 0) {
+            A run = R.identity();
+            uint32 b = 0;
+            while (b < blocks) {
+                carry[b] = run;
+                if (heads[b] != 0) { run = sums[b]; } else { run = R.combine(run, sums[b]); }
+                b = b + 1;
+            }
+        }
+    }
+
+    @Kernel
+    public static void carried(KernelBuffer<A> out, KernelBuffer<A> carry, uint32 n, uint32 segLen) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < n) {
+            uint32 inSeg = i - (i / segLen) * segLen;
+            uint32 inBlock = i - (i / 256) * 256;
+            if (inSeg > inBlock) { out[i] = R.combine(carry[i / 256], out[i]); }
+        }
+    }
+
+    public #String kernel() { return "" + block.registeredName(); }
+
+    /** The three steps over `n` elements in segments of `segLen`, queued on `s`; `sums`, `carry` and `heads` hold one entry a block. */
+    public void runOn(KernelStream s, KernelBuffer<A> out, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1,
+                      KernelBuffer<A> sums, KernelBuffer<A> carry, KernelBuffer<int32> heads, uint32 n, uint32 segLen, int32 inclusive) {
+        uint32 blocks = (n + 255) / 256;
+        block.launch(s, grid: [blocks], block: [256])(out, x, aux, p0, p1, sums, heads, n, segLen, inclusive);
+        totals.launch(s, grid: [1], block: [64])(carry, sums, heads, blocks);
+        carried.launch(s, grid: [blocks], block: [256])(out, carry, n, segLen);
+    }
+}

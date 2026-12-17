@@ -1,0 +1,45 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+
+/** Select forms: a segment's kept count from the exclusive count of kept elements, then each element to its place. */
+public final class SelectMoves<P, V, E> {
+    public SelectMoves() { return; }
+
+    @Kernel
+    public static void counts(KernelBuffer<int32> counts, KernelBuffer<int32> prefix, KernelBuffer<E> x, KernelBuffer<int32> aux,
+                              uint32 p0, uint32 p1, uint32 segLen, uint32 segments) {
+        uint32 g = KernelThread.globalIdX();
+        if (g < segments) {
+            uint32 last = g * segLen + segLen - 1;
+            counts[g] = prefix[last] + P.keep(V.load<E>(x, aux, p0, p1, (int64) last), (int64) (segLen - 1));
+        }
+    }
+
+    @Kernel
+    public static void move(KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1,
+                            KernelBuffer<int32> prefix, KernelBuffer<int32> counts, uint32 n, uint32 segLen) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < n) {
+            uint32 g = i / segLen;
+            uint32 j = i - g * segLen;
+            float32 v = V.load<E>(x, aux, p0, p1, (int64) i);
+            uint32 dst = g * segLen + (uint32) counts[g] + (j - (uint32) prefix[i]);
+            if (P.keep(v, (int64) j) != 0) { dst = g * segLen + (uint32) prefix[i]; }
+            out[dst] = (E) v;
+        }
+    }
+
+    public #String kernel() { return "" + move.registeredName(); }
+
+    /** Both steps over `segments` segments of `segLen`, given the exclusive kept count `prefix`; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<int32> counts, KernelBuffer<E> x, KernelBuffer<int32> aux,
+                      uint32 p0, uint32 p1, KernelBuffer<int32> prefix, uint32 segLen, uint32 segments) {
+        uint32 n = segLen * segments;
+        counts.launch(s, grid: [(segments + 63) / 64], block: [64])(counts, prefix, x, aux, p0, p1, segLen, segments);
+        move.launch(s, grid: [(n + 255) / 256], block: [256])(out, x, aux, p0, p1, prefix, counts, n, segLen);
+    }
+}

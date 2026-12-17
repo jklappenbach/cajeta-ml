@@ -1,0 +1,66 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+
+/** A prepared {@link Scan}; it keeps the per-block buffers between runs. */
+public final class ScanPlan<R, V, E, A> implements PrefixPlan<E, A> {
+    ScanSteps<R, V, E, A> steps;
+    KernelBuffer<A> sums;
+    KernelBuffer<A> carry;
+    KernelBuffer<int32> heads;
+    uint64 cap;
+    KernelBuffer<int32> aux;
+    KernelBuffer<int32> none;
+    uint32 p0;
+    uint32 p1;
+
+    public ScanPlan() {
+        this.steps #= heap ScanSteps<R, V, E, A>();
+        String k #= this.steps.kernel();
+        RawPlan check #= Raw.prepare(k);
+        this.cap = (uint64) 64L;
+        this.sums #= heap KernelBuffer<A>(this.cap);
+        this.carry #= heap KernelBuffer<A>(this.cap);
+        this.heads #= heap KernelBuffer<int32>(this.cap);
+        this.none #= heap KernelBuffer<int32>((uint64) 1L);
+        this.aux = null;
+        this.p0 = 0;
+        this.p1 = 0;
+    }
+
+    public #String kernel() { return this.steps.kernel(); }
+
+    KernelBuffer<int32> bound() {
+        if (this.aux == null) { return this.none; }
+        return this.aux;
+    }
+
+    /** The view's arguments for the runs that follow; the plan borrows their table. */
+    public void bind(ViewArgs args) {
+        args.expect(V.kind());
+        this.aux #= args.table();
+        this.p0 = args.first();
+        this.p1 = args.second();
+    }
+
+    public boolean virtualWave() { return false; }
+
+    public int64 selections() { return 1L; }
+
+    public void run(KernelStream s, KernelBuffer<A> out, KernelBuffer<E> x, int64 segLen, int64 segments, boolean inclusive) {
+        uint32 n = (uint32) (segLen * segments);
+        uint64 blocks = (uint64) ((n + 255) / 256);
+        if (blocks > this.cap) {
+            s.sync();
+            this.sums #= heap KernelBuffer<A>(blocks);
+            this.carry #= heap KernelBuffer<A>(blocks);
+            this.heads #= heap KernelBuffer<int32>(blocks);
+            this.cap = blocks;
+        }
+        int32 inc = 0;
+        if (inclusive) { inc = 1; }
+        this.steps.runOn(s, out, x, this.bound(), this.p0, this.p1, this.sums, this.carry, this.heads, n, (uint32) segLen, inc);
+    }
+}

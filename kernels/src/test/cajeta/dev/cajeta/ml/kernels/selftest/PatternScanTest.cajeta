@@ -1,0 +1,249 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.Accumulate;
+import dev.cajeta.ml.kernels.pattern.AddInto;
+import dev.cajeta.ml.kernels.pattern.Binned;
+import dev.cajeta.ml.kernels.pattern.MovePlan;
+import dev.cajeta.ml.kernels.pattern.PickPlan;
+import dev.cajeta.ml.kernels.pattern.PrefixPlan;
+import dev.cajeta.ml.kernels.pattern.Rows;
+import dev.cajeta.ml.kernels.pattern.Scan;
+import dev.cajeta.ml.kernels.pattern.Select;
+import dev.cajeta.ml.kernels.pattern.SplitPlan;
+import dev.cajeta.ml.kernels.pattern.Top;
+import dev.cajeta.ml.kernels.pattern.piece.Descending;
+import dev.cajeta.ml.kernels.pattern.piece.Max;
+import dev.cajeta.ml.kernels.pattern.piece.One;
+import dev.cajeta.ml.kernels.pattern.piece.Positive;
+import dev.cajeta.ml.kernels.pattern.piece.Sum;
+import dev.cajeta.ml.kernels.pattern.piece.SumInt;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 6.1.1 and 6.1.6: Scan, Select, Top and the histogram through Accumulate against the hand kernels and the host. */
+public class PatternScanTest {
+    public PatternScanTest() { return; }
+
+    /** Asserts the float sum scan and the hand scan agree bit for bit at one size, inclusive and exclusive. */
+    static void scanCase(PrefixPlan<float32, float32> p, int64 segLen, int64 segments) {
+        int64 n = segLen * segments;
+        float32[] src #= PatternReduceTest.values(n);
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) n);
+        x.upload(src);
+        float32[] ha = heap float32[n];
+        float32[] hb = heap float32[n];
+        KernelStream s #= KernelStream.current();
+        int32 pass = 0;
+        while (pass < 2) {
+            boolean inc = pass == 0;
+            p.run(s, a, x, segLen, segments, inc);
+            s.sync();
+            HandScans.scanF(b, x, segLen, segments, inc);
+            a.download(ha);
+            b.download(hb);
+            int64 i = 0L;
+            while (i < n) {
+                boolean ok = PatternReduceTest.sameBits(ha[(int32) i], hb[(int32) i]);
+                if (!ok) { System.stdout.println("scan " + segLen + "x" + segments + " pass " + pass + " at " + i + ": got " + ha[(int32) i] + " want " + hb[(int32) i]); }
+                Assert.isTrue(ok);
+                i = i + 1L;
+            }
+            pass = pass + 1;
+        }
+    }
+
+    @Test
+    public void scanMatchesTheHandKernel() {
+        int64[] m #= ValueCheck.mark();
+        Scan<Sum, Rows, float32, float32> op = heap Scan<Sum, Rows, float32, float32>();
+        PrefixPlan<float32, float32> p #= op.prepare();
+        PatternScanTest.scanCase(p, 9001L, 1L);
+        PatternScanTest.scanCase(p, 300L, 41L);
+        PatternScanTest.scanCase(p, 1L, 700L);
+        PatternScanTest.scanCase(p, 5000L, 3L);
+        PatternScanTest.scanCase(p, 256L, 5L);
+
+        int64 segLen = 777L;
+        int64 segments = 13L;
+        int64 n = segLen * segments;
+        int32[] hi = heap int32[n];
+        int64 i = 0L;
+        while (i < n) { hi[(int32) i] = (int32) ((i * 7919L + 13L) % 201L) - 100; i = i + 1L; }
+        KernelBuffer<int32> xi = heap KernelBuffer<int32>((uint64) n);
+        KernelBuffer<int32> ai = heap KernelBuffer<int32>((uint64) n);
+        KernelBuffer<int32> bi = heap KernelBuffer<int32>((uint64) n);
+        xi.upload(hi);
+        Scan<SumInt, Rows, int32, int32> opi = heap Scan<SumInt, Rows, int32, int32>();
+        PrefixPlan<int32, int32> pi #= opi.prepare();
+        KernelStream s #= KernelStream.current();
+        pi.run(s, ai, xi, segLen, segments, false);
+        s.sync();
+        HandScans.scanI(bi, xi, segLen, segments, false);
+        int32[] ga = heap int32[n];
+        int32[] gb = heap int32[n];
+        ai.download(ga);
+        bi.download(gb);
+        i = 0L;
+        while (i < n) { Assert.isTrue(ga[(int32) i] == gb[(int32) i]); i = i + 1L; }
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void aScanOfAnotherCombineMatchesTheHost() {
+        int64[] m #= ValueCheck.mark();
+        int64 segLen = 1300L;
+        int64 segments = 9L;
+        int64 n = segLen * segments;
+        float32[] src #= PatternReduceTest.values(n);
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) n);
+        x.upload(src);
+        Scan<Max, Rows, float32, float32> op = heap Scan<Max, Rows, float32, float32>();
+        PrefixPlan<float32, float32> p #= op.prepare();
+        KernelStream s #= KernelStream.current();
+        p.run(s, a, x, segLen, segments, true);
+        s.sync();
+        float32[] h = heap float32[n];
+        a.download(h);
+        int64 g = 0L;
+        while (g < segments) {
+            float32 run = src[(int32) (g * segLen)];
+            int64 j = 0L;
+            while (j < segLen) {
+                float32 v = src[(int32) (g * segLen + j)];
+                if (v > run) { run = v; }
+                Assert.isTrue(h[(int32) (g * segLen + j)] == run);
+                j = j + 1L;
+            }
+            g = g + 1L;
+        }
+        ValueCheck.credit(m);
+    }
+
+    /** kernel-patterns 6.1.6: the kept elements come first in input order, then the rest in input order. */
+    @Test
+    public void selectKeepsInputOrderAndMatchesTheHandPartition() {
+        int64[] m #= ValueCheck.mark();
+        int64 segLen = 1111L;
+        int64 segments = 17L;
+        int64 n = segLen * segments;
+        float32[] src #= PatternReduceTest.values(n);
+        int32[] hf = heap int32[n];
+        int64 i = 0L;
+        while (i < n) { if (src[(int32) i] > 0.0f) { hf[(int32) i] = 1; } i = i + 1L; }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<int32> flags = heap KernelBuffer<int32>((uint64) n);
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<int32> ca = heap KernelBuffer<int32>((uint64) segments);
+        KernelBuffer<int32> cb = heap KernelBuffer<int32>((uint64) segments);
+        x.upload(src);
+        flags.upload(hf);
+        Select<Positive, Rows, float32> op = heap Select<Positive, Rows, float32>();
+        SplitPlan<float32> p #= op.prepare();
+        KernelStream s #= KernelStream.current();
+        p.run(s, a, ca, x, segLen, segments);
+        s.sync();
+        HandScans.partition(b, cb, x, flags, segLen, segments);
+        float32[] ha = heap float32[n];
+        float32[] hb = heap float32[n];
+        int32[] ka = heap int32[segments];
+        int32[] kb = heap int32[segments];
+        a.download(ha);
+        b.download(hb);
+        ca.download(ka);
+        cb.download(kb);
+        i = 0L;
+        while (i < n) { Assert.isTrue(PatternReduceTest.sameBits(ha[(int32) i], hb[(int32) i])); i = i + 1L; }
+        int64 g = 0L;
+        while (g < segments) {
+            Assert.isTrue(ka[(int32) g] == kb[(int32) g]);
+            int64 at = g * segLen;
+            int64 j = 0L;
+            while (j < segLen) {
+                float32 v = src[(int32) (g * segLen + j)];
+                if (v > 0.0f) { Assert.isTrue(PatternReduceTest.sameBits(ha[(int32) at], v)); at = at + 1L; }
+                j = j + 1L;
+            }
+            Assert.equals(at - g * segLen, (int64) ka[(int32) g]);
+            g = g + 1L;
+        }
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void topMatchesTheHandKernel() {
+        int64[] m #= ValueCheck.mark();
+        int64 rows = 37L;
+        int64 cols = 1500L;
+        int64 k = 20L;
+        float32[] src #= PatternReduceTest.values(rows * cols);
+        int64 i = 0L;
+        while (i < rows * cols) { if (i % 97L == 5L) { src[(int32) i] = 3.5f; } i = i + 1L; }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<int32> a = heap KernelBuffer<int32>((uint64) (rows * k));
+        KernelBuffer<int32> b = heap KernelBuffer<int32>((uint64) (rows * k));
+        x.upload(src);
+        Top<Descending, Rows, float32> op = heap Top<Descending, Rows, float32>();
+        PickPlan<float32> p #= op.prepare();
+        KernelStream s #= KernelStream.current();
+        p.run(s, a, x, rows, cols, k);
+        HandScans.topk(b, x, rows, cols, k);
+        s.sync();
+        int32[] ha = heap int32[rows * k];
+        int32[] hb = heap int32[rows * k];
+        a.download(ha);
+        b.download(hb);
+        i = 0L;
+        while (i < rows * k) {
+            if (ha[(int32) i] != hb[(int32) i]) { System.stdout.println("top at " + i + ": got " + ha[(int32) i] + " want " + hb[(int32) i]); }
+            Assert.isTrue(ha[(int32) i] == hb[(int32) i]);
+            i = i + 1L;
+        }
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void theHistogramThroughAccumulateMatchesTheHandKernel() {
+        int64[] m #= ValueCheck.mark();
+        int64 segLen = 4000L;
+        int64 segments = 6L;
+        int64 nbins = 37L;
+        int64 n = segLen * segments;
+        int32[] hb = heap int32[n];
+        int64 i = 0L;
+        while (i < n) {
+            hb[(int32) i] = (int32) ((i * 7919L + 3L) % nbins);
+            if (i % 211L == 0L) { hb[(int32) i] = -1; }
+            i = i + 1L;
+        }
+        KernelBuffer<int32> bins = heap KernelBuffer<int32>((uint64) n);
+        KernelBuffer<int64> a = heap KernelBuffer<int64>((uint64) (segments * nbins));
+        KernelBuffer<int64> b = heap KernelBuffer<int64>((uint64) (segments * nbins));
+        bins.upload(hb);
+        int64[] zero = heap int64[segments * nbins];
+        a.upload(zero);
+        Accumulate<Binned, One, AddInto, int32, int64> op = heap Accumulate<Binned, One, AddInto, int32, int64>();
+        MovePlan<int32, int64> p #= op.prepare();
+        p.bind(Binned.of(bins, (uint32) segLen, (uint32) nbins));
+        KernelStream s #= KernelStream.current();
+        p.run(s, a, bins, n);
+        HandScans.histogram(b, bins, segLen, segments, nbins);
+        s.sync();
+        int64[] ha = heap int64[segments * nbins];
+        int64[] hh = heap int64[segments * nbins];
+        a.download(ha);
+        b.download(hh);
+        i = 0L;
+        int64 total = 0L;
+        while (i < segments * nbins) { Assert.isTrue(ha[(int32) i] == hh[(int32) i]); total = total + ha[(int32) i]; i = i + 1L; }
+        Assert.isTrue(total > 0L);
+        ValueCheck.credit(m);
+    }
+}
