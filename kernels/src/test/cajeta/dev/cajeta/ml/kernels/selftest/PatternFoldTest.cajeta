@@ -12,6 +12,8 @@ import dev.cajeta.ml.kernels.pattern.SegmentPlan;
 import dev.cajeta.ml.kernels.pattern.piece.Decay;
 import dev.cajeta.ml.kernels.pattern.piece.FirstAbove;
 import dev.cajeta.ml.kernels.pattern.piece.Max;
+import dev.cajeta.ml.kernels.pattern.piece.Sum;
+import dev.cajeta.ml.kernels.pattern.piece.SumInt;
 import dev.cajeta.ml.kernels.testing.ValueCheck;
 
 /** kernel-patterns 8.1.2 and 8.1.3: Fold with early exit and in reverse, and Scan in reverse, against the host. */
@@ -145,6 +147,75 @@ public class PatternFoldTest {
                 j = j - 1L;
             }
             g = g + 1L;
+        }
+        ValueCheck.credit(m);
+    }
+
+    /** A reverse scan equals the forward scan of each segment reversed, bit for bit, for the float and the int32 sum. */
+    @Test
+    public void aReverseScanIsTheForwardScanOfTheReversedSegments() {
+        int64[] m #= ValueCheck.mark();
+        int64 segLen = 777L;
+        int64 segments = 13L;
+        int64 n = segLen * segments;
+        float32[] src #= PatternReduceTest.values(n);
+        float32[] flip = heap float32[n];
+        int32[] isrc = heap int32[n];
+        int32[] iflip = heap int32[n];
+        int64 i = 0L;
+        while (i < n) {
+            int64 g = i / segLen;
+            int64 j = i - g * segLen;
+            int64 r = g * segLen + segLen - 1L - j;
+            isrc[(int32) i] = (int32) ((i * 7919L + 13L) % 201L) - 100;
+            flip[(int32) r] = src[(int32) i];
+            iflip[(int32) r] = isrc[(int32) i];
+            i = i + 1L;
+        }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> xf = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<int32> xi = heap KernelBuffer<int32>((uint64) n);
+        KernelBuffer<int32> xif = heap KernelBuffer<int32>((uint64) n);
+        KernelBuffer<int32> ai = heap KernelBuffer<int32>((uint64) n);
+        KernelBuffer<int32> bi = heap KernelBuffer<int32>((uint64) n);
+        x.upload(src);
+        xf.upload(flip);
+        xi.upload(isrc);
+        xif.upload(iflip);
+        Scan<Sum, Rows, float32, float32> op = heap Scan<Sum, Rows, float32, float32>();
+        Scan<SumInt, Rows, int32, int32> opi = heap Scan<SumInt, Rows, int32, int32>();
+        PrefixPlan<float32, float32> rev #= op.prepareReverse();
+        PrefixPlan<float32, float32> fwd #= op.prepare();
+        PrefixPlan<int32, int32> revi #= opi.prepareReverse();
+        PrefixPlan<int32, int32> fwdi #= opi.prepare();
+        KernelStream s #= KernelStream.current();
+        int32 pass = 0;
+        while (pass < 2) {
+            boolean inc = pass == 0;
+            rev.run(s, a, x, segLen, segments, inc);
+            fwd.run(s, b, xf, segLen, segments, inc);
+            revi.run(s, ai, xi, segLen, segments, inc);
+            fwdi.run(s, bi, xif, segLen, segments, inc);
+            s.sync();
+            float32[] ha = heap float32[n];
+            float32[] hb = heap float32[n];
+            int32[] ga = heap int32[n];
+            int32[] gb = heap int32[n];
+            a.download(ha);
+            b.download(hb);
+            ai.download(ga);
+            bi.download(gb);
+            i = 0L;
+            while (i < n) {
+                int64 g = i / segLen;
+                int64 r = g * segLen + segLen - 1L - (i - g * segLen);
+                Assert.isTrue(PatternReduceTest.sameBits(ha[(int32) i], hb[(int32) r]));
+                Assert.isTrue(ga[(int32) i] == gb[(int32) r]);
+                i = i + 1L;
+            }
+            pass = pass + 1;
         }
         ValueCheck.credit(m);
     }
