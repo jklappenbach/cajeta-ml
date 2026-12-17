@@ -16,16 +16,20 @@ public final class QuantGemmCheck<P> {
     public QuantGemmCheck() { return; }
 
     public void check(String fmt, int8[] file, int64 tokens, int64 outDim, int64 cols) {
+        BlockGemm<P> entry = heap BlockGemm<P>();
+        this.checkOn(entry, fmt, file, tokens, outDim, cols);
+    }
+
+    /** The check on entry `op`, however it was obtained. */
+    public void checkOn(QuantGemm op, String fmt, int8[] file, int64 tokens, int64 outDim, int64 cols) {
         String ref #= "BlockGemmRef_dev_cajeta_ml_kernels_quant_" + fmt + "_ref";
         int64 bpr = cols / 256L;
-        BlockGemm<P> entry = heap BlockGemm<P>();
-        String kernel #= entry.kernelFor(tokens, outDim, cols);
+        String kernel #= op.kernelFor(tokens, outDim, cols);
         if (!Device.kernelAvailable(ref) || !Device.kernelUsable(kernel)) {
             DeviceSkip.noKernel(kernel, "kernel-drivers 10.2.4");
             return;
         }
-        KernelBuffer<int8> w #= entry.load(file, 0L, outDim, cols);
-        QuantGemm op = entry;
+        KernelBuffer<int8> w #= op.load(file, 0L, outDim, cols);
         int64 tp = op.tokensFor(tokens);
         int8[] hx #= BlockGemmRefTest.acts(tp * bpr);
         KernelBuffer<int8> wf = heap KernelBuffer<int8>((uint64) (outDim * bpr * (int64) P.blockBytes()));

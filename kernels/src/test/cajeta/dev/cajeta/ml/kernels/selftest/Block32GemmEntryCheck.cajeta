@@ -16,21 +16,25 @@ public final class Block32GemmEntryCheck<P> {
     public Block32GemmEntryCheck() { return; }
 
     public void check(String fmt, int64 tokens, int64 outDim, int64 cols, boolean per32) {
+        Block32Gemm<P> entry = heap Block32Gemm<P>();
+        entry.setScalesPer32(per32);
+        this.checkOn(entry, fmt, tokens, outDim, cols, per32);
+    }
+
+    /** The check on entry `op`, however it was obtained. */
+    public void checkOn(QuantGemm op, String fmt, int64 tokens, int64 outDim, int64 cols, boolean per32) {
         String ref #= "Block32GemmRef_dev_cajeta_ml_kernels_quant_" + fmt + "_ref";
         int64 nb = cols / 32L;
         int64 spans = (nb + 7L) / 8L;
-        Block32Gemm<P> entry = heap Block32Gemm<P>();
-        entry.setScalesPer32(per32);
-        String kernel #= entry.kernelFor(tokens, outDim, cols);
+        String kernel #= op.kernelFor(tokens, outDim, cols);
         if (!Device.kernelAvailable(ref) || !Device.kernelUsable(kernel)) {
             DeviceSkip.noKernel(kernel, "kernel-drivers 10.2.4.3.2");
             return;
         }
-        QuantGemm op = entry;
         if (per32 && !op.scalesPer32()) { return; }
         Block32Check<P> c = heap Block32Check<P>();
         int8[] file #= c.weight(outDim * nb);
-        KernelBuffer<int8> w #= entry.load(file, 0L, outDim, cols);
+        KernelBuffer<int8> w #= op.load(file, 0L, outDim, cols);
         int64 tp = op.tokensFor(tokens);
         int8[] hx #= c.acts(tp * spans);
         KernelBuffer<int8> wf = heap KernelBuffer<int8>((uint64) (outDim * nb * (int64) P.blockBytes()));

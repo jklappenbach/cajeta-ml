@@ -1,0 +1,63 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import dev.cajeta.ml.kernels.gemm.QuantGemm;
+import dev.cajeta.ml.kernels.pattern.Blocks;
+import dev.cajeta.ml.kernels.pattern.ContractBlocks;
+import dev.cajeta.ml.kernels.quant.Q2kBlock;
+import dev.cajeta.ml.kernels.quant.Q3kBlock;
+import dev.cajeta.ml.kernels.quant.Q40Block;
+import dev.cajeta.ml.kernels.quant.Q4kBlock;
+import dev.cajeta.ml.kernels.quant.Q50Block;
+import dev.cajeta.ml.kernels.quant.Q5kBlock;
+import dev.cajeta.ml.kernels.quant.Q6kBlock;
+import dev.cajeta.ml.kernels.quant.Q80Block;
+
+/** kernel-patterns 7.1.1: Contract over the blocks of each of the eight formats against the GEMM from the pieces, a ragged and a whole-tile batch. */
+public class PatternContractBlocksTest {
+    public PatternContractBlocksTest() { return; }
+
+    @Test
+    public void theKFormatsThroughContractEqualThePieces() {
+        int8[] f4 #= BlockGemmRefTest.weight(256L * 2L);
+        ContractBlocks<Blocks<Q4kBlock>> c4 = heap ContractBlocks<Blocks<Q4kBlock>>();
+        QuantGemm g4 #= c4.prepare();
+        heap QuantGemmCheck<Q4kBlock>().checkOn(g4, "Q4kBlock", f4, 37L, 256L, 512L);
+        heap QuantGemmCheck<Q4kBlock>().checkOn(g4, "Q4kBlock", f4, 128L, 256L, 512L);
+        int8[] f5 #= Q5kBlockTest.weight(256L * 2L);
+        ContractBlocks<Blocks<Q5kBlock>> c5 = heap ContractBlocks<Blocks<Q5kBlock>>();
+        QuantGemm g5 #= c5.prepare();
+        heap QuantGemmCheck<Q5kBlock>().checkOn(g5, "Q5kBlock", f5, 37L, 256L, 512L);
+        heap QuantGemmCheck<Q5kBlock>().checkOn(g5, "Q5kBlock", f5, 128L, 256L, 512L);
+        int8[] f6 #= Q6kBlockTest.weight(256L * 2L);
+        ContractBlocks<Blocks<Q6kBlock>> c6 = heap ContractBlocks<Blocks<Q6kBlock>>();
+        QuantGemm g6 #= c6.prepare();
+        heap QuantGemmCheck<Q6kBlock>().checkOn(g6, "Q6kBlock", f6, 37L, 256L, 512L);
+        heap QuantGemmCheck<Q6kBlock>().checkOn(g6, "Q6kBlock", f6, 128L, 256L, 512L);
+        int8[] f3 #= Q3kBlockTest.weight(256L * 2L);
+        ContractBlocks<Blocks<Q3kBlock>> c3 = heap ContractBlocks<Blocks<Q3kBlock>>();
+        QuantGemm g3 #= c3.prepare();
+        heap QuantGemmCheck<Q3kBlock>().checkOn(g3, "Q3kBlock", f3, 37L, 256L, 512L);
+        heap QuantGemmCheck<Q3kBlock>().checkOn(g3, "Q3kBlock", f3, 128L, 256L, 512L);
+        int8[] f2 #= Q2kBlockTest.weight(256L * 2L);
+        ContractBlocks<Blocks<Q2kBlock>> c2 = heap ContractBlocks<Blocks<Q2kBlock>>();
+        QuantGemm g2 #= c2.prepare();
+        heap QuantGemmCheck<Q2kBlock>().checkOn(g2, "Q2kBlock", f2, 37L, 256L, 512L);
+        heap QuantGemmCheck<Q2kBlock>().checkOn(g2, "Q2kBlock", f2, 128L, 256L, 512L);
+    }
+
+    @Test
+    public void the32ValueFormatsThroughContractEqualTheReference() {
+        ContractBlocks<Blocks<Q80Block>> c8 = heap ContractBlocks<Blocks<Q80Block>>();
+        QuantGemm g8 #= c8.prepare();
+        heap Block32GemmEntryCheck<Q80Block>().checkOn(g8, "Q80Block", 37L, 256L, 512L, false);
+        heap Block32GemmEntryCheck<Q80Block>().checkOn(g8, "Q80Block", 128L, 256L, 512L, false);
+        ContractBlocks<Blocks<Q50Block>> c5 = heap ContractBlocks<Blocks<Q50Block>>();
+        QuantGemm g5 #= c5.prepare();
+        heap Block32GemmEntryCheck<Q50Block>().checkOn(g5, "Q50Block", 37L, 256L, 512L, false);
+        heap Block32GemmEntryCheck<Q50Block>().checkOn(g5, "Q50Block", 128L, 256L, 512L, false);
+        ContractBlocks<Blocks<Q40Block>> c0 = heap ContractBlocks<Blocks<Q40Block>>();
+        QuantGemm g0 #= c0.prepare();
+        heap Block32GemmEntryCheck<Q40Block>().checkOn(g0, "Q40Block", 37L, 256L, 512L, false);
+        heap Block32GemmEntryCheck<Q40Block>().checkOn(g0, "Q40Block", 128L, 256L, 512L, false);
+    }
+}
