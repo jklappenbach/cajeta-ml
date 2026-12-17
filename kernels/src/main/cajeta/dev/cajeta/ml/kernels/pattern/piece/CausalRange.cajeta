@@ -1,0 +1,21 @@
+package dev.cajeta.ml.kernels.pattern.piece;
+
+import cajeta.xpu.KernelBuffer;
+
+/** Range piece of {@link AttendFold}: row `r` reads up to its own position `par[6] + r`, cut to the last `par[7]` when that is not 0. */
+public final class CausalRange {
+    public CausalRange() { return; }
+
+    @Device
+    public static uint32 count(KernelBuffer<int32> par, uint32 r) {
+        uint32 c = (uint32) par[6] + r + 1;
+        uint32 w = (uint32) par[7];
+        if (w > 0 && c > w) { c = w; }
+        return c;
+    }
+
+    @Device
+    public static uint32 first(KernelBuffer<int32> par, uint32 r) {
+        return (uint32) par[6] + r + 1 - CausalRange.count(par, r);
+    }
+}

@@ -1,0 +1,249 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.Cajeta;
+import cajeta.lang.String;
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.ml.kernels.attn.AttnDecodeRows;
+import dev.cajeta.ml.kernels.attn.AttnDecodeSeg;
+import dev.cajeta.ml.kernels.attn.AttnDecodeWave;
+import dev.cajeta.ml.kernels.attn.AttnPrefillChunks;
+import dev.cajeta.ml.kernels.attn.AttnPrefillRows;
+import dev.cajeta.ml.kernels.attn.AttnPrefillTile;
+import dev.cajeta.ml.kernels.pattern.piece.AttendFold;
+import dev.cajeta.ml.kernels.pattern.piece.CausalRange;
+import dev.cajeta.ml.kernels.pattern.piece.SpanRange;
+
+/**
+ * Softmax attention over a paged float16 key and value cache (kernel-patterns spec 15.1): `out`
+ * is, for each query row and head, the values of the row's positions weighted by the softmax of
+ * the scaled scores, laid out as the query. The definition is {@link AttendFold} joined by
+ * {@link AttendJoin}; at head sizes 128 and 256 the plan runs a tuned driver where one fits the
+ * range, the head ratio, the device and the order contract.
+ */
+public final class AttentionPlan {
+    public static final int32 ITEMS = 0;
+    public static final int32 DECODE_ROWS = 1;
+    public static final int32 DECODE_SEG = 2;
+    public static final int32 DECODE_WAVE = 3;
+    public static final int32 PREFILL_ROWS = 4;
+    public static final int32 PREFILL_CHUNKS = 5;
+    public static final int32 PREFILL_TILE = 6;
+
+    int32 hd;
+    int32 nH;
+    int32 nKv;
+    int32 group;
+    float32 scale;
+    boolean rounding;
+    boolean hasRows128;
+    boolean hasSeg128;
+    boolean hasWave128;
+    boolean hasWave256;
+    boolean hasPre128;
+    boolean hasPre256;
+    boolean hasTile128;
+    boolean hasTile256;
+    AttnDecodeRows<128> rows128;
+    AttnDecodeWave<4, 4, 16, 4, 16> wave128;
+    AttnDecodeWave<2, 8, 16, 1, 8> wave256;
+    AttnPrefillRows<128> pre128;
+    AttnPrefillChunks<256> pre256;
+    FoldBoundPlan<AttendFold<CausalRange>, Forward, float32, float16, float16, int32, float32> causal;
+    FoldBoundPlan<AttendFold<SpanRange>, Forward, float32, float16, float16, int32, float32> span;
+    AttendJoin join;
+    KernelBuffer<float32> part;
+    int64 partLen;
+    KernelBuffer<float16> keys;
+    KernelBuffer<float16> values;
+    KernelBuffer<int32> pages;
+    int32[] par;
+
+    /** `order` is the contract's kind: forms that round the query and weights to float16 run only under `Free` (2). */
+    public AttentionPlan(Heads h, int32 order) {
+        if (order == 0) { throw heap XpuLaunchException("attention has no Exact form: its fold calls exp (kernel-patterns spec 5.1.4); use Stable or Free"); }
+        this.hd = h.headSize;
+        this.nH = h.nH;
+        this.nKv = h.nKv;
+        this.group = h.nH / h.nKv;
+        this.scale = h.scale;
+        this.rounding = order == 2;
+        this.rows128 #= heap AttnDecodeRows<128>();
+        this.wave128 #= heap AttnDecodeWave<4, 4, 16, 4, 16>();
+        this.wave256 #= heap AttnDecodeWave<2, 8, 16, 1, 8>();
+        this.pre128 #= heap AttnPrefillRows<128>();
+        this.pre256 #= heap AttnPrefillChunks<256>();
+        this.causal #= heap FoldBoundPlan<AttendFold<CausalRange>, Forward, float32, float16, float16, int32, float32>();
+        this.span #= heap FoldBoundPlan<AttendFold<SpanRange>, Forward, float32, float16, float16, int32, float32>();
+        this.join #= heap AttendJoin();
+        String k1 #= this.rows128.kernel();
+        String k2 #= this.wave128.kernel();
+        String k3 #= this.wave256.kernel();
+        String k4 #= this.pre128.kernel();
+        String k5 #= this.pre256.kernel();
+        this.hasRows128 = Raw.serves(k1);
+        this.hasSeg128 = Raw.serves("decodeSeg128");
+        this.hasWave128 = Raw.serves(k2);
+        this.hasWave256 = Raw.serves(k3);
+        this.hasPre128 = Raw.serves(k4);
+        this.hasPre256 = Raw.serves(k5);
+        this.hasTile128 = Raw.serves("prefillTile128");
+        this.hasTile256 = Raw.serves("prefillTile256");
+        this.part = null;
+        this.partLen = 0L;
+        this.keys = null;
+        this.values = null;
+        this.pages = null;
+        this.par #= heap int32[8];
+    }
+
+    /** The cache for the runs that follow: float16 rows of `nKv * headSize` in pages of 64 rows, a sequence's page `b` at row block `pages[pgBase + b]`. Borrowed. */
+    public void cache(^KernelBuffer<float16> keys, ^KernelBuffer<float16> values, ^KernelBuffer<int32> pages) {
+        this.keys = keys;
+        this.values = values;
+        this.pages = pages;
+    }
+
+    /** The form `range` runs on this device. */
+    public int32 formFor(AttendRange range) {
+        if (range.kind == AttendRange.CAUSAL) {
+            if (this.hd == 128) {
+                if (this.hasPre128) { return AttentionPlan.PREFILL_ROWS; }
+                if (this.rounding && range.b == 0 && 64 % this.group == 0 && this.hasTile128) { return AttentionPlan.PREFILL_TILE; }
+            }
+            if (this.hd == 256) {
+                if (this.hasPre256) { return AttentionPlan.PREFILL_CHUNKS; }
+                if (this.rounding && 32 % this.group == 0 && this.hasTile256) { return AttentionPlan.PREFILL_TILE; }
+            }
+            return AttentionPlan.ITEMS;
+        }
+        if (range.rows != 1) { return AttentionPlan.ITEMS; }
+        if (this.hd == 128) {
+            if (this.hasRows128) { return AttentionPlan.DECODE_ROWS; }
+            if (this.group == 1 && this.hasSeg128) { return AttentionPlan.DECODE_SEG; }
+            if (this.group % 4 == 0 && this.hasWave128) { return AttentionPlan.DECODE_WAVE; }
+        }
+        if (this.hd == 256) {
+            if (this.hasPre256) { return AttentionPlan.PREFILL_CHUNKS; }
+            if (this.group % 2 == 0 && this.hasWave256) { return AttentionPlan.DECODE_WAVE; }
+        }
+        return AttentionPlan.ITEMS;
+    }
+
+    /** Whether `range` runs the definition form, not a tuned driver. */
+    public boolean definitionFor(AttendRange range) { return this.formFor(range) == AttentionPlan.ITEMS; }
+
+    /** The kernel `range` runs. */
+    public #String kernelFor(AttendRange range) {
+        int32 form = this.formFor(range);
+        if (form == AttentionPlan.DECODE_ROWS) { return this.rows128.kernel(); }
+        if (form == AttentionPlan.DECODE_SEG) { return "decodeSeg128".clone(); }
+        if (form == AttentionPlan.DECODE_WAVE) {
+            if (this.hd == 128) { return this.wave128.kernel(); }
+            return this.wave256.kernel();
+        }
+        if (form == AttentionPlan.PREFILL_ROWS) { return this.pre128.kernel(); }
+        if (form == AttentionPlan.PREFILL_CHUNKS) { return this.pre256.kernel(); }
+        if (form == AttentionPlan.PREFILL_TILE) {
+            if (this.hd == 128) { return "prefillTile128".clone(); }
+            return "prefillTile256".clone();
+        }
+        if (range.kind == AttendRange.CAUSAL) { return this.causal.kernel(); }
+        return this.span.kernel();
+    }
+
+    /** How many runs each row's positions are folded in before the join: the plan's choice from the device, 1 for a form that needs none. */
+    public int32 splitsFor(AttendRange range) {
+        int32 form = this.formFor(range);
+        if (range.kind == AttendRange.CAUSAL || form == AttentionPlan.PREFILL_CHUNKS) { return 1; }
+        int32 units = Device.multiprocessorCount();
+        if (units < 1) { units = 16; }
+        int32 lanes = 16 * units;
+        if (form == AttentionPlan.DECODE_ROWS) { lanes = 2 * units; }
+        int32 work = range.rows * this.nKv;
+        int32 splits = (lanes + work - 1) / work;
+        if (splits > 64) { splits = 64; }
+        if (splits > range.b) { splits = range.b; }
+        if (splits < 1) { splits = 1; }
+        if (form == AttentionPlan.DECODE_SEG) { splits = (splits + 3) / 4 * 4; }
+        return splits;
+    }
+
+    void ready(AttendRange range) {
+        if (this.keys == null) { throw heap XpuLaunchException("attention was run before cache"); }
+        this.par[0] = this.nKv;
+        this.par[1] = this.group;
+        this.par[3] = Cajeta.f32ToBits(this.scale);
+        this.par[4] = this.hd;
+        this.par[5] = range.pgBase;
+        this.par[6] = range.a;
+        this.par[7] = range.b;
+    }
+
+    void partials(KernelStream s, KernelBuffer<float32> part, KernelBuffer<float32> q, AttendRange range, int32 form, int32 splits) {
+        if (form == AttentionPlan.DECODE_ROWS) {
+            this.rows128.runOn(s, part, q, this.keys, this.values, this.pages, range.pgBase, this.nKv, this.group, range.b, range.a, splits, this.scale);
+        } else if (form == AttentionPlan.DECODE_SEG) {
+            AttnDecodeSeg.runOn(s, part, q, this.keys, this.values, this.pages, range.pgBase, this.nH, range.b, range.a, splits / 4, this.scale);
+        } else if (form == AttentionPlan.DECODE_WAVE && this.hd == 128) {
+            this.wave128.runOn(s, part, q, this.keys, this.values, this.pages, range.pgBase, this.nKv, this.group, range.b, range.a, splits, this.scale);
+        } else if (form == AttentionPlan.DECODE_WAVE) {
+            this.wave256.runOn(s, part, q, this.keys, this.values, this.pages, range.pgBase, this.nKv, this.group, range.b, range.a, splits, this.scale);
+        } else {
+            this.par[2] = splits;
+            int64 n = (int64) range.rows * (int64) this.nH * (int64) splits;
+            if (range.kind == AttendRange.CAUSAL) {
+                this.causal.attach(this.keys, this.values, this.pages, this.par, 0, 0);
+                this.causal.run(s, part, q, n);
+            } else {
+                this.span.attach(this.keys, this.values, this.pages, this.par, 0, 0);
+                this.span.run(s, part, q, n);
+            }
+        }
+    }
+
+    /** The attention of the query rows `q` over `range` into `out`; queued on `s`. */
+    public void run(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> q, AttendRange range) {
+        this.ready(range);
+        int32 form = this.formFor(range);
+        if (form == AttentionPlan.PREFILL_ROWS || form == AttentionPlan.PREFILL_CHUNKS || form == AttentionPlan.PREFILL_TILE) {
+            int32 startPos = range.a;
+            int32 window = range.b;
+            if (range.kind == AttendRange.SPAN) {
+                startPos = range.a + range.b - 1;
+                window = 0;
+                if (range.a > 0) { window = range.b; }
+            }
+            if (form == AttentionPlan.PREFILL_ROWS) {
+                this.pre128.runOn(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window, 8);
+            } else if (form == AttentionPlan.PREFILL_CHUNKS) {
+                this.pre256.runOn(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window, 8);
+            } else if (this.hd == 128) {
+                AttnPrefillTile.run128On(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale);
+            } else {
+                AttnPrefillTile.run256On(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window);
+            }
+            return;
+        }
+        int32 splits = this.splitsFor(range);
+        int64 need = (int64) range.rows * (int64) this.nH * (int64) splits * (int64) (this.hd + 2);
+        if (need > this.partLen) {
+            s.sync();
+            this.part #= heap KernelBuffer<float32>((uint64) need);
+            this.partLen = need;
+        }
+        this.partials(s, this.part, q, range, form, splits);
+        this.join.runOn(s, out, this.part, range.rows * this.nH, splits, this.hd);
+    }
+
+    /** One row's partials unjoined, `splitsFor(range)` a head at `(head * splits + split) * (headSize + 2)`: the accumulator, the maximum, the weight sum. A `Span` of one row only. */
+    public void runPartials(KernelStream s, KernelBuffer<float32> part, KernelBuffer<float32> q, AttendRange range) {
+        if (range.kind != AttendRange.SPAN || range.rows != 1) { throw heap XpuLaunchException("partials are given for a Span of one row, not " + range.name() + " of " + range.rows); }
+        this.ready(range);
+        int32 form = this.formFor(range);
+        if (form == AttentionPlan.PREFILL_CHUNKS) { form = AttentionPlan.ITEMS; }
+        this.partials(s, part, q, range, form, this.splitsFor(range));
+    }
+}

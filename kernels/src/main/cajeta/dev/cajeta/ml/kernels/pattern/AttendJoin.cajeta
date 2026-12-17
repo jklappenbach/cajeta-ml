@@ -1,0 +1,100 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+
+/**
+ * The join of attention's partials at head size `hd`: each query head of each row brings its
+ * `splits` partials (`hd` accumulators, the maximum, the weight sum) to their common maximum,
+ * adds them (a partial with no weight is skipped) and divides by the weight sum, into `out` laid
+ * out as the query. On the cpu a work item owns a head; on a GPU it owns one output element.
+ */
+@Unfused(deep = true)
+public final class AttendJoin {
+    boolean heads;
+
+    public AttendJoin() { this.heads = Raw.serves("attendJoin"); }
+
+    /** The largest maximum among the partials at `pb` that carry weight. */
+    @Device
+    static float32 top(KernelBuffer<float32> part, uint32 pb, uint32 splits, uint32 hd) {
+        float32 m = 0.0f - 3.0e38f;
+        uint32 i = 0;
+        while (i < splits) {
+            float32 mi = part[pb + i * (hd + 2) + hd];
+            if (part[pb + i * (hd + 2) + hd + 1] > 0.0f && mi > m) { m = mi; }
+            i = i + 1;
+        }
+        return m;
+    }
+
+    @Kernel(targets = {"cpu"})
+    public static void attendJoin(KernelBuffer<float32> out, KernelBuffer<float32> part, uint32 heads, uint32 splits, uint32 hd) {
+        uint32 h = KernelThread.globalIdX();
+        if (h < heads) {
+            uint32 pb = h * splits * (hd + 2);
+            uint32 ob = h * hd;
+            float32 m = AttendJoin.top(part, pb, splits, hd);
+            uint32 d = 0;
+            while (d < hd) { out[ob + d] = 0.0f; d = d + 1; }
+            float32 l = 0.0f;
+            uint32 i = 0;
+            while (i < splits) {
+                uint32 sb = pb + i * (hd + 2);
+                if (part[sb + hd + 1] > 0.0f) {
+                    float32 w = Math.exp(part[sb + hd] - m);
+                    l = l + part[sb + hd + 1] * w;
+                    d = 0;
+                    while (d < hd) { out[ob + d] = out[ob + d] + part[sb + d] * w; d = d + 1; }
+                }
+                i = i + 1;
+            }
+            float32 inv = 1.0f / l;
+            d = 0;
+            while (d < hd) { out[ob + d] = out[ob + d] * inv; d = d + 1; }
+        }
+    }
+
+    @Kernel(targets = {"gpu"})
+    public static void attendJoinElements(KernelBuffer<float32> out, KernelBuffer<float32> part, uint32 heads, uint32 splits, uint32 hd) {
+        uint32 e = KernelThread.globalIdX();
+        if (e < heads * hd) {
+            uint32 h = e / hd;
+            uint32 d = e - h * hd;
+            uint32 pb = h * splits * (hd + 2);
+            float32 m = AttendJoin.top(part, pb, splits, hd);
+            float32 l = 0.0f;
+            float32 acc = 0.0f;
+            uint32 i = 0;
+            while (i < splits) {
+                uint32 sb = pb + i * (hd + 2);
+                if (part[sb + hd + 1] > 0.0f) {
+                    float32 w = Math.exp(part[sb + hd] - m);
+                    l = l + part[sb + hd + 1] * w;
+                    acc = acc + part[sb + d] * w;
+                }
+                i = i + 1;
+            }
+            out[e] = acc * (1.0f / l);
+        }
+    }
+
+    /** The kernel this device runs. */
+    public #String kernel() {
+        if (this.heads) { return "" + attendJoin.registeredName(); }
+        return "" + attendJoinElements.registeredName();
+    }
+
+    /** `heads` query heads (rows times heads a row) of `splits` partials each; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> part, int32 heads, int32 splits, int32 hd) {
+        uint32 n = (uint32) heads;
+        if (this.heads) {
+            attendJoin.launch(s, grid: [(n + 7) / 8], block: [8])(out, part, n, (uint32) splits, (uint32) hd);
+        } else {
+            uint32 e = n * (uint32) hd;
+            attendJoinElements.launch(s, grid: [(e + 255) / 256], block: [256])(out, part, n, (uint32) splits, (uint32) hd);
+        }
+    }
+}

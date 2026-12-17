@@ -1,0 +1,25 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.XpuLaunchException;
+
+/** Attention's model constants: `nH` query heads over `nKv` kv heads of `headSize` dims, the scores times `scale`. */
+public final class Heads {
+    public int32 nH;
+    public int32 nKv;
+    public int32 headSize;
+    public float32 scale;
+
+    public Heads(int32 nH, int32 nKv, int32 headSize, float32 scale) {
+        this.nH = nH;
+        this.nKv = nKv;
+        this.headSize = headSize;
+        this.scale = scale;
+    }
+
+    /** Refuses kv heads that do not divide the query heads and a head size below 1. */
+    public static #Heads of(int32 nH, int32 nKv, int32 headSize, float32 scale) {
+        if (nKv < 1 || nH < 1 || nH % nKv != 0) { throw heap XpuLaunchException("Heads: " + nH + " query heads do not divide over " + nKv + " kv heads"); }
+        if (headSize < 1) { throw heap XpuLaunchException("Heads: a head size of " + headSize); }
+        return heap Heads(nH, nKv, headSize, scale);
+    }
+}

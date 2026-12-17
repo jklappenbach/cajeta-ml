@@ -1,0 +1,329 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.Cajeta;
+import cajeta.lang.String;
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.AttendJoin;
+import dev.cajeta.ml.kernels.pattern.AttendRange;
+import dev.cajeta.ml.kernels.pattern.AttentionPlan;
+import dev.cajeta.ml.kernels.pattern.BoundPlan;
+import dev.cajeta.ml.kernels.pattern.Causal;
+import dev.cajeta.ml.kernels.pattern.Exact;
+import dev.cajeta.ml.kernels.pattern.FoldBound;
+import dev.cajeta.ml.kernels.pattern.Free;
+import dev.cajeta.ml.kernels.pattern.Heads;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.Span;
+import dev.cajeta.ml.kernels.pattern.Stable;
+import dev.cajeta.ml.kernels.pattern.piece.AttendFold;
+import dev.cajeta.ml.kernels.pattern.piece.CausalRange;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns spec 15.1, plan 9b: attention as one operation over a range, against softmax attention in float64 on 320 positions of 2 kv heads behind 5 permuted pages. */
+public class PatternAttentionTest {
+    public PatternAttentionTest() { return; }
+
+    static float32 scale() { return 0.0883883f; }
+
+    static #float16[] plane(int64 hd, int64 salt) {
+        int64 n = 320L * 2L * hd;
+        float16[] a #= heap float16[n];
+        int64 i = 0L;
+        while (i < n) { a[i] = (float16) AttnDecodeRowsTest.rnd(i + salt); i = i + 1L; }
+        return #a;
+    }
+
+    static #float32[] query(int64 n) {
+        float32[] a #= heap float32[n];
+        int64 i = 0L;
+        while (i < n) { a[i] = AttnDecodeRowsTest.rnd(i + 31L) * 3.0f; i = i + 1L; }
+        return #a;
+    }
+
+    /** The sequence's 5 pages after `lead` entries of another's. */
+    static #int32[] pageTable(int32 lead) {
+        int32[] tab #= heap int32[(int64) (lead + 5)];
+        int32 i = 0;
+        while (i < lead) { tab[i] = 1; i = i + 1; }
+        tab[lead] = 3;
+        tab[lead + 1] = 0;
+        tab[lead + 2] = 4;
+        tab[lead + 3] = 1;
+        tab[lead + 4] = 2;
+        return #tab;
+    }
+
+    static #AttentionPlan plan(int64 hd, int32 group, boolean free) {
+        Heads h #= Heads.of(2 * group, 2, (int32) hd, PatternAttentionTest.scale());
+        if (free) { return Patterns.attend<Free>(h); }
+        return Patterns.attend<Stable>(h);
+    }
+
+    /** Runs `range` (its page table at `lead`) on a plan of `group` query heads a kv head and returns the output, `rows * nH * hd`. */
+    static #float32[] run(AttentionPlan a, int64 hd, int32 group, AttendRange range, int32 lead, float32[] qh) {
+        float16[] kh #= PatternAttentionTest.plane(hd, 0L);
+        float16[] vh #= PatternAttentionTest.plane(hd, 999L);
+        int32[] tab #= PatternAttentionTest.pageTable(lead);
+        int64 qn = qh.count();
+        KernelBuffer<float16> k = heap KernelBuffer<float16>((uint64) kh.count());
+        KernelBuffer<float16> v = heap KernelBuffer<float16>((uint64) vh.count());
+        KernelBuffer<float32> q = heap KernelBuffer<float32>((uint64) qn);
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) qn);
+        KernelBuffer<int32> pt = heap KernelBuffer<int32>((uint64) tab.count());
+        k.upload(kh);
+        v.upload(vh);
+        q.upload(qh);
+        pt.upload(tab);
+        a.cache(k, v, pt);
+        KernelStream s #= KernelStream.current();
+        a.run(s, out, q, range);
+        s.sync();
+        float32[] got #= heap float32[qn];
+        out.download(got);
+        return #got;
+    }
+
+    static void causalCase(AttentionPlan a, int64 hd, int32 group, int32 rows, int32 startPos, int32 window, int32 lead, float64 tol) {
+        float32[] qh #= PatternAttentionTest.query((int64) rows * (int64) (2 * group) * hd);
+        AttendRange range #= Causal.of(rows, lead, startPos, window);
+        float32[] got #= PatternAttentionTest.run(a, hd, group, range, lead, qh);
+        float16[] kh #= PatternAttentionTest.plane(hd, 0L);
+        float16[] vh #= PatternAttentionTest.plane(hd, 999L);
+        int32[] tab #= PatternAttentionTest.pageTable(0);
+        AttnPrefillRowsTest.verify(got, qh, kh, vh, tab, group, rows, startPos, window, hd, PatternAttentionTest.scale(), tol);
+    }
+
+    /** Every row over positions `from` to `from + count - 1`: each row is checked as the causal row that reads the same positions. */
+    static void spanCase(AttentionPlan a, int64 hd, int32 group, int32 rows, int32 from, int32 count, float64 tol) {
+        int64 per = (int64) (2 * group) * hd;
+        float32[] qh #= PatternAttentionTest.query((int64) rows * per);
+        AttendRange range #= Span.of(rows, 0, from, count);
+        float32[] got #= PatternAttentionTest.run(a, hd, group, range, 0, qh);
+        float16[] kh #= PatternAttentionTest.plane(hd, 0L);
+        float16[] vh #= PatternAttentionTest.plane(hd, 999L);
+        int32[] tab #= PatternAttentionTest.pageTable(0);
+        int32 window = 0;
+        if (from > 0) { window = count; }
+        float32[] q1 #= heap float32[per];
+        float32[] g1 #= heap float32[per];
+        int64 r = 0L;
+        while (r < (int64) rows) {
+            int64 i = 0L;
+            while (i < per) { q1[i] = qh[r * per + i]; g1[i] = got[r * per + i]; i = i + 1L; }
+            AttnPrefillRowsTest.verify(g1, q1, kh, vh, tab, group, 1, from + count - 1, window, hd, PatternAttentionTest.scale(), tol);
+            r = r + 1L;
+        }
+    }
+
+    @Test
+    public void causalAndSpanMatchSoftmaxAttentionAtBothTunedHeadSizes() {
+        int64[] m #= ValueCheck.mark();
+        AttentionPlan a4 #= PatternAttentionTest.plan(128L, 4, true);
+        PatternAttentionTest.causalCase(a4, 128L, 4, 37, 0, 0, 0, 0.005);
+        PatternAttentionTest.causalCase(a4, 128L, 4, 40, 250, 70, 2, 0.005);
+        PatternAttentionTest.spanCase(a4, 128L, 4, 1, 0, 150, 0.005);
+        PatternAttentionTest.spanCase(a4, 128L, 4, 1, 110, 190, 0.005);
+        PatternAttentionTest.spanCase(a4, 128L, 4, 1, 0, 3, 0.005);
+        PatternAttentionTest.spanCase(a4, 128L, 4, 3, 40, 200, 0.005);
+        AttentionPlan a1 #= PatternAttentionTest.plan(128L, 1, true);
+        PatternAttentionTest.causalCase(a1, 128L, 1, 9, 280, 100, 0, 0.005);
+        PatternAttentionTest.spanCase(a1, 128L, 1, 1, 0, 300, 0.005);
+        AttentionPlan a3 #= PatternAttentionTest.plan(128L, 3, true);
+        PatternAttentionTest.causalCase(a3, 128L, 3, 9, 280, 0, 0, 0.005);
+        PatternAttentionTest.spanCase(a3, 128L, 3, 1, 20, 97, 0.005);
+        AttentionPlan w2 #= PatternAttentionTest.plan(256L, 2, true);
+        PatternAttentionTest.causalCase(w2, 256L, 2, 37, 0, 0, 0, 0.005);
+        PatternAttentionTest.causalCase(w2, 256L, 2, 40, 250, 70, 2, 0.005);
+        PatternAttentionTest.spanCase(w2, 256L, 2, 1, 0, 150, 0.005);
+        PatternAttentionTest.spanCase(w2, 256L, 2, 1, 110, 190, 0.005);
+        AttentionPlan w3 #= PatternAttentionTest.plan(256L, 3, true);
+        PatternAttentionTest.causalCase(w3, 256L, 3, 9, 280, 0, 0, 0.005);
+        PatternAttentionTest.spanCase(w3, 256L, 3, 1, 0, 97, 0.005);
+        PatternAttentionTest.spanCase(w3, 256L, 3, 2, 10, 60, 0.005);
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void aHeadSizeWithNoTunedFormRunsTheDefinition() {
+        int64[] m #= ValueCheck.mark();
+        AttentionPlan a #= PatternAttentionTest.plan(64L, 2, true);
+        AttendRange c #= Causal.of(9, 0, 280, 100);
+        AttendRange sp #= Span.of(1, 0, 0, 150);
+        Assert.isTrue(a.definitionFor(c));
+        Assert.isTrue(a.definitionFor(sp));
+        String kc #= a.kernelFor(c);
+        String ks #= a.kernelFor(sp);
+        Assert.isTrue(kc.startsWith("FoldBoundItems_") && kc.contains("CausalRange"));
+        Assert.isTrue(ks.startsWith("FoldBoundItems_") && ks.contains("SpanRange"));
+        PatternAttentionTest.causalCase(a, 64L, 2, 9, 280, 100, 0, 0.0001);
+        PatternAttentionTest.causalCase(a, 64L, 2, 37, 0, 0, 3, 0.0001);
+        PatternAttentionTest.spanCase(a, 64L, 2, 1, 0, 150, 0.0001);
+        PatternAttentionTest.spanCase(a, 64L, 2, 4, 33, 210, 0.0001);
+        AttentionPlan odd #= PatternAttentionTest.plan(96L, 5, false);
+        PatternAttentionTest.causalCase(odd, 96L, 5, 5, 60, 0, 0, 0.0001);
+        PatternAttentionTest.spanCase(odd, 96L, 5, 1, 7, 200, 0.0001);
+        ValueCheck.credit(m);
+    }
+
+    /** kernel-patterns spec 4.9: the fold in reverse gives the same attention. */
+    @Test
+    public void theFoldInReverseGivesTheSameAttention() {
+        int64[] m #= ValueCheck.mark();
+        int64 hd = 64L;
+        int32 group = 2;
+        int32 rows = 9;
+        int32 startPos = 280;
+        int32 window = 100;
+        int64 heads = (int64) rows * 4L;
+        float32[] qh #= PatternAttentionTest.query(heads * hd);
+        float16[] kh #= PatternAttentionTest.plane(hd, 0L);
+        float16[] vh #= PatternAttentionTest.plane(hd, 999L);
+        int32[] tab #= PatternAttentionTest.pageTable(0);
+        KernelBuffer<float16> k = heap KernelBuffer<float16>((uint64) kh.count());
+        KernelBuffer<float16> v = heap KernelBuffer<float16>((uint64) vh.count());
+        KernelBuffer<float32> q = heap KernelBuffer<float32>((uint64) (heads * hd));
+        KernelBuffer<float32> part = heap KernelBuffer<float32>((uint64) (heads * (hd + 2L)));
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) (heads * hd));
+        KernelBuffer<int32> pt = heap KernelBuffer<int32>((uint64) 5L);
+        k.upload(kh);
+        v.upload(vh);
+        q.upload(qh);
+        pt.upload(tab);
+        int32[] par = heap int32[8];
+        par[0] = 2;
+        par[1] = group;
+        par[2] = 1;
+        par[3] = Cajeta.f32ToBits(PatternAttentionTest.scale());
+        par[4] = (int32) hd;
+        par[5] = 0;
+        par[6] = startPos;
+        par[7] = window;
+        FoldBound<AttendFold<CausalRange>, float32, float16, float16, int32, float32> op = heap FoldBound<AttendFold<CausalRange>, float32, float16, float16, int32, float32>();
+        BoundPlan<float32, float16, float16, int32, float32> rev #= op.prepareReverse();
+        rev.attach(k, v, pt, par, 0, 0);
+        KernelStream s #= KernelStream.current();
+        rev.run(s, part, q, heads);
+        AttendJoin join = heap AttendJoin();
+        join.runOn(s, out, part, (int32) heads, 1, (int32) hd);
+        s.sync();
+        float32[] got #= heap float32[heads * hd];
+        out.download(got);
+        AttnPrefillRowsTest.verify(got, qh, kh, vh, tab, group, rows, startPos, window, hd, PatternAttentionTest.scale(), 0.0001);
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void onlyFreeRunsAFormThatRoundsToFloat16() {
+        int64[] m #= ValueCheck.mark();
+        boolean tile = Device.kernelUsable("prefillTile128");
+        AttentionPlan st #= PatternAttentionTest.plan(128L, 4, false);
+        AttentionPlan fr #= PatternAttentionTest.plan(128L, 4, true);
+        AttendRange c #= Causal.of(37, 0, 0, 0);
+        String ks #= st.kernelFor(c);
+        String kf #= fr.kernelFor(c);
+        Assert.isTrue(!ks.startsWith("prefillTile"));
+        if (tile) { Assert.isTrue(kf.startsWith("prefillTile128")); }
+        PatternAttentionTest.causalCase(st, 128L, 4, 37, 0, 0, 0, 0.0001);
+        PatternAttentionTest.spanCase(st, 128L, 4, 1, 0, 150, 0.0001);
+        AttentionPlan sw #= PatternAttentionTest.plan(256L, 2, false);
+        AttendRange cw #= Causal.of(9, 0, 100, 0);
+        String kw #= sw.kernelFor(cw);
+        Assert.isTrue(!kw.startsWith("prefillTile"));
+        PatternAttentionTest.causalCase(sw, 256L, 2, 9, 100, 0, 0, 0.0001);
+        PatternAttentionTest.spanCase(sw, 256L, 2, 1, 0, 150, 0.0001);
+        boolean threw = false;
+        try {
+            Heads h #= Heads.of(8, 2, 128, 0.1f);
+            AttentionPlan ex #= Patterns.attend<Exact>(h);
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            threw = msg.contains("Exact") && msg.contains("Stable");
+        }
+        Assert.isTrue(threw);
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void refusalsNameTheArgument() {
+        boolean heads = false;
+        try {
+            Heads h #= Heads.of(6, 4, 128, 0.1f);
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            heads = msg.contains("6 query heads") && msg.contains("4 kv heads");
+        }
+        Assert.isTrue(heads);
+        boolean count = false;
+        try {
+            AttendRange r #= Span.of(1, 0, 0, 0);
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            count = msg.contains("Span") && msg.contains("count of 0");
+        }
+        Assert.isTrue(count);
+        boolean early = false;
+        AttentionPlan a #= PatternAttentionTest.plan(128L, 4, true);
+        KernelBuffer<float32> q = heap KernelBuffer<float32>((uint64) 1024L);
+        AttendRange one #= Causal.of(1, 0, 0, 0);
+        try {
+            a.run(KernelStream.current(), q, q, one);
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            early = msg.contains("before cache");
+        }
+        Assert.isTrue(early);
+        boolean many = false;
+        AttendRange two #= Span.of(2, 0, 0, 9);
+        try {
+            a.runPartials(KernelStream.current(), q, q, two);
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            many = msg.contains("Span of 2");
+        }
+        Assert.isTrue(many);
+    }
+
+    /** One decode row's partials in the decode drivers' layout, combined on the host. */
+    static void partialsCase(int64 hd, int32 group, int32 count) {
+        AttentionPlan a #= PatternAttentionTest.plan(hd, group, true);
+        int64 nH = (int64) (2 * group);
+        float32[] qh #= PatternAttentionTest.query(nH * hd);
+        float16[] kh #= PatternAttentionTest.plane(hd, 0L);
+        float16[] vh #= PatternAttentionTest.plane(hd, 999L);
+        int32[] tab #= PatternAttentionTest.pageTable(0);
+        AttendRange range #= Span.of(1, 0, 0, count);
+        int32 splits = a.splitsFor(range);
+        int64 pn = nH * (int64) splits * (hd + 2L);
+        KernelBuffer<float16> k = heap KernelBuffer<float16>((uint64) kh.count());
+        KernelBuffer<float16> v = heap KernelBuffer<float16>((uint64) vh.count());
+        KernelBuffer<float32> q = heap KernelBuffer<float32>((uint64) (nH * hd));
+        KernelBuffer<float32> part = heap KernelBuffer<float32>((uint64) pn);
+        KernelBuffer<int32> pt = heap KernelBuffer<int32>((uint64) 5L);
+        k.upload(kh);
+        v.upload(vh);
+        q.upload(qh);
+        pt.upload(tab);
+        a.cache(k, v, pt);
+        KernelStream s #= KernelStream.current();
+        a.runPartials(s, part, q, range);
+        s.sync();
+        float32[] got #= heap float32[pn];
+        part.download(got);
+        AttnDecodeRowsTest.verify(got, qh, kh, vh, tab, 2, group, count, splits, hd, PatternAttentionTest.scale());
+    }
+
+    @Test
+    public void aDecodeRowsPartialsAreInTheDriversLayout() {
+        int64[] m #= ValueCheck.mark();
+        PatternAttentionTest.partialsCase(128L, 4, 150);
+        PatternAttentionTest.partialsCase(128L, 1, 150);
+        PatternAttentionTest.partialsCase(128L, 3, 97);
+        PatternAttentionTest.partialsCase(256L, 2, 150);
+        PatternAttentionTest.partialsCase(64L, 2, 150);
+        ValueCheck.credit(m);
+    }
+}

@@ -4,12 +4,14 @@ import cajeta.lang.String;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.KernelThread;
+import cajeta.xpu.Vector;
 
 /**
  * Fold over bound buffers: a work item owns segment `g` and runs the piece's steps in direction
- * `D`. The piece keeps its state where it likes in `out` (`init`, `step`), says how many steps
- * the segment has (`steps`) and whether it is finished (`done`), and is handed the data, the
- * three bound buffers, the parameter table and the two numbers on every call.
+ * `D`. The piece keeps its state where it likes in `out` and four float32 the work item carries
+ * (`init`, `step`), says how many steps the segment has (`steps`) and whether it is finished
+ * (`done`), writes its answer last (`finish`), and is handed the data, the three bound buffers,
+ * the parameter table and the two numbers on every call.
  */
 @Unfused(deep = true)
 public final class FoldBoundItems<S, D, X, B1, B2, B3, T> {
@@ -20,13 +22,14 @@ public final class FoldBoundItems<S, D, X, B1, B2, B3, T> {
                            KernelBuffer<int32> par, uint32 p0, uint32 p1, uint32 segments) {
         uint32 g = KernelThread.globalIdX();
         if (g < segments) {
-            S.init(out, x, b1, b2, b3, par, p0, p1, g);
+            Vector<float32,4> state = S.init(out, x, b1, b2, b3, par, p0, p1, g);
             uint32 len = S.steps(par, p0, p1, g);
             uint32 j = 0;
-            while (j < len && !S.done(out, par, p0, p1, g)) {
-                S.step(out, x, b1, b2, b3, par, p0, p1, g, D.at(j, len));
+            while (j < len && !S.done(state, par, p0, p1, g)) {
+                state = S.step(state, out, x, b1, b2, b3, par, p0, p1, g, D.at(j, len));
                 j = j + 1;
             }
+            S.finish(state, out, par, p0, p1, g);
         }
     }
 

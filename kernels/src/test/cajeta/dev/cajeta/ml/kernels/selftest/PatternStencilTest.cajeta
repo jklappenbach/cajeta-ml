@@ -8,6 +8,7 @@ import dev.cajeta.unit.Assert;
 import dev.cajeta.ml.kernels.pattern.Convolve;
 import dev.cajeta.ml.kernels.pattern.ConvPlan;
 import dev.cajeta.ml.kernels.pattern.Exact;
+import dev.cajeta.ml.kernels.pattern.Patterns;
 import dev.cajeta.ml.kernels.pattern.Stable;
 import dev.cajeta.ml.kernels.pattern.Stencil;
 import dev.cajeta.ml.kernels.pattern.WindowPlan;
@@ -152,6 +153,7 @@ public class PatternStencilTest {
         KernelBuffer<float32> ya = heap KernelBuffer<float32>((uint64) (n * oc * oh * ow));
         KernelBuffer<float32> yb = heap KernelBuffer<float32>((uint64) (n * oc * oh * ow));
         KernelBuffer<float32> yc = heap KernelBuffer<float32>((uint64) (n * oc * oh * ow));
+        KernelBuffer<float32> yd = heap KernelBuffer<float32>((uint64) (n * oc * oh * ow));
         x.upload(hx);
         wt.upload(hw);
         bias.upload(hb);
@@ -161,9 +163,12 @@ public class PatternStencilTest {
         ConvPlan<float32> ps #= st.prepare();
         pe.shape(c, oc, (int32) kh, (int32) kw, (int32) stride, (int32) dilation, (int32) pad);
         ps.shape(c, oc, (int32) kh, (int32) kw, (int32) stride, (int32) dilation, (int32) pad);
+        ConvPlan<float32> pv #= Patterns.conv();
+        pv.shape(c, oc, (int32) kh, (int32) kw, (int32) stride, (int32) dilation, (int32) pad);
         KernelStream s #= KernelStream.current();
         pe.run(s, ya, x, wt, bias, n, h, wd, oh, ow);
         ps.run(s, yb, x, wt, bias, n, h, wd, oh, ow);
+        pv.run(s, yd, x, wt, bias, n, h, wd, oh, ow);
         if (againstHand) { HandWindows.conv(yc, x, wt, bias, n, c, h, wd, oc, kh, kw, oh, ow, (int32) stride, (int32) pad); }
         s.sync();
         float32[] want #= PatternStencilTest.convModel(hx, hw, hb, n, c, h, wd, oc, kh, kw, oh, ow, stride, dilation, pad);
@@ -177,6 +182,7 @@ public class PatternStencilTest {
             i = i + 1L;
         }
         PatternContractTest.close("conv stable", yb, ya, n * oc * oh * ow);
+        PatternContractTest.close("conv verb", yd, ya, n * oc * oh * ow);
         if (againstHand) { PatternContractTest.close("conv hand", yc, ya, n * oc * oh * ow); }
     }
 

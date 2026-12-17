@@ -1,0 +1,32 @@
+package dev.cajeta.ml.kernels.pattern.piece;
+
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.Vector;
+
+/** The step the attention pieces share: softmax-weighted values accumulated one position at a time, rescaled whenever a score is a new maximum. */
+public final class OnlineSoftmax {
+    public OnlineSoftmax() { return; }
+
+    /** One position: the `hd`-wide key row at `ko` scored against the query at `qo`, the accumulator at `pb` rescaled on a new maximum, the value row added by its weight; the state is the maximum and the weight sum. */
+    @Device
+    public static Vector<float32,4> fold(Vector<float32,4> state, KernelBuffer<float32> out, uint32 pb, KernelBuffer<float32> q, uint32 qo,
+                                         KernelBuffer<float16> k, KernelBuffer<float16> v, uint32 ko, float32 scale, uint32 hd) {
+        float32 sc = 0.0f;
+        uint32 d = 0;
+        while (d < hd) { sc = sc + q[qo + d] * (float32) k[ko + d]; d = d + 1; }
+        sc = sc * scale;
+        float32 m = state[0];
+        float32 l = state[1];
+        if (sc > m) {
+            float32 c = Math.exp(m - sc);
+            d = 0;
+            while (d < hd) { out[pb + d] = out[pb + d] * c; d = d + 1; }
+            l = l * c;
+            m = sc;
+        }
+        float32 p = Math.exp(sc - m);
+        d = 0;
+        while (d < hd) { out[pb + d] = out[pb + d] + (float32) v[ko + d] * p; d = d + 1; }
+        return heap Vector<float32,4>(m, l + p, 0.0f, 0.0f);
+    }
+}
