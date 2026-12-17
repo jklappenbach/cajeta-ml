@@ -3,6 +3,8 @@ package dev.cajeta.ml.kernels.pattern.piece;
 import cajeta.lang.Cajeta;
 import cajeta.xpu.KernelBuffer;
 import dev.cajeta.ml.kernels.attn.PagedRows;
+import dev.cajeta.ml.kernels.pattern.AttendPlan;
+import dev.cajeta.ml.kernels.pattern.BoundPlan;
 
 /**
  * Bound fold piece: decode attention by the online softmax, head size `HD`. Segment `g` is split
@@ -15,6 +17,13 @@ import dev.cajeta.ml.kernels.attn.PagedRows;
  */
 public final class SoftAttend<uint32 HD> {
     public SoftAttend() { return; }
+
+    /** The device forms of this fold: the decode drivers at head size 128 and 256, none at another size. */
+    public static #BoundPlan<float32, float16, float16, int32, float32> fast() {
+        if (HD == 128) { return heap AttendPlan(128); }
+        if (HD == 256) { return heap AttendPlan(256); }
+        return null;
+    }
 
     @Device
     static uint32 first(KernelBuffer<int32> par, uint32 g) {
