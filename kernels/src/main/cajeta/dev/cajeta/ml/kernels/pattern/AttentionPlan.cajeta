@@ -21,7 +21,8 @@ import dev.cajeta.ml.kernels.pattern.piece.SpanRange;
  * is, for each query row and head, the values of the row's positions weighted by the softmax of
  * the scaled scores, laid out as the query. The definition is {@link AttendFold} joined by
  * {@link AttendJoin}; at head sizes 128 and 256 the plan runs a tuned driver where one fits the
- * range, the head ratio, the device and the order contract.
+ * range, the head ratio, the device and the order contract: the prefill drivers, the decode
+ * drivers, and on a GPU the decode wave a row for any other range.
  */
 public final class AttentionPlan {
     public static final int32 ITEMS = 0;
@@ -31,6 +32,7 @@ public final class AttentionPlan {
     public static final int32 PREFILL_ROWS = 4;
     public static final int32 PREFILL_CHUNKS = 5;
     public static final int32 PREFILL_TILE = 6;
+    public static final int32 ROWS_WAVE = 7;
 
     int32 hd;
     int32 nH;
@@ -117,9 +119,9 @@ public final class AttentionPlan {
                 if (this.hasPre256) { return AttentionPlan.PREFILL_CHUNKS; }
                 if (this.rounding && 32 % this.group == 0 && this.hasTile256) { return AttentionPlan.PREFILL_TILE; }
             }
-            return AttentionPlan.ITEMS;
+            return this.rowsForm();
         }
-        if (range.rows != 1) { return AttentionPlan.ITEMS; }
+        if (range.rows != 1) { return this.rowsForm(); }
         if (this.hd == 128) {
             if (this.hasRows128) { return AttentionPlan.DECODE_ROWS; }
             if (this.group == 1 && this.hasSeg128) { return AttentionPlan.DECODE_SEG; }
@@ -129,6 +131,13 @@ public final class AttentionPlan {
             if (this.hasPre256) { return AttentionPlan.PREFILL_CHUNKS; }
             if (this.group % 2 == 0 && this.hasWave256) { return AttentionPlan.DECODE_WAVE; }
         }
+        return AttentionPlan.ITEMS;
+    }
+
+    /** The decode wave a row where the device and head ratio have one, else the definition. */
+    int32 rowsForm() {
+        if (this.hd == 128 && this.group % 4 == 0 && this.hasWave128) { return AttentionPlan.ROWS_WAVE; }
+        if (this.hd == 256 && this.group % 2 == 0 && this.hasWave256) { return AttentionPlan.ROWS_WAVE; }
         return AttentionPlan.ITEMS;
     }
 
@@ -144,6 +153,10 @@ public final class AttentionPlan {
             if (this.hd == 128) { return this.wave128.kernel(); }
             return this.wave256.kernel();
         }
+        if (form == AttentionPlan.ROWS_WAVE) {
+            if (this.hd == 128) { return this.wave128.rowsKernel(); }
+            return this.wave256.rowsKernel();
+        }
         if (form == AttentionPlan.PREFILL_ROWS) { return this.pre128.kernel(); }
         if (form == AttentionPlan.PREFILL_CHUNKS) { return this.pre256.kernel(); }
         if (form == AttentionPlan.PREFILL_TILE) {
@@ -157,15 +170,20 @@ public final class AttentionPlan {
     /** How many runs each row's positions are folded in before the join: the plan's choice from the device, 1 for a form that needs none. */
     public int32 splitsFor(AttendRange range) {
         int32 form = this.formFor(range);
-        if (range.kind == AttendRange.CAUSAL || form == AttentionPlan.PREFILL_CHUNKS) { return 1; }
+        if (form == AttentionPlan.PREFILL_ROWS || form == AttentionPlan.PREFILL_CHUNKS || form == AttentionPlan.PREFILL_TILE) { return 1; }
         int32 units = Device.multiprocessorCount();
         if (units < 1) { units = 16; }
         int32 lanes = 16 * units;
         if (form == AttentionPlan.DECODE_ROWS) { lanes = 2 * units; }
         int32 work = range.rows * this.nKv;
         int32 splits = (lanes + work - 1) / work;
+        int32 least = range.b;
+        if (range.kind == AttendRange.CAUSAL) {
+            least = range.a + 1;
+            if (range.b > 0 && range.b < least) { least = range.b; }
+        }
         if (splits > 64) { splits = 64; }
-        if (splits > range.b) { splits = range.b; }
+        if (splits > least) { splits = least; }
         if (splits < 1) { splits = 1; }
         if (form == AttentionPlan.DECODE_SEG) { splits = (splits + 3) / 4 * 4; }
         return splits;
@@ -191,6 +209,23 @@ public final class AttentionPlan {
             this.wave128.runOn(s, part, q, this.keys, this.values, this.pages, range.pgBase, this.nKv, this.group, range.b, range.a, splits, this.scale);
         } else if (form == AttentionPlan.DECODE_WAVE) {
             this.wave256.runOn(s, part, q, this.keys, this.values, this.pages, range.pgBase, this.nKv, this.group, range.b, range.a, splits, this.scale);
+        } else if (form == AttentionPlan.ROWS_WAVE) {
+            int32 last = range.a;
+            int32 step = 1;
+            int32 window = range.b;
+            if (range.kind == AttendRange.SPAN) {
+                last = range.a + range.b - 1;
+                step = 0;
+                window = 0;
+                if (range.a > 0) { window = range.b; }
+            }
+            int32 qs = this.nH * this.hd;
+            int32 ps = this.nH * splits * (this.hd + 2);
+            if (this.hd == 128) {
+                this.wave128.runRowsOn(s, part, q, this.keys, this.values, this.pages, range.pgBase, this.nKv, this.group, range.rows, last, step, window, splits, qs, ps, this.scale);
+            } else {
+                this.wave256.runRowsOn(s, part, q, this.keys, this.values, this.pages, range.pgBase, this.nKv, this.group, range.rows, last, step, window, splits, qs, ps, this.scale);
+            }
         } else {
             this.par[2] = splits;
             int64 n = (int64) range.rows * (int64) this.nH * (int64) splits;

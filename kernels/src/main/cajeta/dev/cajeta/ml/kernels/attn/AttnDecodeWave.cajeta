@@ -176,6 +176,21 @@ public final class AttnDecodeWave<uint32 HEADS, uint32 DPL, uint32 N, uint32 KPT
             count, from, (uint32) rowTab[(int64) (r * 4 + 3)], scale, wv, KernelThread.x());
     }
 
+    /** {@link #decode} for `rows` query rows in one launch: row r reads up to position `last + r * step`, its last `window` of them when `window` is not 0. Workgroup `r * (nKv * group / HEADS) * splits + w`, row r's query heads at `r * qStride` and partials at `r * partStride`. */
+    @Kernel(targets = {"gpu"}) @FastMath @Wave(width = 32)
+    public static void decodeRows(KernelBuffer<float32> part, KernelBuffer<float32> q, KernelBuffer<float16> kPool,
+            KernelBuffer<float16> vPool, KernelBuffer<int32> pgTab, uint32 pgBase, uint32 nKv, uint32 group, uint32 last,
+            uint32 step, uint32 window, uint32 splits, uint32 qStride, uint32 partStride, float32 scale) {
+        uint32 per = (nKv * group / HEADS) * splits;
+        uint32 r = Workgroup.x() / per;
+        uint32 wv = Workgroup.x() % per;
+        uint32 count = last + r * step + 1;
+        uint32 from = 0;
+        if (window > 0 && count > window) { from = count - window; count = window; }
+        AttnDecodeWave.row(part, r * partStride, q, r * qStride, kPool, vPool, pgTab, pgBase, nKv, group, count, from, splits, scale,
+            wv, KernelThread.x());
+    }
+
     /** Partials for `nKv * group` query heads over `count` positions from `from`, `splits` splits a head group, into `part`. Queued on `s`. */
     public void runOn(KernelStream s, KernelBuffer<float32> part, KernelBuffer<float32> q, KernelBuffer<float16> kPool,
             KernelBuffer<float16> vPool, KernelBuffer<int32> pgTab, int32 pgBase, int32 nKv, int32 group, int32 count,
@@ -195,4 +210,17 @@ public final class AttnDecodeWave<uint32 HEADS, uint32 DPL, uint32 N, uint32 KPT
             (part, q, kPool, vPool, pgTab, (uint32) nKv, (uint32) group, rowTab, (uint32) maxSplits, (uint32) qStride,
              (uint32) partStride, scale);
     }
+
+    /** {@link #decodeRows} for `rows` rows. Queued on `s`. */
+    public void runRowsOn(KernelStream s, KernelBuffer<float32> part, KernelBuffer<float32> q, KernelBuffer<float16> kPool,
+            KernelBuffer<float16> vPool, KernelBuffer<int32> pgTab, int32 pgBase, int32 nKv, int32 group, int32 rows, int32 last,
+            int32 step, int32 window, int32 splits, int32 qStride, int32 partStride, float32 scale) {
+        int32 waves = rows * (nKv * group / (int32) HEADS) * splits;
+        decodeRows.launch(s, grid: [(uint32) waves], block: [32])
+            (part, q, kPool, vPool, pgTab, (uint32) pgBase, (uint32) nKv, (uint32) group, (uint32) last, (uint32) step,
+             (uint32) window, (uint32) splits, (uint32) qStride, (uint32) partStride, scale);
+    }
+
+    /** The registered kernel of {@link #decodeRows}. */
+    public #String rowsKernel() { return "" + decodeRows.registeredName(); }
 }

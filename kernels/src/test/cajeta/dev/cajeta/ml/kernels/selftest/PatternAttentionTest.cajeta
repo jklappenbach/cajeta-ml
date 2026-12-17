@@ -21,6 +21,7 @@ import dev.cajeta.ml.kernels.pattern.Span;
 import dev.cajeta.ml.kernels.pattern.Stable;
 import dev.cajeta.ml.kernels.pattern.piece.AttendFold;
 import dev.cajeta.ml.kernels.pattern.piece.CausalRange;
+import dev.cajeta.ml.kernels.attn.AttnDecodeWave;
 import dev.cajeta.ml.kernels.testing.ValueCheck;
 
 /** kernel-patterns spec 15.1, plan 9b: attention as one operation over a range, against softmax attention in float64 on 320 positions of 2 kv heads behind 5 permuted pages. */
@@ -324,6 +325,80 @@ public class PatternAttentionTest {
         PatternAttentionTest.partialsCase(128L, 3, 97);
         PatternAttentionTest.partialsCase(256L, 2, 150);
         PatternAttentionTest.partialsCase(64L, 2, 150);
+        ValueCheck.credit(m);
+    }
+
+    /** A decode wave member's rows form (`which` 0 `<4,4,16,1,4>` at 128, 1 `<2,8,16,4,32>` at 256) with the join, over a causal run of rows with a window. */
+    static void rowsMember(int32 which) {
+        int64 hd = 128L;
+        if (which == 1) { hd = 256L; }
+        int32 group = 4;
+        int32 rows = 9;
+        int32 startPos = 250;
+        int32 window = 70;
+        int32 splits = 3;
+        int32 nH = 2 * group;
+        int64 heads = (int64) rows * (int64) nH;
+        float32[] qh #= PatternAttentionTest.query(heads * hd);
+        float16[] kh #= PatternAttentionTest.plane(hd, 0L);
+        float16[] vh #= PatternAttentionTest.plane(hd, 999L);
+        int32[] tab #= PatternAttentionTest.pageTable(0);
+        KernelBuffer<float16> k = heap KernelBuffer<float16>((uint64) kh.count());
+        KernelBuffer<float16> v = heap KernelBuffer<float16>((uint64) vh.count());
+        KernelBuffer<float32> q = heap KernelBuffer<float32>((uint64) (heads * hd));
+        KernelBuffer<float32> part = heap KernelBuffer<float32>((uint64) (heads * (int64) splits * (hd + 2L)));
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) (heads * hd));
+        KernelBuffer<int32> pt = heap KernelBuffer<int32>((uint64) 5L);
+        k.upload(kh);
+        v.upload(vh);
+        q.upload(qh);
+        pt.upload(tab);
+        KernelStream s #= KernelStream.current();
+        int32 qs = nH * (int32) hd;
+        int32 ps = nH * splits * ((int32) hd + 2);
+        if (which == 0) {
+            AttnDecodeWave<4, 4, 16, 1, 4> w = heap AttnDecodeWave<4, 4, 16, 1, 4>();
+            w.runRowsOn(s, part, q, k, v, pt, 0, 2, group, rows, startPos, 1, window, splits, qs, ps, PatternAttentionTest.scale());
+        } else {
+            AttnDecodeWave<2, 8, 16, 4, 32> w = heap AttnDecodeWave<2, 8, 16, 4, 32>();
+            w.runRowsOn(s, part, q, k, v, pt, 0, 2, group, rows, startPos, 1, window, splits, qs, ps, PatternAttentionTest.scale());
+        }
+        AttendJoin join = heap AttendJoin();
+        join.runOn(s, out, part, (int32) heads, splits, (int32) hd);
+        s.sync();
+        float32[] got #= heap float32[heads * hd];
+        out.download(got);
+        AttnPrefillRowsTest.verify(got, qh, kh, vh, tab, group, rows, startPos, window, hd, PatternAttentionTest.scale(), 0.0001);
+    }
+
+    /** On a GPU a range no prefill or decode driver serves runs the decode wave a row: a windowed prefill at 128, any prefill under `Stable`, a `Span` of several rows. */
+    @Test
+    public void onAGpuTheDecodeWaveServesTheOtherRanges() {
+        if (!Device.kernelUsable("AttnDecodeWave_4_4_16_4_16_decodeRows")) { return; }
+        int64[] m #= ValueCheck.mark();
+        AttentionPlan fr #= PatternAttentionTest.plan(128L, 4, true);
+        AttentionPlan st #= PatternAttentionTest.plan(128L, 4, false);
+        AttentionPlan sw #= PatternAttentionTest.plan(256L, 2, false);
+        AttendRange windowed #= Causal.of(40, 0, 250, 70);
+        AttendRange whole #= Causal.of(37, 0, 0, 0);
+        AttendRange several #= Span.of(3, 0, 40, 200);
+        String k1 #= fr.kernelFor(windowed);
+        String k2 #= st.kernelFor(whole);
+        String k3 #= fr.kernelFor(several);
+        String k4 #= sw.kernelFor(whole);
+        Assert.isTrue(k1.startsWith("AttnDecodeWave_4_4_16_4_16_decodeRows"));
+        Assert.isTrue(k2.startsWith("AttnDecodeWave_4_4_16_4_16_decodeRows"));
+        Assert.isTrue(k3.startsWith("AttnDecodeWave_4_4_16_4_16_decodeRows"));
+        Assert.isTrue(k4.startsWith("AttnDecodeWave_2_8_16_1_8_decodeRows"));
+        Assert.isTrue(!fr.definitionFor(windowed));
+        PatternAttentionTest.causalCase(fr, 128L, 4, 40, 250, 70, 2, 0.0001);
+        PatternAttentionTest.causalCase(st, 128L, 4, 37, 0, 0, 0, 0.0001);
+        PatternAttentionTest.causalCase(st, 128L, 4, 5, 300, 0, 0, 0.0001);
+        PatternAttentionTest.spanCase(fr, 128L, 4, 3, 40, 200, 0.0001);
+        PatternAttentionTest.causalCase(sw, 256L, 2, 37, 0, 0, 0, 0.0001);
+        PatternAttentionTest.spanCase(sw, 256L, 2, 4, 33, 210, 0.0001);
+        PatternAttentionTest.rowsMember(0);
+        PatternAttentionTest.rowsMember(1);
         ValueCheck.credit(m);
     }
 }
