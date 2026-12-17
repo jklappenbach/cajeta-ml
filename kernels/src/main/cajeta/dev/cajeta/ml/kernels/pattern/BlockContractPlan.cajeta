@@ -1,0 +1,48 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.gemm.QuantGemm;
+
+/**
+ * A prepared {@link Contract} over a block-quantized left operand and q8_K activations by add
+ * and multiply, in its device forms: the format's GEMM by name, which packs the weight, chooses
+ * a member by measurement and runs.
+ */
+public final class BlockContractPlan implements ContractPlan<int8, int8> {
+    QuantGemm drv;
+    int64 lastTokens;
+    int64 lastRows;
+    int64 lastCols;
+
+    public BlockContractPlan(#QuantGemm drv) {
+        this.drv #= drv;
+        this.lastTokens = 128L;
+        this.lastRows = 256L;
+        this.lastCols = 256L;
+    }
+
+    /** The driver itself, for its accumulate, prewarm, choice listener and shape store. */
+    public QuantGemm driver() { return this.drv; }
+
+    /** The kernel that serves the last problem run (128 by 256 by 256 before any). */
+    public #String kernel() { return this.drv.kernelFor(this.lastTokens, this.lastRows, this.lastCols); }
+
+    public boolean virtualWave() { return false; }
+
+    public int64 selections() { return 1L; }
+
+    public void bind(ViewArgs args) { args.expect(ViewArgs.ROWS); }
+
+    public #KernelBuffer<int8> load(int8[] file, int64 off, int64 rows, int64 cols) { return this.drv.load(file, off, rows, cols); }
+
+    public int64 tokensFor(int64 tokens) { return this.drv.tokensFor(tokens); }
+
+    public void run(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> x, int64 tokens, int64 rows, int64 cols) {
+        this.lastTokens = tokens;
+        this.lastRows = rows;
+        this.lastCols = cols;
+        this.drv.run(s, y, w, x, tokens, rows, cols, false);
+    }
+}

@@ -1,11 +1,11 @@
 package dev.cajeta.ml.kernels.pattern;
 
-import dev.cajeta.ml.kernels.gemm.QuantGemm;
+import cajeta.xpu.KernelBuffer;
 
 /**
- * View: quantized blocks of 32 values by the block piece `P` (Q4_0, Q5_0, Q8_0). It names the
- * format's GEMM by name and its layout; decode on read is not written yet, so the exact form
- * does not build over it.
+ * View: quantized blocks of 32 values decoded on read by the block piece `P` (Q4_0, Q5_0,
+ * Q8_0): element `i` is value `i % 32` of block `i / 32`, `d * (quant - offset)`. The data is
+ * an int8 buffer in the file layout; the bound arguments are unused.
  */
 public final class Blocks32<P> {
     public Blocks32() { return; }
@@ -13,9 +13,23 @@ public final class Blocks32<P> {
     /** The id `Plan.bind` checks a binding against. */
     public static int32 kind() { return ViewArgs.ROWS; }
 
-    /** The block format's GEMM by name: `Contract`'s fast forms over this view. */
-    public static #QuantGemm gemm() { return P.gemm(); }
+    @Device
+    public static float32 load<E>(KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, int64 i) {
+        int64 blk = i / 32L;
+        uint32 k = (uint32) (i - blk * 32L);
+        int64 at = blk * (int64) P.blockBytes();
+        int32 h = ((int32) x[at] & 255) | (((int32) x[at + 1L] & 255) << 8);
+        int32 q = P.quant((int32) x[at + (int64) P.quantByte(k)] & 255, (int32) x[at + (int64) P.planeByte(k)] & 255, k);
+        return P.dOf(h) * (float32) (q - P.offset());
+    }
+
+    /** Where element (`r`, `k`) of a left operand of `rows` by `cols` sits: row by row. */
+    @Device
+    public static int64 cell(uint32 r, uint32 k, uint32 rows, uint32 cols) { return (int64) (r * cols + k); }
 
     /** Elements a left operand of `rows` by `cols` values holds in this layout. */
     public static int64 stored(int64 rows, int64 cols) { return rows * (cols / 32L) * (int64) P.blockBytes(); }
+
+    /** The format's drivers as a `Contract` plan; it has no f16-rounding member, so `order` changes nothing. */
+    public static #ContractPlan<A, B> fast<A, B>(int32 order) { return heap BlockContractPlan(#P.gemm(order == 2)); }
 }

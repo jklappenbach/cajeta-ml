@@ -1,0 +1,27 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.KernelBuffer;
+import dev.cajeta.ml.kernels.quant.Q8kAct;
+
+/**
+ * View: q8_K activations decoded on read, 256 values in 320 bytes with one scale a block:
+ * element `i` is value `i % 256` of block `i / 256`. A row of `cols` values holds
+ * `ceil(cols / 256)` blocks.
+ */
+public final class Q8k {
+    public Q8k() { return; }
+
+    /** The id `Plan.bind` checks a binding against. */
+    public static int32 kind() { return ViewArgs.ROWS; }
+
+    @Device
+    public static float32 load<E>(KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, int64 i) {
+        int64 blk = i / 256L;
+        int64 at = blk * 320L;
+        return Q8kAct.scale(x, at) * (float32) Q8kAct.value(x, at, (uint32) (i - blk * 256L));
+    }
+
+    /** Where element `k` of right row `t` of `cols` values sits. */
+    @Device
+    public static int64 item(uint32 t, uint32 k, uint32 cols) { return (int64) (t * ((cols + 255) / 256) * 256 + k); }
+}

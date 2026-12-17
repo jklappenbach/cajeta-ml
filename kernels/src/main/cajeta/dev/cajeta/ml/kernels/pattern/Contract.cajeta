@@ -4,12 +4,18 @@ package dev.cajeta.ml.kernels.pattern;
  * Pattern: each output the sum over a shared index of products, by the pair piece `S`
  * (`identity`, `mul`, `combine`): `y[t][r]` over `k` of left `w[r][k]` through view `L` and
  * right `x[t][k]` through view `X`, under order contract `O`. Under `Exact` it is `Reduce`
- * over the products, in `Reduce`'s shape; under `Stable` or `Free` the plan may take a device
- * form (kernel-patterns spec 4.7, 5.1).
+ * over the products, in `Reduce`'s shape. Under `Stable` or `Free` a sum of products takes the
+ * device forms the left view names, where it names any (kernel-patterns spec 4.7, 5.1).
  */
 public final class Contract<L, X, S, O, A, B> {
     public Contract() { return; }
 
     /** The plan for the active device. */
-    public #ContractPlan<A, B> prepare() { return heap ExactContractPlan<L, X, S, A, B>(); }
+    public #ContractPlan<A, B> prepare() {
+        if (O.kind() != 0 && S.addMul() == 1) {
+            ContractPlan<A, B> fast #= L.fast<A, B>(O.kind());
+            if (fast != null) { return #fast; }
+        }
+        return heap ExactContractPlan<L, X, S, A, B>();
+    }
 }

@@ -1,9 +1,19 @@
 package dev.cajeta.ml.kernels.selftest;
 
-import dev.cajeta.ml.kernels.gemm.QuantGemm;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
 import dev.cajeta.ml.kernels.pattern.Blocks;
 import dev.cajeta.ml.kernels.pattern.Blocks32;
-import dev.cajeta.ml.kernels.pattern.ContractBlocks;
+import dev.cajeta.ml.kernels.pattern.Contract;
+import dev.cajeta.ml.kernels.pattern.ContractPlan;
+import dev.cajeta.ml.kernels.pattern.Exact;
+import dev.cajeta.ml.kernels.pattern.Free;
+import dev.cajeta.ml.kernels.pattern.Q8k;
+import dev.cajeta.ml.kernels.pattern.Stable;
+import dev.cajeta.ml.kernels.pattern.piece.AddMul;
 import dev.cajeta.ml.kernels.quant.Q2kBlock;
 import dev.cajeta.ml.kernels.quant.Q3kBlock;
 import dev.cajeta.ml.kernels.quant.Q40Block;
@@ -12,59 +22,133 @@ import dev.cajeta.ml.kernels.quant.Q50Block;
 import dev.cajeta.ml.kernels.quant.Q5kBlock;
 import dev.cajeta.ml.kernels.quant.Q6kBlock;
 import dev.cajeta.ml.kernels.quant.Q80Block;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
 
-/** kernel-patterns 7.1.1: Contract over the blocks of each of the eight formats against the GEMM from the pieces, a ragged and a whole-tile batch. */
+/** kernel-patterns 7.1.1: Contract over the blocks of each of the eight formats: the drivers under Stable against decode on read under Exact. */
 public class PatternContractBlocksTest {
     public PatternContractBlocksTest() { return; }
 
-    @Test
-    public void theKFormatsThroughContractEqualThePieces() {
-        ChoicePrinter seen = heap ChoicePrinter();
-        int8[] f4 #= BlockGemmRefTest.weight(256L * 2L);
-        ContractBlocks<Blocks<Q4kBlock>> c4 = heap ContractBlocks<Blocks<Q4kBlock>>();
-        QuantGemm g4 #= c4.prepare();
-        g4.onChoice(seen);
-        heap QuantGemmCheck<Q4kBlock>().checkOn(g4, "Q4kBlock", f4, 37L, 256L, 512L);
-        heap QuantGemmCheck<Q4kBlock>().checkOn(g4, "Q4kBlock", f4, 128L, 256L, 512L);
-        int8[] f5 #= Q5kBlockTest.weight(256L * 2L);
-        ContractBlocks<Blocks<Q5kBlock>> c5 = heap ContractBlocks<Blocks<Q5kBlock>>();
-        QuantGemm g5 #= c5.prepare();
-        g5.onChoice(seen);
-        heap QuantGemmCheck<Q5kBlock>().checkOn(g5, "Q5kBlock", f5, 37L, 256L, 512L);
-        heap QuantGemmCheck<Q5kBlock>().checkOn(g5, "Q5kBlock", f5, 128L, 256L, 512L);
-        int8[] f6 #= Q6kBlockTest.weight(256L * 2L);
-        ContractBlocks<Blocks<Q6kBlock>> c6 = heap ContractBlocks<Blocks<Q6kBlock>>();
-        QuantGemm g6 #= c6.prepare();
-        g6.onChoice(seen);
-        heap QuantGemmCheck<Q6kBlock>().checkOn(g6, "Q6kBlock", f6, 37L, 256L, 512L);
-        heap QuantGemmCheck<Q6kBlock>().checkOn(g6, "Q6kBlock", f6, 128L, 256L, 512L);
-        int8[] f3 #= Q3kBlockTest.weight(256L * 2L);
-        ContractBlocks<Blocks<Q3kBlock>> c3 = heap ContractBlocks<Blocks<Q3kBlock>>();
-        QuantGemm g3 #= c3.prepare();
-        g3.onChoice(seen);
-        heap QuantGemmCheck<Q3kBlock>().checkOn(g3, "Q3kBlock", f3, 37L, 256L, 512L);
-        heap QuantGemmCheck<Q3kBlock>().checkOn(g3, "Q3kBlock", f3, 128L, 256L, 512L);
-        int8[] f2 #= Q2kBlockTest.weight(256L * 2L);
-        ContractBlocks<Blocks<Q2kBlock>> c2 = heap ContractBlocks<Blocks<Q2kBlock>>();
-        QuantGemm g2 #= c2.prepare();
-        g2.onChoice(seen);
-        heap QuantGemmCheck<Q2kBlock>().checkOn(g2, "Q2kBlock", f2, 37L, 256L, 512L);
-        heap QuantGemmCheck<Q2kBlock>().checkOn(g2, "Q2kBlock", f2, 128L, 256L, 512L);
+    static final int64 OUT = 256L;
+    static final int64 COLS = 512L;
+
+    /** Runs `fast` and `exact` on one weight and `tokens` activation rows and returns the largest error over the reference's magnitude scale; `rms` gets the reference's root mean square. */
+    static float32 worst(ContractPlan<int8, int8> fast, ContractPlan<int8, int8> exact, int8[] file, int64 tokens, float32[] rms) {
+        int64 tp = fast.tokensFor(tokens);
+        int8[] hx #= BlockGemmRefTest.acts(tp * (PatternContractBlocksTest.COLS / 256L));
+        KernelBuffer<int8> wf #= fast.load(file, 0L, PatternContractBlocksTest.OUT, PatternContractBlocksTest.COLS);
+        KernelBuffer<int8> we #= exact.load(file, 0L, PatternContractBlocksTest.OUT, PatternContractBlocksTest.COLS);
+        KernelBuffer<int8> xp = heap KernelBuffer<int8>((uint64) (tp * (PatternContractBlocksTest.COLS / 256L) * 320L));
+        KernelBuffer<float32> ya = heap KernelBuffer<float32>((uint64) (tp * PatternContractBlocksTest.OUT));
+        KernelBuffer<float32> yb = heap KernelBuffer<float32>((uint64) (tokens * PatternContractBlocksTest.OUT));
+        xp.upload(hx);
+        KernelStream s #= KernelStream.current();
+        fast.run(s, ya, wf, xp, tokens, PatternContractBlocksTest.OUT, PatternContractBlocksTest.COLS);
+        exact.run(s, yb, we, xp, tokens, PatternContractBlocksTest.OUT, PatternContractBlocksTest.COLS);
+        s.sync();
+        float32[] ha = heap float32[tp * PatternContractBlocksTest.OUT];
+        float32[] hb = heap float32[tokens * PatternContractBlocksTest.OUT];
+        ya.download(ha);
+        yb.download(hb);
+        float32 bad = 0.0f;
+        float64 sq = 0.0;
+        int64 i = 0L;
+        while (i < tokens * PatternContractBlocksTest.OUT) {
+            float32 d = ha[(int32) i] - hb[(int32) i];
+            if (d < 0.0f) { d = 0.0f - d; }
+            float32 mag = hb[(int32) i] < 0.0f ? 0.0f - hb[(int32) i] : hb[(int32) i];
+            float32 rel = d / (1.0f + mag);
+            if (rel > bad) { bad = rel; }
+            sq = sq + (float64) hb[(int32) i] * (float64) hb[(int32) i];
+            i = i + 1L;
+        }
+        rms[0] = (float32) Math.sqrt(sq / (float64) (tokens * PatternContractBlocksTest.OUT));
+        return bad;
+    }
+
+    /** Asserts the drivers under Stable agree with the exact form within 1e-3 a value. */
+    static void cross(String fmt, ContractPlan<int8, int8> fast, ContractPlan<int8, int8> exact, int8[] file, int64 tokens) {
+        float32[] rms = heap float32[1];
+        float32 bad = PatternContractBlocksTest.worst(fast, exact, file, tokens, rms);
+        if (bad > 0.001f) { System.stdout.println(fmt + " at " + tokens + " tokens: worst " + bad + " over 1 + |value|, rms " + rms[0] + ", kernel " + fast.kernel()); }
+        Assert.isTrue(rms[0] > 0.0f);
+        Assert.isTrue(bad <= 0.001f);
     }
 
     @Test
-    public void the32ValueFormatsThroughContractEqualTheReference() {
-        ContractBlocks<Blocks32<Q80Block>> c8 = heap ContractBlocks<Blocks32<Q80Block>>();
-        QuantGemm g8 #= c8.prepare();
-        heap Block32GemmEntryCheck<Q80Block>().checkOn(g8, "Q80Block", 37L, 256L, 512L, false);
-        heap Block32GemmEntryCheck<Q80Block>().checkOn(g8, "Q80Block", 128L, 256L, 512L, false);
-        ContractBlocks<Blocks32<Q50Block>> c5 = heap ContractBlocks<Blocks32<Q50Block>>();
-        QuantGemm g5 #= c5.prepare();
-        heap Block32GemmEntryCheck<Q50Block>().checkOn(g5, "Q50Block", 37L, 256L, 512L, false);
-        heap Block32GemmEntryCheck<Q50Block>().checkOn(g5, "Q50Block", 128L, 256L, 512L, false);
-        ContractBlocks<Blocks32<Q40Block>> c0 = heap ContractBlocks<Blocks32<Q40Block>>();
-        QuantGemm g0 #= c0.prepare();
-        heap Block32GemmEntryCheck<Q40Block>().checkOn(g0, "Q40Block", 37L, 256L, 512L, false);
-        heap Block32GemmEntryCheck<Q40Block>().checkOn(g0, "Q40Block", 128L, 256L, 512L, false);
+    public void theDriversUnderStableAgreeWithTheExactFormForEveryFormat() {
+        int64[] m #= ValueCheck.mark();
+        int8[] fq4k #= BlockGemmRefTest.weight(256L * 2L);
+        Contract<Blocks<Q4kBlock>, Q8k, AddMul, Stable, int8, int8> sq4k = heap Contract<Blocks<Q4kBlock>, Q8k, AddMul, Stable, int8, int8>();
+        Contract<Blocks<Q4kBlock>, Q8k, AddMul, Exact, int8, int8> eq4k = heap Contract<Blocks<Q4kBlock>, Q8k, AddMul, Exact, int8, int8>();
+        ContractPlan<int8, int8> psq4k #= sq4k.prepare();
+        ContractPlan<int8, int8> peq4k #= eq4k.prepare();
+        PatternContractBlocksTest.cross("Q4kBlock", psq4k, peq4k, fq4k, 37L);
+        PatternContractBlocksTest.cross("Q4kBlock", psq4k, peq4k, fq4k, 128L);
+        int8[] fq5k #= Q5kBlockTest.weight(256L * 2L);
+        Contract<Blocks<Q5kBlock>, Q8k, AddMul, Stable, int8, int8> sq5k = heap Contract<Blocks<Q5kBlock>, Q8k, AddMul, Stable, int8, int8>();
+        Contract<Blocks<Q5kBlock>, Q8k, AddMul, Exact, int8, int8> eq5k = heap Contract<Blocks<Q5kBlock>, Q8k, AddMul, Exact, int8, int8>();
+        ContractPlan<int8, int8> psq5k #= sq5k.prepare();
+        ContractPlan<int8, int8> peq5k #= eq5k.prepare();
+        PatternContractBlocksTest.cross("Q5kBlock", psq5k, peq5k, fq5k, 37L);
+        PatternContractBlocksTest.cross("Q5kBlock", psq5k, peq5k, fq5k, 128L);
+        int8[] fq6k #= Q6kBlockTest.weight(256L * 2L);
+        Contract<Blocks<Q6kBlock>, Q8k, AddMul, Stable, int8, int8> sq6k = heap Contract<Blocks<Q6kBlock>, Q8k, AddMul, Stable, int8, int8>();
+        Contract<Blocks<Q6kBlock>, Q8k, AddMul, Exact, int8, int8> eq6k = heap Contract<Blocks<Q6kBlock>, Q8k, AddMul, Exact, int8, int8>();
+        ContractPlan<int8, int8> psq6k #= sq6k.prepare();
+        ContractPlan<int8, int8> peq6k #= eq6k.prepare();
+        PatternContractBlocksTest.cross("Q6kBlock", psq6k, peq6k, fq6k, 37L);
+        PatternContractBlocksTest.cross("Q6kBlock", psq6k, peq6k, fq6k, 128L);
+        int8[] fq3k #= Q3kBlockTest.weight(256L * 2L);
+        Contract<Blocks<Q3kBlock>, Q8k, AddMul, Stable, int8, int8> sq3k = heap Contract<Blocks<Q3kBlock>, Q8k, AddMul, Stable, int8, int8>();
+        Contract<Blocks<Q3kBlock>, Q8k, AddMul, Exact, int8, int8> eq3k = heap Contract<Blocks<Q3kBlock>, Q8k, AddMul, Exact, int8, int8>();
+        ContractPlan<int8, int8> psq3k #= sq3k.prepare();
+        ContractPlan<int8, int8> peq3k #= eq3k.prepare();
+        PatternContractBlocksTest.cross("Q3kBlock", psq3k, peq3k, fq3k, 37L);
+        PatternContractBlocksTest.cross("Q3kBlock", psq3k, peq3k, fq3k, 128L);
+        int8[] fq2k #= Q2kBlockTest.weight(256L * 2L);
+        Contract<Blocks<Q2kBlock>, Q8k, AddMul, Stable, int8, int8> sq2k = heap Contract<Blocks<Q2kBlock>, Q8k, AddMul, Stable, int8, int8>();
+        Contract<Blocks<Q2kBlock>, Q8k, AddMul, Exact, int8, int8> eq2k = heap Contract<Blocks<Q2kBlock>, Q8k, AddMul, Exact, int8, int8>();
+        ContractPlan<int8, int8> psq2k #= sq2k.prepare();
+        ContractPlan<int8, int8> peq2k #= eq2k.prepare();
+        PatternContractBlocksTest.cross("Q2kBlock", psq2k, peq2k, fq2k, 37L);
+        PatternContractBlocksTest.cross("Q2kBlock", psq2k, peq2k, fq2k, 128L);
+        int8[] fq80 #= heap Block32Check<Q80Block>().weight(256L * 16L);
+        Contract<Blocks32<Q80Block>, Q8k, AddMul, Stable, int8, int8> sq80 = heap Contract<Blocks32<Q80Block>, Q8k, AddMul, Stable, int8, int8>();
+        Contract<Blocks32<Q80Block>, Q8k, AddMul, Exact, int8, int8> eq80 = heap Contract<Blocks32<Q80Block>, Q8k, AddMul, Exact, int8, int8>();
+        ContractPlan<int8, int8> psq80 #= sq80.prepare();
+        ContractPlan<int8, int8> peq80 #= eq80.prepare();
+        PatternContractBlocksTest.cross("Q80Block", psq80, peq80, fq80, 37L);
+        PatternContractBlocksTest.cross("Q80Block", psq80, peq80, fq80, 128L);
+        int8[] fq50 #= heap Block32Check<Q50Block>().weight(256L * 16L);
+        Contract<Blocks32<Q50Block>, Q8k, AddMul, Stable, int8, int8> sq50 = heap Contract<Blocks32<Q50Block>, Q8k, AddMul, Stable, int8, int8>();
+        Contract<Blocks32<Q50Block>, Q8k, AddMul, Exact, int8, int8> eq50 = heap Contract<Blocks32<Q50Block>, Q8k, AddMul, Exact, int8, int8>();
+        ContractPlan<int8, int8> psq50 #= sq50.prepare();
+        ContractPlan<int8, int8> peq50 #= eq50.prepare();
+        PatternContractBlocksTest.cross("Q50Block", psq50, peq50, fq50, 37L);
+        PatternContractBlocksTest.cross("Q50Block", psq50, peq50, fq50, 128L);
+        int8[] fq40 #= heap Block32Check<Q40Block>().weight(256L * 16L);
+        Contract<Blocks32<Q40Block>, Q8k, AddMul, Stable, int8, int8> sq40 = heap Contract<Blocks32<Q40Block>, Q8k, AddMul, Stable, int8, int8>();
+        Contract<Blocks32<Q40Block>, Q8k, AddMul, Exact, int8, int8> eq40 = heap Contract<Blocks32<Q40Block>, Q8k, AddMul, Exact, int8, int8>();
+        ContractPlan<int8, int8> psq40 #= sq40.prepare();
+        ContractPlan<int8, int8> peq40 #= eq40.prepare();
+        PatternContractBlocksTest.cross("Q40Block", psq40, peq40, fq40, 37L);
+        PatternContractBlocksTest.cross("Q40Block", psq40, peq40, fq40, 128L);
+        ValueCheck.credit(m);
+    }
+
+    /** Under Free the tuner may take the cooperative-matrix tile; its f16 rounding stays within 2 percent a value of the exact form. */
+    @Test
+    public void underFreeTheDriversStayNearTheExactForm() {
+        int64[] m #= ValueCheck.mark();
+        int8[] f #= Q6kBlockTest.weight(256L * 2L);
+        Contract<Blocks<Q6kBlock>, Q8k, AddMul, Free, int8, int8> fr = heap Contract<Blocks<Q6kBlock>, Q8k, AddMul, Free, int8, int8>();
+        Contract<Blocks<Q6kBlock>, Q8k, AddMul, Exact, int8, int8> ex = heap Contract<Blocks<Q6kBlock>, Q8k, AddMul, Exact, int8, int8>();
+        ContractPlan<int8, int8> pf #= fr.prepare();
+        ContractPlan<int8, int8> pe #= ex.prepare();
+        float32[] rms = heap float32[1];
+        float32 bad = PatternContractBlocksTest.worst(pf, pe, f, 128L, rms);
+        if (bad > 0.02f) { System.stdout.println("Q6kBlock under Free: worst " + bad + ", kernel " + pf.kernel()); }
+        Assert.isTrue(bad <= 0.02f);
+        ValueCheck.credit(m);
     }
 }

@@ -25,12 +25,18 @@ public final class BlockGemm<P> implements QuantGemm {
     KernelBuffer<float32> probeY;
     String shapeDir;
 
-    public BlockGemm() {
+    public BlockGemm() { this.build(true); }
+
+    /** With `coop` false the cooperative-matrix tile, whose operands round to f16, is left out of the family. */
+    public BlockGemm(boolean coop) { this.build(coop); }
+
+    void build(boolean coop) {
         this.rows #= heap BlockGemmRows8<P>();
-        this.tiles #= heap TileFamily<BlockTileMember>("blockGemmTile");
+        if (coop) { this.tiles #= heap TileFamily<BlockTileMember>("blockGemmTile"); }
+        else { this.tiles #= heap TileFamily<BlockTileMember>("blockGemmTilePlain"); }
         this.tiles.add(#heap BlockGemmTile<P, 128, 128, 32, 64, 128>());
         this.tiles.add(#heap BlockGemmTile<P, 64, 64, 32, 32, 128>());
-        this.tiles.add(#heap BlockGemmCoopTile<P, 128, 128, 64, 32, 64>());
+        if (coop) { this.tiles.add(#heap BlockGemmCoopTile<P, 128, 128, 64, 32, 64>()); }
         this.part #= heap KernelBuffer<float32>((uint64) 16L);
         this.partCap = 16L;
         this.probeY #= heap KernelBuffer<float32>((uint64) 16L);
