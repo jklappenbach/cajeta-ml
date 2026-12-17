@@ -1,0 +1,90 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+
+/**
+ * A prepared {@link Contract} in its exact form: the chunk partials of each output's products
+ * by the cpu rows or the GPU lanes, then `Reduce` over those partials. The same bits on every
+ * device.
+ */
+public final class ExactContractPlan<L, X, S, A, B> implements ContractPlan<A, B> {
+    ContractRows<L, X, S, A, B> rows;
+    ContractLanes<L, X, S, A, B, 32> lanes32;
+    ContractLanes<L, X, S, A, B, 64> lanes64;
+    ReducePlan<S, Same, Exact, float32, float32, F32Lanes> join;
+    int32 form;
+    boolean virt;
+    KernelBuffer<float32> part;
+    uint64 partCap;
+    KernelBuffer<int32> none;
+
+    public ExactContractPlan() {
+        int32 waveWidth = Device.waveSize();
+        this.rows #= heap ContractRows<L, X, S, A, B>();
+        this.lanes32 #= heap ContractLanes<L, X, S, A, B, 32>();
+        this.lanes64 #= heap ContractLanes<L, X, S, A, B, 64>();
+        this.join #= heap ReducePlan<S, Same, Exact, float32, float32, F32Lanes>(waveWidth);
+        this.virt = false;
+        String rk #= this.rows.kernel();
+        String k64 #= this.lanes64.kernel();
+        if (Raw.serves(rk)) {
+            this.form = 0;
+        } else if (waveWidth == 64 && Raw.serves(k64)) {
+            this.form = 2;
+        } else {
+            String k32 #= this.lanes32.kernel();
+            RawPlan check #= Raw.prepare(k32);
+            this.form = 1;
+            this.virt = waveWidth != 32;
+        }
+        this.partCap = (uint64) 64L;
+        this.part #= heap KernelBuffer<float32>(this.partCap);
+        this.none #= heap KernelBuffer<int32>((uint64) 1L);
+    }
+
+    public #String kernel() {
+        if (this.form == 0) { return this.rows.kernel(); }
+        if (this.form == 2) { return this.lanes64.kernel(); }
+        return this.lanes32.kernel();
+    }
+
+    public boolean virtualWave() { return this.virt; }
+
+    public int64 selections() { return 1L; }
+
+    /** Refused: the exact form's operand views take no arguments yet. */
+    public void bind(ViewArgs args) { args.expect(ViewArgs.ROWS); }
+
+    /** The left operand as its view stores it, uploaded unchanged. */
+    public #KernelBuffer<A> load(A[] file, int64 off, int64 rows, int64 cols) {
+        int64 n = L.stored(rows, cols);
+        A[] slice = heap A[n];
+        int64 i = 0L;
+        while (i < n) { slice[i] = file[off + i]; i = i + 1L; }
+        KernelBuffer<A> w #= heap KernelBuffer<A>((uint64) n);
+        w.upload(slice);
+        return #w;
+    }
+
+    public int64 tokensFor(int64 tokens) { return tokens; }
+
+    public void run(KernelStream s, KernelBuffer<float32> y, KernelBuffer<A> w, KernelBuffer<B> x, int64 tokens, int64 rows, int64 cols) {
+        uint32 outputs = (uint32) (tokens * rows);
+        uint32 chunks = ReduceShape.chunks(cols);
+        uint32 blocks = outputs * chunks;
+        if ((uint64) blocks > this.partCap) {
+            s.sync();
+            this.part #= heap KernelBuffer<float32>((uint64) blocks);
+            this.partCap = (uint64) blocks;
+        }
+        KernelBuffer<float32> dst = this.part;
+        if (chunks == 1) { dst = y; }
+        if (this.form == 0) { this.rows.runOn(s, dst, w, x, this.none, (uint32) rows, (uint32) cols, chunks, blocks); }
+        else if (this.form == 2) { this.lanes64.runOn(s, dst, w, x, this.none, (uint32) rows, (uint32) cols, chunks, blocks); }
+        else { this.lanes32.runOn(s, dst, w, x, this.none, (uint32) rows, (uint32) cols, chunks, blocks); }
+        if (chunks > 1) { this.join.run(s, y, this.part, (int64) chunks, (int64) outputs); }
+    }
+}

@@ -7,9 +7,9 @@ import cajeta.xpu.KernelThread;
 import cajeta.xpu.Vector;
 
 /**
- * Contract, cpu form: a work item owns one output and keeps 32 partials in two vectors, partial
- * `l` folding the products at `k = l, l + 32, ...` in order, then joins `l` with `l + m` for
- * m = 16 to 1. {@link ContractLanes} has the same shape, so the two agree bit for bit.
+ * Contract under `Exact`, cpu form: a work item owns one chunk of one output's products and
+ * keeps the 32 lane partials of {@link ReduceShape} in two vectors, as {@link ReduceRows} does
+ * for stored elements. Its chunk partials are reduced by `Reduce`.
  */
 @Unfused(deep = true)
 public final class ContractRows<L, X, S, A, B> {
@@ -17,57 +17,57 @@ public final class ContractRows<L, X, S, A, B> {
 
     @Device
     static Vector<float32,16> step16(Vector<float32,16> a, KernelBuffer<A> w, KernelBuffer<B> x, KernelBuffer<int32> none, uint32 r, uint32 nrows, uint32 ncols, int64 xb, int64 k) {
-        return heap Vector<float32,16>(S.sum(a[0], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 0L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 0L))), S.sum(a[1], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 1L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 1L))), S.sum(a[2], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 2L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 2L))), S.sum(a[3], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 3L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 3L))), S.sum(a[4], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 4L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 4L))), S.sum(a[5], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 5L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 5L))), S.sum(a[6], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 6L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 6L))), S.sum(a[7], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 7L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 7L))), S.sum(a[8], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 8L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 8L))), S.sum(a[9], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 9L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 9L))), S.sum(a[10], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 10L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 10L))), S.sum(a[11], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 11L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 11L))), S.sum(a[12], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 12L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 12L))), S.sum(a[13], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 13L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 13L))), S.sum(a[14], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 14L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 14L))), S.sum(a[15], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 15L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 15L))));
+        return heap Vector<float32,16>(S.combine(a[0], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 0L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 0L))), S.combine(a[1], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 1L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 1L))), S.combine(a[2], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 2L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 2L))), S.combine(a[3], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 3L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 3L))), S.combine(a[4], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 4L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 4L))), S.combine(a[5], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 5L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 5L))), S.combine(a[6], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 6L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 6L))), S.combine(a[7], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 7L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 7L))), S.combine(a[8], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 8L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 8L))), S.combine(a[9], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 9L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 9L))), S.combine(a[10], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 10L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 10L))), S.combine(a[11], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 11L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 11L))), S.combine(a[12], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 12L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 12L))), S.combine(a[13], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 13L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 13L))), S.combine(a[14], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 14L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 14L))), S.combine(a[15], S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) (k + 15L), nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k + 15L))));
     }
 
-    /** `acc` with the product at `k` when `k` is before `cols`. */
+    /** `acc` with the product at `k` when `k` is before `end`. */
     @Device
-    static float32 one(float32 acc, KernelBuffer<A> w, KernelBuffer<B> x, KernelBuffer<int32> none, uint32 r, uint32 nrows, uint32 ncols, int64 xb, int64 k, int64 cols) {
-        if (k < cols) { return S.sum(acc, S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) k, nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k))); }
+    static float32 one(float32 acc, KernelBuffer<A> w, KernelBuffer<B> x, KernelBuffer<int32> none, uint32 r, uint32 nrows, uint32 ncols, int64 xb, int64 k, int64 end) {
+        if (k < end) { return S.combine(acc, S.mul(L.load<A>(w, none, 0, 0, L.cell(r, (uint32) k, nrows, ncols)), X.load<B>(x, none, 0, 0, xb + k))); }
         return acc;
     }
 
     @Device
-    static Vector<float32,16> tail16(Vector<float32,16> a, KernelBuffer<A> w, KernelBuffer<B> x, KernelBuffer<int32> none, uint32 r, uint32 nrows, uint32 ncols, int64 xb, int64 k, int64 cols) {
-        return heap Vector<float32,16>(ContractRows.one(a[0], w, x, none, r, nrows, ncols, xb, k + 0L, cols), ContractRows.one(a[1], w, x, none, r, nrows, ncols, xb, k + 1L, cols), ContractRows.one(a[2], w, x, none, r, nrows, ncols, xb, k + 2L, cols), ContractRows.one(a[3], w, x, none, r, nrows, ncols, xb, k + 3L, cols), ContractRows.one(a[4], w, x, none, r, nrows, ncols, xb, k + 4L, cols), ContractRows.one(a[5], w, x, none, r, nrows, ncols, xb, k + 5L, cols), ContractRows.one(a[6], w, x, none, r, nrows, ncols, xb, k + 6L, cols), ContractRows.one(a[7], w, x, none, r, nrows, ncols, xb, k + 7L, cols), ContractRows.one(a[8], w, x, none, r, nrows, ncols, xb, k + 8L, cols), ContractRows.one(a[9], w, x, none, r, nrows, ncols, xb, k + 9L, cols), ContractRows.one(a[10], w, x, none, r, nrows, ncols, xb, k + 10L, cols), ContractRows.one(a[11], w, x, none, r, nrows, ncols, xb, k + 11L, cols), ContractRows.one(a[12], w, x, none, r, nrows, ncols, xb, k + 12L, cols), ContractRows.one(a[13], w, x, none, r, nrows, ncols, xb, k + 13L, cols), ContractRows.one(a[14], w, x, none, r, nrows, ncols, xb, k + 14L, cols), ContractRows.one(a[15], w, x, none, r, nrows, ncols, xb, k + 15L, cols));
+    static Vector<float32,16> tail16(Vector<float32,16> a, KernelBuffer<A> w, KernelBuffer<B> x, KernelBuffer<int32> none, uint32 r, uint32 nrows, uint32 ncols, int64 xb, int64 k, int64 end) {
+        return heap Vector<float32,16>(ContractRows.one(a[0], w, x, none, r, nrows, ncols, xb, k + 0L, end), ContractRows.one(a[1], w, x, none, r, nrows, ncols, xb, k + 1L, end), ContractRows.one(a[2], w, x, none, r, nrows, ncols, xb, k + 2L, end), ContractRows.one(a[3], w, x, none, r, nrows, ncols, xb, k + 3L, end), ContractRows.one(a[4], w, x, none, r, nrows, ncols, xb, k + 4L, end), ContractRows.one(a[5], w, x, none, r, nrows, ncols, xb, k + 5L, end), ContractRows.one(a[6], w, x, none, r, nrows, ncols, xb, k + 6L, end), ContractRows.one(a[7], w, x, none, r, nrows, ncols, xb, k + 7L, end), ContractRows.one(a[8], w, x, none, r, nrows, ncols, xb, k + 8L, end), ContractRows.one(a[9], w, x, none, r, nrows, ncols, xb, k + 9L, end), ContractRows.one(a[10], w, x, none, r, nrows, ncols, xb, k + 10L, end), ContractRows.one(a[11], w, x, none, r, nrows, ncols, xb, k + 11L, end), ContractRows.one(a[12], w, x, none, r, nrows, ncols, xb, k + 12L, end), ContractRows.one(a[13], w, x, none, r, nrows, ncols, xb, k + 13L, end), ContractRows.one(a[14], w, x, none, r, nrows, ncols, xb, k + 14L, end), ContractRows.one(a[15], w, x, none, r, nrows, ncols, xb, k + 15L, end));
     }
 
     @Device
     static Vector<float32,16> each(Vector<float32,16> a, Vector<float32,16> b) {
-        return heap Vector<float32,16>(S.sum(a[0], b[0]), S.sum(a[1], b[1]), S.sum(a[2], b[2]), S.sum(a[3], b[3]), S.sum(a[4], b[4]), S.sum(a[5], b[5]), S.sum(a[6], b[6]), S.sum(a[7], b[7]), S.sum(a[8], b[8]), S.sum(a[9], b[9]), S.sum(a[10], b[10]), S.sum(a[11], b[11]), S.sum(a[12], b[12]), S.sum(a[13], b[13]), S.sum(a[14], b[14]), S.sum(a[15], b[15]));
+        return heap Vector<float32,16>(S.combine(a[0], b[0]), S.combine(a[1], b[1]), S.combine(a[2], b[2]), S.combine(a[3], b[3]), S.combine(a[4], b[4]), S.combine(a[5], b[5]), S.combine(a[6], b[6]), S.combine(a[7], b[7]), S.combine(a[8], b[8]), S.combine(a[9], b[9]), S.combine(a[10], b[10]), S.combine(a[11], b[11]), S.combine(a[12], b[12]), S.combine(a[13], b[13]), S.combine(a[14], b[14]), S.combine(a[15], b[15]));
     }
 
     @Kernel(targets = {"cpu"})
-    public static void rows(KernelBuffer<float32> y, KernelBuffer<A> w, KernelBuffer<B> x, KernelBuffer<int32> none, uint32 nrows, uint32 ncols, uint32 n) {
-        uint32 g = KernelThread.globalIdX();
-        if (g < n) {
+    public static void rows(KernelBuffer<float32> part, KernelBuffer<A> w, KernelBuffer<B> x, KernelBuffer<int32> none, uint32 nrows, uint32 ncols, uint32 chunks, uint32 blocks) {
+        uint32 b = KernelThread.globalIdX();
+        if (b < blocks) {
+            uint32 g = b / chunks;
             uint32 t = g / nrows;
-            int64 cols = (int64) ncols;
             uint32 r = g - t * nrows;
-            int64 xb = (int64) t * cols;
+            int64 xb = (int64) t * (int64) ncols;
+            int64 k = Even.first(none, ncols, chunks, blocks, b);
+            int64 end = Even.last(none, ncols, chunks, blocks, b);
             float32 id = S.identity();
             Vector<float32,16> a0 = heap Vector<float32,16>(id, id, id, id, id, id, id, id, id, id, id, id, id, id, id, id);
             Vector<float32,16> a1 = a0;
-            int64 k = 0L;
-            while (k + 32L <= cols) {
+            while (k + 32L <= end) {
                 a0 = ContractRows.step16(a0, w, x, none, r, nrows, ncols, xb, k);
                 a1 = ContractRows.step16(a1, w, x, none, r, nrows, ncols, xb, k + 16L);
                 k = k + 32L;
             }
-            a0 = ContractRows.tail16(a0, w, x, none, r, nrows, ncols, xb, k, cols);
-            a1 = ContractRows.tail16(a1, w, x, none, r, nrows, ncols, xb, k + 16L, cols);
+            a0 = ContractRows.tail16(a0, w, x, none, r, nrows, ncols, xb, k, end);
+            a1 = ContractRows.tail16(a1, w, x, none, r, nrows, ncols, xb, k + 16L, end);
             Vector<float32,16> d = ContractRows.each(a0, a1);
-            float32 e0 = S.sum(S.sum(S.sum(d[0], d[8]), S.sum(d[4], d[12])), S.sum(S.sum(d[2], d[10]), S.sum(d[6], d[14])));
-            float32 e1 = S.sum(S.sum(S.sum(d[1], d[9]), S.sum(d[5], d[13])), S.sum(S.sum(d[3], d[11]), S.sum(d[7], d[15])));
-            y[g] = S.sum(e0, e1);
+            float32 e0 = S.combine(S.combine(S.combine(d[0], d[8]), S.combine(d[4], d[12])), S.combine(S.combine(d[2], d[10]), S.combine(d[6], d[14])));
+            float32 e1 = S.combine(S.combine(S.combine(d[1], d[9]), S.combine(d[5], d[13])), S.combine(S.combine(d[3], d[11]), S.combine(d[7], d[15])));
+            part[b] = S.combine(e0, e1);
         }
     }
 
     public #String kernel() { return "" + rows.registeredName(); }
 
-    /** `tokens` by `rows` outputs over `cols`; queued on `s`. */
-    public void runOn(KernelStream s, KernelBuffer<float32> y, KernelBuffer<A> w, KernelBuffer<B> x, KernelBuffer<int32> none, uint32 tokens, uint32 rows, uint32 cols) {
-        uint32 n = tokens * rows;
-        rows.launch(s, grid: [(n + 7) / 8], block: [8])(y, w, x, none, rows, cols, n);
+    /** The chunk partials of `blocks` chunks (`chunks` an output) into `part`; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<float32> part, KernelBuffer<A> w, KernelBuffer<B> x, KernelBuffer<int32> none, uint32 rows, uint32 cols, uint32 chunks, uint32 blocks) {
+        rows.launch(s, grid: [(blocks + 7) / 8], block: [8])(part, w, x, none, rows, cols, chunks, blocks);
     }
 }

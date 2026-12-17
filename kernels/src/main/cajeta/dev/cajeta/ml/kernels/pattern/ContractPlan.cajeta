@@ -5,6 +5,12 @@ import cajeta.xpu.KernelStream;
 
 /** A prepared sum over a shared index of products: a left operand of `rows` by `cols` against `tokens` right rows of `cols`. */
 public interface ContractPlan<A, B> extends Plan {
-    /** `y[t * rows + r]` = the pair's sum over `k` of the product of `w[r][k]` and `x[t][k]`; queued on `s`; makes no selection. */
+    /** The left operand on the device as this plan reads it, from `rows` by `cols` values in its view's layout at `file[off ..)`. */
+    #KernelBuffer<A> load(A[] file, int64 off, int64 rows, int64 cols);
+
+    /** The token rows `x` and `y` must hold for {@link #run} of `tokens`. */
+    int64 tokensFor(int64 tokens);
+
+    /** `y[t * rows + r]` = the pair's sum over `k` of the product of `w[r][k]` and `x[t][k]`, `w` from {@link #load}; queued on `s`; makes no selection. */
     void run(KernelStream s, KernelBuffer<float32> y, KernelBuffer<A> w, KernelBuffer<B> x, int64 tokens, int64 rows, int64 cols);
 }
