@@ -1,0 +1,104 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.TallyBound;
+import dev.cajeta.ml.kernels.pattern.TallyBoundPlan;
+import dev.cajeta.ml.kernels.pattern.piece.HistCell;
+import dev.cajeta.ml.kernels.pattern.piece.HistGrad;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 8.1.4: pieces that name several bound buffers, on the shape of xgboost's segment histogram. */
+public class PatternBoundTest {
+    public PatternBoundTest() { return; }
+
+    @Test
+    public void aTallyOverBoundBuffersMatchesTheHost() {
+        int64[] m #= ValueCheck.mark();
+        int64 rows = 5000L;
+        int64 nf = 7L;
+        int64 begin = 300L;
+        int64 count = 3100L;
+        int64 base = 40L;
+        int32[] hcut = heap int32[nf];
+        int64 nbins = 0L;
+        int64 f = 0L;
+        while (f < nf) { hcut[(int32) f] = (int32) nbins; nbins = nbins + 5L + f * 3L; f = f + 1L; }
+        int32[] hbins = heap int32[rows * nf];
+        int64[] hq = heap int64[rows * 2L];
+        int32[] hr = heap int32[rows];
+        int64 i = 0L;
+        while (i < rows) {
+            hr[(int32) i] = (int32) ((i * 2749L + 17L) % rows);
+            hq[(int32) (i * 2L)] = (i * 7919L) % 2001L - 1000L;
+            hq[(int32) (i * 2L + 1L)] = (i * 104729L) % 977L + 1L;
+            f = 0L;
+            while (f < nf) {
+                int64 width = 5L + f * 3L;
+                hbins[(int32) (i * nf + f)] = (int32) ((i * 31L + f * 17L) % width);
+                if ((i + f) % 53L == 0L) { hbins[(int32) (i * nf + f)] = -1; }
+                f = f + 1L;
+            }
+            i = i + 1L;
+        }
+        int64 words = base + nbins * 2L;
+        int64[] want = heap int64[words];
+        int64 slot = 0L;
+        while (slot < count) {
+            int64 r = (int64) hr[(int32) (begin + slot)];
+            f = 0L;
+            while (f < nf) {
+                int32 b = hbins[(int32) (r * nf + f)];
+                if (b >= 0) {
+                    int64 gb = base + ((int64) hcut[(int32) f] + (int64) b) * 2L;
+                    want[(int32) gb] = want[(int32) gb] + hq[(int32) (r * 2L)];
+                    want[(int32) (gb + 1L)] = want[(int32) (gb + 1L)] + hq[(int32) (r * 2L + 1L)];
+                }
+                f = f + 1L;
+            }
+            slot = slot + 1L;
+        }
+        KernelBuffer<int32> bins = heap KernelBuffer<int32>((uint64) (rows * nf));
+        KernelBuffer<int32> cut = heap KernelBuffer<int32>((uint64) nf);
+        KernelBuffer<int32> ridx = heap KernelBuffer<int32>((uint64) rows);
+        KernelBuffer<int64> q = heap KernelBuffer<int64>((uint64) (rows * 2L));
+        KernelBuffer<int64> hist = heap KernelBuffer<int64>((uint64) words);
+        int32[] hp = heap int32[1];
+        hp[0] = (int32) base;
+        int64[] zero = heap int64[words];
+        bins.upload(hbins);
+        cut.upload(hcut);
+        ridx.upload(hr);
+        q.upload(hq);
+        hist.upload(zero);
+        TallyBound<HistCell, HistGrad, int64, int32, int32, int32, int64> op = heap TallyBound<HistCell, HistGrad, int64, int32, int32, int32, int64>();
+        TallyBoundPlan<HistCell, HistGrad, int64, int32, int32, int32, int64> p #= op.prepare();
+        KernelStream s #= KernelStream.current();
+        boolean threw = false;
+        try {
+            p.run(s, hist, q, count * nf * 2L);
+        } catch (XpuLaunchException e) {
+            threw = true;
+            Assert.isTrue(e.getMessage().contains("attach"));
+        }
+        Assert.isTrue(threw);
+        p.attach(bins, cut, ridx, hp, (uint32) nf, (uint32) begin);
+        p.run(s, hist, q, count * nf * 2L);
+        s.sync();
+        int64[] got = heap int64[words];
+        hist.download(got);
+        int64 total = 0L;
+        i = 0L;
+        while (i < words) {
+            if (got[(int32) i] != want[(int32) i]) { System.stdout.println("bound tally word " + i + ": got " + got[(int32) i] + " want " + want[(int32) i]); }
+            Assert.isTrue(got[(int32) i] == want[(int32) i]);
+            if (want[(int32) i] != 0L) { total = total + 1L; }
+            i = i + 1L;
+        }
+        Assert.isTrue(total > 50L);
+        ValueCheck.credit(m);
+    }
+}

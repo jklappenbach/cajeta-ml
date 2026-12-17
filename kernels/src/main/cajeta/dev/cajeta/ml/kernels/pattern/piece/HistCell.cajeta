@@ -1,0 +1,25 @@
+package dev.cajeta.ml.kernels.pattern.piece;
+
+import cajeta.xpu.KernelBuffer;
+
+/**
+ * Bound position piece: a gradient-pair histogram over a row segment. Item `i` is word `i & 1`
+ * of cell `i / 2`, slot `cell / nf` and feature `cell % nf`; its row is `ridx[begin + slot]` and
+ * it lands at `base + (cutOff[f] + bins[row * nf + f]) * 2 + word`. `p0` is `nf`, `p1` is
+ * `begin`, `par[0]` is `base`; a negative bin goes nowhere.
+ */
+public final class HistCell {
+    public HistCell() { return; }
+
+    @Device
+    public static int64 at(KernelBuffer<int32> bins, KernelBuffer<int32> cutOff, KernelBuffer<int32> ridx, KernelBuffer<int32> par,
+                           uint32 p0, uint32 p1, int64 i) {
+        uint32 cell = (uint32) i / 2;
+        uint32 slot = cell / p0;
+        uint32 f = cell - slot * p0;
+        uint32 row = (uint32) ridx[p1 + slot];
+        int32 b = bins[row * p0 + f];
+        if (b < 0) { return 0L - 1L; }
+        return (int64) ((uint32) par[0] + ((uint32) cutOff[f] + (uint32) b) * 2 + ((uint32) i & 1));
+    }
+}

@@ -1,0 +1,55 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+
+/** A prepared {@link TallyBound}: it borrows the buffers its pieces name and hands them to every call. */
+public final class TallyBoundPlan<G, L, X, B1, B2, B3, T> implements BoundPlan<X, B1, B2, B3, T> {
+    TallyBoundItems<G, L, X, B1, B2, B3, T> items;
+    KernelBuffer<B1> b1;
+    KernelBuffer<B2> b2;
+    KernelBuffer<B3> b3;
+    KernelBuffer<int32> par;
+    uint32 p0;
+    uint32 p1;
+
+    public TallyBoundPlan() {
+        this.items #= heap TallyBoundItems<G, L, X, B1, B2, B3, T>();
+        String k #= this.items.kernel();
+        RawPlan check #= Raw.prepare(k);
+        this.b1 = null;
+        this.b2 = null;
+        this.b3 = null;
+        this.par = null;
+        this.p0 = 0;
+        this.p1 = 0;
+    }
+
+    /** The buffers, parameter table and numbers the pieces read in the runs that follow; the plan borrows the buffers and uploads the table. */
+    public void attach(^KernelBuffer<B1> b1, ^KernelBuffer<B2> b2, ^KernelBuffer<B3> b3, int32[] par, uint32 p0, uint32 p1) {
+        this.b1 = b1;
+        this.b2 = b2;
+        this.b3 = b3;
+        KernelBuffer<int32> table = heap KernelBuffer<int32>((uint64) par.count());
+        table.upload(par);
+        this.par #= table;
+        this.p0 = p0;
+        this.p1 = p1;
+    }
+
+    public #String kernel() { return this.items.kernel(); }
+
+    /** Refused: a bound plan takes its buffers through `attach`. */
+    public void bind(ViewArgs args) { args.expect(ViewArgs.BOUND); }
+
+    public boolean virtualWave() { return false; }
+
+    public int64 selections() { return 1L; }
+
+    public void run(KernelStream s, KernelBuffer<T> out, KernelBuffer<X> x, int64 n) {
+        if (this.par == null) { throw heap XpuLaunchException("a bound plan was run before attach"); }
+        this.items.runOn(s, out, x, this.b1, this.b2, this.b3, this.par, this.p0, this.p1, n);
+    }
+}

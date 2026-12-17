@@ -1,0 +1,34 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+
+/**
+ * Tally over bound buffers: item `i` adds `L.lift(...)` at `G.at(...)`, each piece handed the
+ * data `x`, the three bound buffers, the parameter table and the two numbers; a negative
+ * position is skipped.
+ */
+public final class TallyBoundItems<G, L, X, B1, B2, B3, T> {
+    public TallyBoundItems() { return; }
+
+    @Kernel
+    public static void run(KernelBuffer<T> out, KernelBuffer<X> x, KernelBuffer<B1> b1, KernelBuffer<B2> b2, KernelBuffer<B3> b3,
+                           KernelBuffer<int32> par, uint32 p0, uint32 p1, uint32 n) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < n) {
+            int64 at = G.at(b1, b2, b3, par, p0, p1, (int64) i);
+            if (at >= 0L) { out.atomicAdd(at, (T) L.lift(x, b1, b2, b3, par, p0, p1, (int64) i)); }
+        }
+    }
+
+    public #String kernel() { return "" + run.registeredName(); }
+
+    /** `n` items; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<T> out, KernelBuffer<X> x, KernelBuffer<B1> b1, KernelBuffer<B2> b2, KernelBuffer<B3> b3,
+                      KernelBuffer<int32> par, uint32 p0, uint32 p1, int64 n) {
+        uint32 un = (uint32) n;
+        run.launch(s, grid: [(un + 255) / 256], block: [256])(out, x, b1, b2, b3, par, p0, p1, un);
+    }
+}

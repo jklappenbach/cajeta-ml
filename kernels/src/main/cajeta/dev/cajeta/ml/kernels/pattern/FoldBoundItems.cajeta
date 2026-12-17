@@ -1,0 +1,41 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+
+/**
+ * Fold over bound buffers: a work item owns segment `g` and runs the piece's steps in direction
+ * `D`. The piece keeps its state where it likes in `out` (`init`, `step`), says how many steps
+ * the segment has (`steps`) and whether it is finished (`done`), and is handed the data, the
+ * three bound buffers, the parameter table and the two numbers on every call.
+ */
+@Unfused(deep = true)
+public final class FoldBoundItems<S, D, X, B1, B2, B3, T> {
+    public FoldBoundItems() { return; }
+
+    @Kernel
+    public static void run(KernelBuffer<T> out, KernelBuffer<X> x, KernelBuffer<B1> b1, KernelBuffer<B2> b2, KernelBuffer<B3> b3,
+                           KernelBuffer<int32> par, uint32 p0, uint32 p1, uint32 segments) {
+        uint32 g = KernelThread.globalIdX();
+        if (g < segments) {
+            S.init(out, x, b1, b2, b3, par, p0, p1, g);
+            uint32 len = S.steps(par, p0, p1, g);
+            uint32 j = 0;
+            while (j < len && !S.done(out, par, p0, p1, g)) {
+                S.step(out, x, b1, b2, b3, par, p0, p1, g, D.at(j, len));
+                j = j + 1;
+            }
+        }
+    }
+
+    public #String kernel() { return "" + run.registeredName(); }
+
+    /** `segments` segments; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<T> out, KernelBuffer<X> x, KernelBuffer<B1> b1, KernelBuffer<B2> b2, KernelBuffer<B3> b3,
+                      KernelBuffer<int32> par, uint32 p0, uint32 p1, int64 segments) {
+        uint32 n = (uint32) segments;
+        run.launch(s, grid: [(n + 63) / 64], block: [64])(out, x, b1, b2, b3, par, p0, p1, n);
+    }
+}
