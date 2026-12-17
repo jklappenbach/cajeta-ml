@@ -11,9 +11,10 @@ import cajeta.xpu.Workgroup;
 /**
  * Scan forms: a workgroup scans its 256 elements in shared memory honouring segment heads, one
  * lane carries the block totals in order, and each element before its block's first head takes
- * its block's carry. The order is fixed, so a result repeats bit for bit on every device.
+ * its block's carry. Direction `D` maps a segment's steps to its elements. The order is fixed,
+ * so a result repeats bit for bit on every device.
  */
-public final class ScanSteps<R, V, E, A> {
+public final class ScanSteps<R, V, D, E, A> {
     public ScanSteps() { return; }
 
     @Kernel
@@ -25,9 +26,12 @@ public final class ScanSteps<R, V, E, A> {
         uint32 i = Workgroup.x() * 256 + t;
         A v = R.identity();
         int32 head = 0;
+        uint32 at = 0;
         if (i < n) {
             uint32 j = i - (i / segLen) * segLen;
-            v = R.lift(V.load<E>(x, aux, p0, p1, (int64) i), (int64) j);
+            uint32 e = D.at(j, segLen);
+            at = i - j + e;
+            v = R.lift(V.load<E>(x, aux, p0, p1, (int64) at), (int64) e);
             if (j == 0) { head = 1; }
         }
         tile[t] = v;
@@ -45,9 +49,9 @@ public final class ScanSteps<R, V, E, A> {
             offset = offset * 2;
         }
         if (i < n) {
-            if (inclusive != 0) { out[i] = tile[t]; }
-            else if (head != 0 || t == 0) { out[i] = R.identity(); }
-            else { out[i] = tile[t - 1]; }
+            if (inclusive != 0) { out[at] = tile[t]; }
+            else if (head != 0 || t == 0) { out[at] = R.identity(); }
+            else { out[at] = tile[t - 1]; }
         }
         if (t == 255) {
             sums[Workgroup.x()] = tile[255];
@@ -74,7 +78,10 @@ public final class ScanSteps<R, V, E, A> {
         if (i < n) {
             uint32 inSeg = i - (i / segLen) * segLen;
             uint32 inBlock = i - (i / 256) * 256;
-            if (inSeg > inBlock) { out[i] = R.combine(carry[i / 256], out[i]); }
+            if (inSeg > inBlock) {
+                uint32 at = i - inSeg + D.at(inSeg, segLen);
+                out[at] = R.combine(carry[i / 256], out[at]);
+            }
         }
     }
 

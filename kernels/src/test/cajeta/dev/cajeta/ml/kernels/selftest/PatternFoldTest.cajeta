@@ -1,0 +1,151 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.Fold;
+import dev.cajeta.ml.kernels.pattern.PrefixPlan;
+import dev.cajeta.ml.kernels.pattern.Rows;
+import dev.cajeta.ml.kernels.pattern.Scan;
+import dev.cajeta.ml.kernels.pattern.SegmentPlan;
+import dev.cajeta.ml.kernels.pattern.piece.Decay;
+import dev.cajeta.ml.kernels.pattern.piece.FirstAbove;
+import dev.cajeta.ml.kernels.pattern.piece.Max;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 8.1.2 and 8.1.3: Fold with early exit and in reverse, and Scan in reverse, against the host. */
+public class PatternFoldTest {
+    public PatternFoldTest() { return; }
+
+    static final int64 LEN = 3001L;
+    static final int64 SEGS = 23L;
+
+    /** The host's decayed sum of one segment, in the order given. */
+    static float32 decay(float32[] src, int64 base, boolean reverse) {
+        float32 st = 0.0f;
+        int64 j = 0L;
+        while (j < PatternFoldTest.LEN) {
+            int64 i = j;
+            if (reverse) { i = PatternFoldTest.LEN - 1L - j; }
+            float32 p = st * 0.9375f;
+            st = p + src[(int32) (base + i)];
+            j = j + 1L;
+        }
+        return st;
+    }
+
+    /** kernel-patterns 8.1.3: the same piece forward and in reverse. */
+    @Test
+    public void aFoldRunsItsPieceInOrderForwardAndInReverse() {
+        int64[] m #= ValueCheck.mark();
+        int64 n = PatternFoldTest.LEN * PatternFoldTest.SEGS;
+        float32[] src #= PatternReduceTest.values(n);
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) PatternFoldTest.SEGS);
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) PatternFoldTest.SEGS);
+        x.upload(src);
+        Fold<Decay, Rows, float32, float32> op = heap Fold<Decay, Rows, float32, float32>();
+        SegmentPlan<float32, float32> fwd #= op.prepare();
+        SegmentPlan<float32, float32> rev #= op.prepareReverse();
+        KernelStream s #= KernelStream.current();
+        fwd.run(s, a, x, PatternFoldTest.LEN, PatternFoldTest.SEGS);
+        rev.run(s, b, x, PatternFoldTest.LEN, PatternFoldTest.SEGS);
+        s.sync();
+        float32[] ha = heap float32[PatternFoldTest.SEGS];
+        float32[] hb = heap float32[PatternFoldTest.SEGS];
+        a.download(ha);
+        b.download(hb);
+        int64 g = 0L;
+        int32 differ = 0;
+        while (g < PatternFoldTest.SEGS) {
+            float32 wf = PatternFoldTest.decay(src, g * PatternFoldTest.LEN, false);
+            float32 wr = PatternFoldTest.decay(src, g * PatternFoldTest.LEN, true);
+            if (!PatternReduceTest.sameBits(ha[(int32) g], wf)) { System.stdout.println("fold forward " + g + ": got " + ha[(int32) g] + " want " + wf); }
+            Assert.isTrue(PatternReduceTest.sameBits(ha[(int32) g], wf));
+            Assert.isTrue(PatternReduceTest.sameBits(hb[(int32) g], wr));
+            if (!PatternReduceTest.sameBits(wf, wr)) { differ = differ + 1; }
+            g = g + 1L;
+        }
+        Assert.isTrue(differ > 0);
+        ValueCheck.credit(m);
+    }
+
+    /** kernel-patterns 8.1.2: a piece that declares itself finished folds nothing after that point. */
+    @Test
+    public void aFinishedPieceStopsTheFold() {
+        int64[] m #= ValueCheck.mark();
+        int64 n = PatternFoldTest.LEN * PatternFoldTest.SEGS;
+        float32[] src = heap float32[n];
+        int64[] first = heap int64[PatternFoldTest.SEGS];
+        int64[] last = heap int64[PatternFoldTest.SEGS];
+        int64 g = 0L;
+        while (g < PatternFoldTest.SEGS) {
+            int64 hit = (g * 131L + 7L) % PatternFoldTest.LEN;
+            int64 hit2 = hit + (PatternFoldTest.LEN - hit) / 2L;
+            first[(int32) g] = hit;
+            last[(int32) g] = hit2;
+            if (g == 5L) { first[(int32) g] = 0L - 1L; last[(int32) g] = 0L - 1L; }
+            else {
+                src[(int32) (g * PatternFoldTest.LEN + hit)] = 3.0f;
+                src[(int32) (g * PatternFoldTest.LEN + hit2)] = 9.0f;
+            }
+            g = g + 1L;
+        }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<int64> a = heap KernelBuffer<int64>((uint64) PatternFoldTest.SEGS);
+        KernelBuffer<int64> b = heap KernelBuffer<int64>((uint64) PatternFoldTest.SEGS);
+        x.upload(src);
+        Fold<FirstAbove, Rows, float32, int64> op = heap Fold<FirstAbove, Rows, float32, int64>();
+        SegmentPlan<float32, int64> fwd #= op.prepare();
+        SegmentPlan<float32, int64> rev #= op.prepareReverse();
+        KernelStream s #= KernelStream.current();
+        fwd.run(s, a, x, PatternFoldTest.LEN, PatternFoldTest.SEGS);
+        rev.run(s, b, x, PatternFoldTest.LEN, PatternFoldTest.SEGS);
+        s.sync();
+        int64[] ha = heap int64[PatternFoldTest.SEGS];
+        int64[] hb = heap int64[PatternFoldTest.SEGS];
+        a.download(ha);
+        b.download(hb);
+        g = 0L;
+        while (g < PatternFoldTest.SEGS) {
+            Assert.equals(first[(int32) g], ha[(int32) g]);
+            Assert.equals(last[(int32) g], hb[(int32) g]);
+            g = g + 1L;
+        }
+        ValueCheck.credit(m);
+    }
+
+    /** kernel-patterns 8.2.1: a scan in reverse is the combine of the elements after each one. */
+    @Test
+    public void aScanRunsInReverse() {
+        int64[] m #= ValueCheck.mark();
+        int64 segLen = 1300L;
+        int64 segments = 9L;
+        int64 n = segLen * segments;
+        float32[] src #= PatternReduceTest.values(n);
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) n);
+        x.upload(src);
+        Scan<Max, Rows, float32, float32> op = heap Scan<Max, Rows, float32, float32>();
+        PrefixPlan<float32, float32> p #= op.prepareReverse();
+        KernelStream s #= KernelStream.current();
+        p.run(s, a, x, segLen, segments, true);
+        s.sync();
+        float32[] h = heap float32[n];
+        a.download(h);
+        int64 g = 0L;
+        while (g < segments) {
+            float32 run = src[(int32) (g * segLen + segLen - 1L)];
+            int64 j = segLen - 1L;
+            while (j >= 0L) {
+                float32 v = src[(int32) (g * segLen + j)];
+                if (v > run) { run = v; }
+                Assert.isTrue(h[(int32) (g * segLen + j)] == run);
+                j = j - 1L;
+            }
+            g = g + 1L;
+        }
+        ValueCheck.credit(m);
+    }
+}

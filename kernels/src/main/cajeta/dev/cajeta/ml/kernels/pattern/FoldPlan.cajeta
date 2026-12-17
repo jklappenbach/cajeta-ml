@@ -1,0 +1,47 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+
+/** A prepared {@link Fold} in direction `D`. */
+public final class FoldPlan<S, V, D, E, A> implements SegmentPlan<E, A> {
+    FoldItems<S, V, D, E, A> items;
+    KernelBuffer<int32> aux;
+    KernelBuffer<int32> none;
+    uint32 p0;
+    uint32 p1;
+
+    public FoldPlan() {
+        this.items #= heap FoldItems<S, V, D, E, A>();
+        String k #= this.items.kernel();
+        RawPlan check #= Raw.prepare(k);
+        this.none #= heap KernelBuffer<int32>((uint64) 1L);
+        this.aux = null;
+        this.p0 = 0;
+        this.p1 = 0;
+    }
+
+    public #String kernel() { return this.items.kernel(); }
+
+    KernelBuffer<int32> bound() {
+        if (this.aux == null) { return this.none; }
+        return this.aux;
+    }
+
+    /** The view's arguments for the runs that follow; the plan borrows their table. */
+    public void bind(ViewArgs args) {
+        args.expect(V.kind());
+        this.aux #= args.table();
+        this.p0 = args.first();
+        this.p1 = args.second();
+    }
+
+    public boolean virtualWave() { return false; }
+
+    public int64 selections() { return 1L; }
+
+    public void run(KernelStream s, KernelBuffer<A> out, KernelBuffer<E> x, int64 segLen, int64 segments) {
+        this.items.runOn(s, out, x, this.bound(), this.p0, this.p1, (uint32) segLen, (uint32) segments);
+    }
+}

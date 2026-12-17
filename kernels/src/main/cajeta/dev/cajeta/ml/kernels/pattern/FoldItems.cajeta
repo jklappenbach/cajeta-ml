@@ -1,0 +1,39 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+
+/**
+ * Fold form: a work item owns one segment and carries the piece's state along it in direction
+ * `D`, one element a step, until the piece is finished or the segment ends. The order is the
+ * sequence's, so a result has the same bits on every device.
+ */
+@Unfused(deep = true)
+public final class FoldItems<S, V, D, E, A> {
+    public FoldItems() { return; }
+
+    @Kernel
+    public static void run(KernelBuffer<A> out, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, uint32 segLen, uint32 segments) {
+        uint32 g = KernelThread.globalIdX();
+        if (g < segments) {
+            uint32 base = g * segLen;
+            A state = S.init();
+            uint32 j = 0;
+            while (j < segLen && !S.done(state)) {
+                uint32 i = D.at(j, segLen);
+                state = S.step(state, V.load<E>(x, aux, p0, p1, (int64) (base + i)), (int64) i);
+                j = j + 1;
+            }
+            out[g] = state;
+        }
+    }
+
+    public #String kernel() { return "" + run.registeredName(); }
+
+    /** `segments` segments of `segLen`; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<A> out, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, uint32 segLen, uint32 segments) {
+        run.launch(s, grid: [(segments + 63) / 64], block: [64])(out, x, aux, p0, p1, segLen, segments);
+    }
+}
