@@ -1,0 +1,70 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.nn.Conv;
+
+/**
+ * A prepared {@link Convolve}: the exact form, or with `device` set (a sum of products under
+ * `Stable` or `Free`) ml's convolution on the current stream wherever the window is undilated.
+ */
+public final class ConvolvePlan<S, E> implements ConvPlan<E> {
+    ConvolveItems<S, E> items;
+    boolean device;
+    int64 c;
+    int64 oc;
+    int32 kh;
+    int32 kw;
+    int32 stride;
+    int32 dilation;
+    int32 pad;
+
+    public ConvolvePlan(boolean device) {
+        this.items #= heap ConvolveItems<S, E>();
+        String k #= this.items.kernel();
+        RawPlan check #= Raw.prepare(k);
+        this.device = device;
+        this.c = 1L;
+        this.oc = 1L;
+        this.kh = 1;
+        this.kw = 1;
+        this.stride = 1;
+        this.dilation = 1;
+        this.pad = 0;
+    }
+
+    public void shape(int64 c, int64 oc, int32 kh, int32 kw, int32 stride, int32 dilation, int32 pad) {
+        this.c = c;
+        this.oc = oc;
+        this.kh = kh;
+        this.kw = kw;
+        this.stride = stride;
+        this.dilation = dilation;
+        this.pad = pad;
+    }
+
+    /** Whether the runs that follow take ml's convolution. */
+    public boolean byDevice() { return this.device && this.dilation == 1; }
+
+    public #String kernel() {
+        if (this.byDevice()) { return "conv2dTiled".clone(); }
+        return this.items.kernel();
+    }
+
+    /** Refused: a convolution reads its planes directly. */
+    public void bind(ViewArgs args) { args.expect(ViewArgs.ROWS); }
+
+    public boolean virtualWave() { return false; }
+
+    public int64 selections() { return 1L; }
+
+    public void run(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b, int64 n, int64 h, int64 wd, int64 oh, int64 ow) {
+        if (this.byDevice()) {
+            Conv.forward<E>(out, x, w, b, n, this.c, h, wd, this.oc, (int64) this.kh, (int64) this.kw, oh, ow, this.stride, this.pad);
+            return;
+        }
+        this.items.runOn(s, out, x, w, b, (uint32) n, (uint32) this.c, (uint32) h, (uint32) wd, (uint32) this.oc, (uint32) this.kh, (uint32) this.kw,
+            (uint32) oh, (uint32) ow, this.stride, this.dilation, this.pad);
+    }
+}

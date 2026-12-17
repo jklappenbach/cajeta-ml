@@ -1,0 +1,49 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Vector;
+
+/**
+ * Traverse form: a work item owns one query and walks the tree in the layout piece `L`'s
+ * threaded order: a node the visitor `V` enters is descended into, or taken if it is a leaf,
+ * and any other is skipped by its escape link. The visitor carries four float32 of state and
+ * may declare itself finished, which ends the walk.
+ */
+@Unfused(deep = true)
+public final class TraverseItems<L, V, Q, T> {
+    public TraverseItems() { return; }
+
+    @Kernel
+    public static void run(KernelBuffer<T> out, KernelBuffer<float32> tree, KernelBuffer<Q> queries, uint32 n) {
+        uint32 q = KernelThread.globalIdX();
+        if (q < n) {
+            Vector<float32,4> state = V.init(queries, q);
+            uint32 count = L.count(tree);
+            uint32 i = 0;
+            while (i < count && !V.done(state)) {
+                uint32 base = L.base(tree, i);
+                if (V.enter(state, tree, base, queries, q)) {
+                    if (L.leaf(tree, base)) {
+                        state = V.leaf(state, tree, L.item(tree, base), base, queries, q);
+                        i = L.escape(tree, base);
+                    } else {
+                        i = i + 1;
+                    }
+                } else {
+                    i = L.escape(tree, base);
+                }
+            }
+            out[q] = (T) V.result(state);
+        }
+    }
+
+    public #String kernel() { return "" + run.registeredName(); }
+
+    public void runOn(KernelStream s, KernelBuffer<T> out, KernelBuffer<float32> tree, KernelBuffer<Q> queries, int64 n) {
+        uint32 un = (uint32) n;
+        run.launch(s, grid: [(un + 63) / 64], block: [64])(out, tree, queries, un);
+    }
+}

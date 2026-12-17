@@ -1,0 +1,64 @@
+package dev.cajeta.ml.kernels.pattern.piece;
+
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.Vector;
+
+/**
+ * Visitor piece: the caller's index of the nearest leaf box a ray enters, -1 on a miss: the
+ * walk of `cajeta.xpu.Bvh.closestHit`, with its entry distance and its shrinking far bound. A
+ * query is a ray of 8 float32: origin, direction, tMin, tMax. State: the best distance, the
+ * best index.
+ */
+public final class NearestBox {
+    public NearestBox() { return; }
+
+    /** One axis of the slab test: the entry and exit bounds narrowed, or the exit below the entry when the ray is parallel and outside. */
+    @Device
+    static Vector<float32,4> axis(Vector<float32,4> t, float32 o, float32 d, float32 lo, float32 hi) {
+        if (d < 0.0001f && d > 0.0f - 0.0001f) {
+            if (o < lo || o > hi) { return heap Vector<float32,4>(1.0f, 0.0f, 1.0f, 0.0f); }
+            return t;
+        }
+        float32 inv = 1.0f / d;
+        float32 t0 = (lo - o) * inv;
+        float32 t1 = (hi - o) * inv;
+        if (t0 > t1) { float32 tmp = t0; t0 = t1; t1 = tmp; }
+        float32 near = t[0];
+        float32 far = t[1];
+        if (t0 > near) { near = t0; }
+        if (t1 < far) { far = t1; }
+        return heap Vector<float32,4>(near, far, t[2], 0.0f);
+    }
+
+    /** The ray's entry distance into the node's box over [tMin, `far`], or `far + 1` on a miss. */
+    @Device
+    static float32 entry(KernelBuffer<float32> tree, uint32 base, KernelBuffer<float32> rays, uint32 q, float32 far) {
+        Vector<float32,4> t = heap Vector<float32,4>(rays[q * 8 + 6], far, 0.0f, 0.0f);
+        t = NearestBox.axis(t, rays[q * 8], rays[q * 8 + 3], tree[base], tree[base + 3]);
+        t = NearestBox.axis(t, rays[q * 8 + 1], rays[q * 8 + 4], tree[base + 1], tree[base + 4]);
+        t = NearestBox.axis(t, rays[q * 8 + 2], rays[q * 8 + 5], tree[base + 2], tree[base + 5]);
+        if (t[2] == 0.0f && t[0] <= t[1]) { return t[0]; }
+        return far + 1.0f;
+    }
+
+    @Device
+    public static Vector<float32,4> init(KernelBuffer<float32> rays, uint32 q) { return heap Vector<float32,4>(rays[q * 8 + 7], 0.0f - 1.0f, 0.0f, 0.0f); }
+
+    @Device
+    public static boolean enter(Vector<float32,4> state, KernelBuffer<float32> tree, uint32 base, KernelBuffer<float32> rays, uint32 q) {
+        return NearestBox.entry(tree, base, rays, q, state[0]) <= state[0];
+    }
+
+    @Device
+    public static Vector<float32,4> leaf(Vector<float32,4> state, KernelBuffer<float32> tree, uint32 item, uint32 base, KernelBuffer<float32> rays, uint32 q) {
+        float32 e = NearestBox.entry(tree, base, rays, q, state[0]);
+        if (e < state[0]) { return heap Vector<float32,4>(e, (float32) item, 0.0f, 0.0f); }
+        return state;
+    }
+
+    @Device
+    public static boolean done(Vector<float32,4> state) { return false; }
+
+    @Device
+    public static int32 result(Vector<float32,4> state) { return (int32) state[1]; }
+}

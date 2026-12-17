@@ -1,0 +1,29 @@
+package dev.cajeta.ml.kernels.pattern.piece;
+
+import cajeta.xpu.KernelBuffer;
+
+/**
+ * Tree layout piece: the runtime's software BVH block (`cajeta.xpu.Bvh`, `SoftwareRayQuery`):
+ * an 8-word header (word 1 the node count, 4 the node offset, 5 the primitive table's offset),
+ * then 9-word nodes in threaded depth-first order (a box, the escape index, the first
+ * primitive and the primitive count, which is 0 for an interior node).
+ */
+public final class ThreadedBvh {
+    public ThreadedBvh() { return; }
+
+    @Device
+    public static uint32 count(KernelBuffer<float32> tree) { return (uint32) tree[1]; }
+
+    @Device
+    public static uint32 base(KernelBuffer<float32> tree, uint32 i) { return (uint32) tree[4] + i * 9; }
+
+    @Device
+    public static boolean leaf(KernelBuffer<float32> tree, uint32 base) { return (uint32) tree[base + 8] > 0; }
+
+    /** The caller's index of the leaf's primitive. */
+    @Device
+    public static uint32 item(KernelBuffer<float32> tree, uint32 base) { return (uint32) tree[(uint32) tree[5] + (uint32) tree[base + 7]]; }
+
+    @Device
+    public static uint32 escape(KernelBuffer<float32> tree, uint32 base) { return (uint32) tree[base + 6]; }
+}

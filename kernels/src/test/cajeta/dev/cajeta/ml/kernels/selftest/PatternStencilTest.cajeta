@@ -1,0 +1,192 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.Convolve;
+import dev.cajeta.ml.kernels.pattern.ConvPlan;
+import dev.cajeta.ml.kernels.pattern.Exact;
+import dev.cajeta.ml.kernels.pattern.Stable;
+import dev.cajeta.ml.kernels.pattern.Stencil;
+import dev.cajeta.ml.kernels.pattern.WindowPlan;
+import dev.cajeta.ml.kernels.pattern.piece.AddMul;
+import dev.cajeta.ml.kernels.pattern.piece.AvgWindow;
+import dev.cajeta.ml.kernels.pattern.piece.MaxWindow;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 9.1.1: Stencil and Convolve against ml's pooling and convolution kernels and the host, with stride and dilation. */
+public class PatternStencilTest {
+    public PatternStencilTest() { return; }
+
+    static int64 outDim(int64 in, int64 k, int64 stride, int64 dilation, int64 pad) { return (in + 2L * pad - dilation * (k - 1L) - 1L) / stride + 1L; }
+
+    static void same(String what, KernelBuffer<float32> a, KernelBuffer<float32> b, int64 n) {
+        float32[] ha = heap float32[n];
+        float32[] hb = heap float32[n];
+        a.download(ha);
+        b.download(hb);
+        int64 i = 0L;
+        while (i < n) {
+            boolean ok = PatternReduceTest.sameBits(ha[(int32) i], hb[(int32) i]);
+            if (!ok) { System.stdout.println(what + " at " + i + ": got " + ha[(int32) i] + " want " + hb[(int32) i]); }
+            Assert.isTrue(ok);
+            i = i + 1L;
+        }
+    }
+
+    @Test
+    public void poolingThroughStencilMatchesTheHandKernels() {
+        int64[] m #= ValueCheck.mark();
+        int64 n = 2L;
+        int64 c = 3L;
+        int64 h = 17L;
+        int64 wd = 19L;
+        int64 oh = PatternStencilTest.outDim(h, 3L, 2L, 1L, 1L);
+        int64 ow = PatternStencilTest.outDim(wd, 3L, 2L, 1L, 1L);
+        float32[] src #= PatternReduceTest.values(n * c * h * wd);
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (n * c * h * wd));
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) (n * c * oh * ow));
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) (n * c * oh * ow));
+        KernelBuffer<float32> arg = heap KernelBuffer<float32>((uint64) (n * c * oh * ow));
+        x.upload(src);
+        Stencil<MaxWindow, float32> mx = heap Stencil<MaxWindow, float32>();
+        Stencil<AvgWindow, float32> av = heap Stencil<AvgWindow, float32>();
+        WindowPlan<float32> pm #= mx.prepare();
+        WindowPlan<float32> pa #= av.prepare();
+        pm.window(3, 3, 2, 1, 1);
+        pa.window(3, 3, 2, 1, 1);
+        KernelStream s #= KernelStream.current();
+        pm.run(s, a, x, n * c, h, wd, oh, ow);
+        HandWindows.max(b, arg, x, n, c, h, wd, oh, ow, 3, 2, 1);
+        s.sync();
+        PatternStencilTest.same("max pool", a, b, n * c * oh * ow);
+        pa.run(s, a, x, n * c, h, wd, oh, ow);
+        HandWindows.avg(b, x, n, c, h, wd, oh, ow, 3, 2, 1);
+        s.sync();
+        PatternStencilTest.same("avg pool", a, b, n * c * oh * ow);
+
+        int64 dh = PatternStencilTest.outDim(h, 3L, 1L, 2L, 2L);
+        int64 dw = PatternStencilTest.outDim(wd, 3L, 1L, 2L, 2L);
+        KernelBuffer<float32> d = heap KernelBuffer<float32>((uint64) (n * c * dh * dw));
+        pa.window(3, 3, 1, 2, 2);
+        pa.run(s, d, x, n * c, h, wd, dh, dw);
+        s.sync();
+        float32[] hd = heap float32[n * c * dh * dw];
+        d.download(hd);
+        int64 t = 0L;
+        while (t < n * c * dh * dw) {
+            int64 xx = t % dw;
+            int64 y = (t / dw) % dh;
+            int64 plane = t / (dw * dh);
+            float32 acc = 0.0f;
+            int64 p = 0L;
+            while (p < 9L) {
+                int64 ih = y - 2L + (p / 3L) * 2L;
+                int64 iw = xx - 2L + (p % 3L) * 2L;
+                if (ih >= 0L && ih < h && iw >= 0L && iw < wd) { acc = acc + src[(int32) ((plane * h + ih) * wd + iw)]; }
+                p = p + 1L;
+            }
+            float32 want = acc / 9.0f;
+            float32 diff = hd[(int32) t] - want;
+            if (diff < 0.0f) { diff = 0.0f - diff; }
+            float32 mag = want < 0.0f ? 0.0f - want : want;
+            Assert.isTrue(diff <= 0.000001f * (1.0f + mag));
+            t = t + 1L;
+        }
+        ValueCheck.credit(m);
+    }
+
+    /** The host's convolution in the exact order: the bias, then channels, rows and columns in turn, each product added unfused. */
+    static #float32[] convModel(float32[] x, float32[] wt, float32[] bias, int64 n, int64 c, int64 h, int64 wd, int64 oc, int64 kh, int64 kw,
+            int64 oh, int64 ow, int64 stride, int64 dilation, int64 pad) {
+        float32[] out = heap float32[n * oc * oh * ow];
+        int64 t = 0L;
+        while (t < n * oc * oh * ow) {
+            int64 xx = t % ow;
+            int64 y = (t / ow) % oh;
+            int64 o = (t / (ow * oh)) % oc;
+            int64 bn = t / (ow * oh * oc);
+            float32 acc = bias[(int32) o];
+            int64 ci = 0L;
+            while (ci < c) {
+                int64 a = 0L;
+                while (a < kh) {
+                    int64 ih = y * stride - pad + a * dilation;
+                    int64 e = 0L;
+                    while (e < kw) {
+                        int64 iw = xx * stride - pad + e * dilation;
+                        if (ih >= 0L && ih < h && iw >= 0L && iw < wd) {
+                            float32 p = x[(int32) (((bn * c + ci) * h + ih) * wd + iw)] * wt[(int32) (((o * c + ci) * kh + a) * kw + e)];
+                            acc = acc + p;
+                        }
+                        e = e + 1L;
+                    }
+                    a = a + 1L;
+                }
+                ci = ci + 1L;
+            }
+            out[(int32) t] = acc;
+            t = t + 1L;
+        }
+        return #out;
+    }
+
+    static void convCase(int64 stride, int64 dilation, int64 pad, boolean againstHand) {
+        int64 n = 2L;
+        int64 c = 5L;
+        int64 h = 14L;
+        int64 wd = 13L;
+        int64 oc = 20L;
+        int64 kh = 3L;
+        int64 kw = 3L;
+        int64 oh = PatternStencilTest.outDim(h, kh, stride, dilation, pad);
+        int64 ow = PatternStencilTest.outDim(wd, kw, stride, dilation, pad);
+        float32[] hx #= PatternChainTest.values(n * c * h * wd, 3L);
+        float32[] hw #= PatternChainTest.values(oc * c * kh * kw, 11L);
+        float32[] hb #= PatternChainTest.values(oc, 23L);
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (n * c * h * wd));
+        KernelBuffer<float32> wt = heap KernelBuffer<float32>((uint64) (oc * c * kh * kw));
+        KernelBuffer<float32> bias = heap KernelBuffer<float32>((uint64) oc);
+        KernelBuffer<float32> ya = heap KernelBuffer<float32>((uint64) (n * oc * oh * ow));
+        KernelBuffer<float32> yb = heap KernelBuffer<float32>((uint64) (n * oc * oh * ow));
+        KernelBuffer<float32> yc = heap KernelBuffer<float32>((uint64) (n * oc * oh * ow));
+        x.upload(hx);
+        wt.upload(hw);
+        bias.upload(hb);
+        Convolve<AddMul, Exact, float32> ex = heap Convolve<AddMul, Exact, float32>();
+        Convolve<AddMul, Stable, float32> st = heap Convolve<AddMul, Stable, float32>();
+        ConvPlan<float32> pe #= ex.prepare();
+        ConvPlan<float32> ps #= st.prepare();
+        pe.shape(c, oc, (int32) kh, (int32) kw, (int32) stride, (int32) dilation, (int32) pad);
+        ps.shape(c, oc, (int32) kh, (int32) kw, (int32) stride, (int32) dilation, (int32) pad);
+        KernelStream s #= KernelStream.current();
+        pe.run(s, ya, x, wt, bias, n, h, wd, oh, ow);
+        ps.run(s, yb, x, wt, bias, n, h, wd, oh, ow);
+        if (againstHand) { HandWindows.conv(yc, x, wt, bias, n, c, h, wd, oc, kh, kw, oh, ow, (int32) stride, (int32) pad); }
+        s.sync();
+        float32[] want #= PatternStencilTest.convModel(hx, hw, hb, n, c, h, wd, oc, kh, kw, oh, ow, stride, dilation, pad);
+        float32[] ha = heap float32[n * oc * oh * ow];
+        ya.download(ha);
+        int64 i = 0L;
+        while (i < n * oc * oh * ow) {
+            boolean ok = PatternReduceTest.sameBits(ha[(int32) i], want[(int32) i]);
+            if (!ok) { System.stdout.println("conv exact stride " + stride + " dilation " + dilation + " at " + i + ": got " + ha[(int32) i] + " want " + want[(int32) i]); }
+            Assert.isTrue(ok);
+            i = i + 1L;
+        }
+        PatternContractTest.close("conv stable", yb, ya, n * oc * oh * ow);
+        if (againstHand) { PatternContractTest.close("conv hand", yc, ya, n * oc * oh * ow); }
+    }
+
+    @Test
+    public void convolutionMatchesTheHostExactlyAndTheHandKernel() {
+        int64[] m #= ValueCheck.mark();
+        PatternStencilTest.convCase(1L, 1L, 1L, true);
+        PatternStencilTest.convCase(2L, 1L, 1L, true);
+        PatternStencilTest.convCase(1L, 2L, 2L, false);
+        PatternStencilTest.convCase(2L, 2L, 0L, false);
+        ValueCheck.credit(m);
+    }
+}

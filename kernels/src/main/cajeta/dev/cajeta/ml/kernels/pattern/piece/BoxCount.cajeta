@@ -1,0 +1,36 @@
+package dev.cajeta.ml.kernels.pattern.piece;
+
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.SoftwareRayQuery;
+import cajeta.xpu.Vector;
+
+/** Visitor piece: how many leaf boxes a ray meets, the candidates a `SoftwareRayQuery` walk yields. A query is a ray of 8 float32: origin, direction, tMin, tMax; a node is entered when `SoftwareRayQuery.slabHit` says the ray meets its box. */
+public final class BoxCount {
+    public BoxCount() { return; }
+
+    @Device
+    public static Vector<float32,4> init(KernelBuffer<float32> rays, uint32 q) { return heap Vector<float32,4>(0.0f, 0.0f, 0.0f, 0.0f); }
+
+    @Device
+    public static boolean enter(Vector<float32,4> state, KernelBuffer<float32> tree, uint32 base, KernelBuffer<float32> rays, uint32 q) {
+        float32 ox = rays[q * 8];
+        float32 oy = rays[q * 8 + 1];
+        float32 oz = rays[q * 8 + 2];
+        float32 dx = rays[q * 8 + 3];
+        float32 dy = rays[q * 8 + 4];
+        float32 dz = rays[q * 8 + 5];
+        return SoftwareRayQuery.slabHit(ox, oy, oz, dx, dy, dz, rays[q * 8 + 6], rays[q * 8 + 7],
+            tree[base], tree[base + 1], tree[base + 2], tree[base + 3], tree[base + 4], tree[base + 5]);
+    }
+
+    @Device
+    public static Vector<float32,4> leaf(Vector<float32,4> state, KernelBuffer<float32> tree, uint32 item, uint32 base, KernelBuffer<float32> rays, uint32 q) {
+        return heap Vector<float32,4>(state[0] + 1.0f, state[1], state[2], state[3]);
+    }
+
+    @Device
+    public static boolean done(Vector<float32,4> state) { return false; }
+
+    @Device
+    public static int32 result(Vector<float32,4> state) { return (int32) state[0]; }
+}

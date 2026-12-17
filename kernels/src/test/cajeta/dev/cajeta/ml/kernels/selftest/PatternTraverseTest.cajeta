@@ -1,0 +1,114 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.System;
+import cajeta.xpu.Bvh;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.SoftwareRayQuery;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.Traverse;
+import dev.cajeta.ml.kernels.pattern.WalkPlan;
+import dev.cajeta.ml.kernels.pattern.piece.AnyBox;
+import dev.cajeta.ml.kernels.pattern.piece.BoxCount;
+import dev.cajeta.ml.kernels.pattern.piece.NearestBox;
+import dev.cajeta.ml.kernels.pattern.piece.ThreadedBvh;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 9.1.2: Traverse over the runtime's BVH against its software ray query's box test and its host closest-hit walk, on a fixed scene. */
+public class PatternTraverseTest {
+    public PatternTraverseTest() { return; }
+
+    static final int32 BOXES = 700;
+    static final int64 RAYS = 1500L;
+
+    static float32 unit(int64 i) { return (float32) ((i * 7919L + 104729L) % 10007L) / 10007.0f; }
+
+    @Test
+    public void aTraversalOfTheRuntimesBvhMatchesItsRayQuery() {
+        int64[] m #= ValueCheck.mark();
+        float32[] boxes = heap float32[(int64) PatternTraverseTest.BOXES * 6L];
+        int64 b = 0L;
+        while (b < (int64) PatternTraverseTest.BOXES) {
+            float32 cx = PatternTraverseTest.unit(b * 3L) * 100.0f;
+            float32 cy = PatternTraverseTest.unit(b * 3L + 1L) * 100.0f;
+            float32 cz = PatternTraverseTest.unit(b * 3L + 2L) * 100.0f;
+            float32 r = 0.5f + PatternTraverseTest.unit(b + 5000L) * 4.0f;
+            boxes[b * 6L] = cx - r;
+            boxes[b * 6L + 1L] = cy - r;
+            boxes[b * 6L + 2L] = cz - r;
+            boxes[b * 6L + 3L] = cx + r;
+            boxes[b * 6L + 4L] = cy + r;
+            boxes[b * 6L + 5L] = cz + r;
+            b = b + 1L;
+        }
+        Bvh bvh #= Bvh.build(boxes, PatternTraverseTest.BOXES);
+        int64 words = (int64) bvh.word(5) + (int64) PatternTraverseTest.BOXES;
+        float32[] block = heap float32[words];
+        int64 i = 0L;
+        while (i < words) { block[i] = bvh.word((int32) i); i = i + 1L; }
+        float32[] hr = heap float32[PatternTraverseTest.RAYS * 8L];
+        int64 q = 0L;
+        while (q < PatternTraverseTest.RAYS) {
+            hr[q * 8L] = PatternTraverseTest.unit(q * 11L) * 100.0f;
+            hr[q * 8L + 1L] = PatternTraverseTest.unit(q * 11L + 1L) * 100.0f;
+            hr[q * 8L + 2L] = 0.0f - 10.0f;
+            hr[q * 8L + 3L] = PatternTraverseTest.unit(q * 11L + 2L) * 0.6f - 0.3f;
+            hr[q * 8L + 4L] = PatternTraverseTest.unit(q * 11L + 3L) * 0.6f - 0.3f;
+            hr[q * 8L + 5L] = 1.0f;
+            if (q % 17L == 0L) { hr[q * 8L + 3L] = 0.0f; }
+            hr[q * 8L + 6L] = 0.0f;
+            hr[q * 8L + 7L] = 200.0f;
+            if (q % 13L == 0L) { hr[q * 8L + 7L] = 40.0f; }
+            q = q + 1L;
+        }
+        KernelBuffer<float32> tree = heap KernelBuffer<float32>((uint64) words);
+        KernelBuffer<float32> rays = heap KernelBuffer<float32>((uint64) (PatternTraverseTest.RAYS * 8L));
+        KernelBuffer<int32> oc = heap KernelBuffer<int32>((uint64) PatternTraverseTest.RAYS);
+        KernelBuffer<int32> oa = heap KernelBuffer<int32>((uint64) PatternTraverseTest.RAYS);
+        KernelBuffer<int32> on = heap KernelBuffer<int32>((uint64) PatternTraverseTest.RAYS);
+        tree.upload(block);
+        rays.upload(hr);
+        Traverse<ThreadedBvh, BoxCount, float32, int32> tc = heap Traverse<ThreadedBvh, BoxCount, float32, int32>();
+        Traverse<ThreadedBvh, AnyBox, float32, int32> ta = heap Traverse<ThreadedBvh, AnyBox, float32, int32>();
+        Traverse<ThreadedBvh, NearestBox, float32, int32> tn = heap Traverse<ThreadedBvh, NearestBox, float32, int32>();
+        WalkPlan<float32, int32> pc #= tc.prepare();
+        WalkPlan<float32, int32> pa #= ta.prepare();
+        WalkPlan<float32, int32> pn #= tn.prepare();
+        KernelStream s #= KernelStream.current();
+        pc.run(s, oc, tree, rays, PatternTraverseTest.RAYS);
+        pa.run(s, oa, tree, rays, PatternTraverseTest.RAYS);
+        pn.run(s, on, tree, rays, PatternTraverseTest.RAYS);
+        s.sync();
+        int32[] hc = heap int32[PatternTraverseTest.RAYS];
+        int32[] ha = heap int32[PatternTraverseTest.RAYS];
+        int32[] hn = heap int32[PatternTraverseTest.RAYS];
+        oc.download(hc);
+        oa.download(ha);
+        on.download(hn);
+        int64 hits = 0L;
+        int64 misses = 0L;
+        q = 0L;
+        while (q < PatternTraverseTest.RAYS) {
+            int32 want = 0;
+            b = 0L;
+            while (b < (int64) PatternTraverseTest.BOXES) {
+                if (SoftwareRayQuery.slabHit(hr[q * 8L], hr[q * 8L + 1L], hr[q * 8L + 2L], hr[q * 8L + 3L], hr[q * 8L + 4L], hr[q * 8L + 5L],
+                        hr[q * 8L + 6L], hr[q * 8L + 7L], boxes[b * 6L], boxes[b * 6L + 1L], boxes[b * 6L + 2L], boxes[b * 6L + 3L],
+                        boxes[b * 6L + 4L], boxes[b * 6L + 5L])) { want = want + 1; }
+                b = b + 1L;
+            }
+            if (hc[q] != want) { System.stdout.println("ray " + q + ": " + hc[q] + " boxes, want " + want); }
+            Assert.isTrue(hc[q] == want);
+            Assert.isTrue(ha[q] == (want > 0 ? 1 : 0));
+            int32 near = bvh.closestHit(hr[q * 8L], hr[q * 8L + 1L], hr[q * 8L + 2L], hr[q * 8L + 3L], hr[q * 8L + 4L], hr[q * 8L + 5L],
+                hr[q * 8L + 6L], hr[q * 8L + 7L]);
+            if (hn[q] != near) { System.stdout.println("ray " + q + ": nearest " + hn[q] + ", want " + near); }
+            Assert.isTrue(hn[q] == near);
+            if (want > 0) { hits = hits + 1L; } else { misses = misses + 1L; }
+            q = q + 1L;
+        }
+        Assert.isTrue(hits > 100L);
+        Assert.isTrue(misses > 100L);
+        ValueCheck.credit(m);
+    }
+}

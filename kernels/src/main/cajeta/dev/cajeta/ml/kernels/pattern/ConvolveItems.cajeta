@@ -1,0 +1,60 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+
+/**
+ * Convolve, exact form: a work item owns one output and folds, from its bias, the pair's
+ * products over the channels and the window's taps in turn. The order is fixed and unfused,
+ * so a result has the same bits on every device.
+ */
+@Unfused(deep = true)
+public final class ConvolveItems<S, E> {
+    public ConvolveItems() { return; }
+
+    @Kernel
+    public static void run(KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b,
+                           uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oc, uint32 kh, uint32 kw,
+                           uint32 oh, uint32 ow, int32 stride, int32 dilation, int32 pad) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < n * oc * oh * ow) {
+            uint32 xx = t % ow;
+            uint32 q = t / ow;
+            uint32 y = q % oh;
+            q = q / oh;
+            uint32 o = q % oc;
+            uint32 bn = q / oc;
+            float32 acc = (float32) b[o];
+            uint32 ci = 0;
+            while (ci < c) {
+                uint32 a = 0;
+                while (a < kh) {
+                    int32 ih = (int32) y * stride - pad + (int32) a * dilation;
+                    if (ih >= 0 && ih < (int32) h) {
+                        uint32 e = 0;
+                        while (e < kw) {
+                            int32 iw = (int32) xx * stride - pad + (int32) e * dilation;
+                            if (iw >= 0 && iw < (int32) wd) {
+                                acc = S.combine(acc, S.mul((float32) x[((bn * c + ci) * h + (uint32) ih) * wd + (uint32) iw], (float32) w[((o * c + ci) * kh + a) * kw + e]));
+                            }
+                            e = e + 1;
+                        }
+                    }
+                    a = a + 1;
+                }
+                ci = ci + 1;
+            }
+            out[t] = (E) acc;
+        }
+    }
+
+    public #String kernel() { return "" + run.registeredName(); }
+
+    public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b,
+                      uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oc, uint32 kh, uint32 kw, uint32 oh, uint32 ow, int32 stride, int32 dilation, int32 pad) {
+        uint32 total = n * oc * oh * ow;
+        run.launch(s, grid: [(total + 255) / 256], block: [256])(out, x, w, b, n, c, h, wd, oc, kh, kw, oh, ow, stride, dilation, pad);
+    }
+}

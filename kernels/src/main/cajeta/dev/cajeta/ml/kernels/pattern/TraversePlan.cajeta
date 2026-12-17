@@ -1,0 +1,29 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+
+/** A prepared {@link Traverse}. */
+public final class TraversePlan<L, V, Q, T> implements WalkPlan<Q, T> {
+    TraverseItems<L, V, Q, T> items;
+
+    public TraversePlan() {
+        this.items #= heap TraverseItems<L, V, Q, T>();
+        String k #= this.items.kernel();
+        RawPlan check #= Raw.prepare(k);
+    }
+
+    public #String kernel() { return this.items.kernel(); }
+
+    /** Refused: a traversal reads its tree and queries directly. */
+    public void bind(ViewArgs args) { args.expect(ViewArgs.ROWS); }
+
+    public boolean virtualWave() { return false; }
+
+    public int64 selections() { return 1L; }
+
+    public void run(KernelStream s, KernelBuffer<T> out, KernelBuffer<float32> tree, KernelBuffer<Q> queries, int64 n) {
+        this.items.runOn(s, out, tree, queries, n);
+    }
+}
