@@ -1,5 +1,7 @@
 package dev.cajeta.ml.kernels.pattern;
 
+import cajeta.xpu.Device;
+
 /**
  * Pattern: each output the sum over a shared index of products, by the pair piece `S`
  * (`identity`, `mul`, `combine`): `y[t][r]` over `k` of left `w[r][k]` through view `L` and
@@ -16,6 +18,9 @@ public final class Contract<L, X, S, O, A, B> {
             ContractPlan<A, B> fast #= L.fast<A, B>(O.kind());
             if (fast != null) { return #fast; }
         }
-        return heap ExactContractPlan<L, X, S, A, B>();
+        return heap ExactContractPlan<L, X, S, A, B>(Device.waveSize());
     }
+
+    /** The exact plan a device whose wave is `waveWidth` lanes would get. */
+    public #ContractPlan<A, B> prepareFor(int32 waveWidth) { return heap ExactContractPlan<L, X, S, A, B>(waveWidth); }
 }
