@@ -26,20 +26,24 @@ public final class StencilItems<W, E> {
             uint32 plane = q / oh;
             float32 acc = W.init();
             int32 seen = 0;
+            int32 iw0 = (int32) xx * stride - pad;
+            int32 ih = (int32) y * stride - pad;
             int32 a = 0;
             while (a < kh) {
-                int32 ih = (int32) y * stride - pad + a * dilation;
                 if (ih >= 0 && ih < (int32) h) {
+                    uint32 row = (plane * h + (uint32) ih) * wd;
+                    int32 iw = iw0;
                     int32 e = 0;
                     while (e < kw) {
-                        int32 iw = (int32) xx * stride - pad + e * dilation;
                         if (iw >= 0 && iw < (int32) wd) {
-                            acc = W.tap(acc, (float32) x[(plane * h + (uint32) ih) * wd + (uint32) iw], seen);
+                            acc = W.tap(acc, (float32) x[row + (uint32) iw], seen);
                             seen = seen + 1;
                         }
+                        iw = iw + dilation;
                         e = e + 1;
                     }
                 }
+                ih = ih + dilation;
                 a = a + 1;
             }
             out[t] = (E) W.finish(acc, seen, kh * kw);
