@@ -185,6 +185,23 @@ public class PatternContractTest {
         HandContract.matvec(vb, w, x, rows, cols);
         s.sync();
         PatternContractTest.close("matvec", va, vb, rows);
+
+        ContractPlan<float32, float32> g #= Patterns.gemm();
+        String kg #= g.kernel();
+        Assert.isTrue(kg.startsWith("gemmTiled128"));
+        g.run(s, ya, w, x, tokens, rows, cols);
+        s.sync();
+        PatternContractTest.close("gemm by name", ya, yb, tokens * rows);
+        ContractPlan<float32, float32> v #= Patterns.matVec();
+        v.run(s, va, w, x, 1L, rows, cols);
+        s.sync();
+        PatternContractTest.close("matvec by name", va, vb, rows);
+        KernelBuffer<float32> ta = heap KernelBuffer<float32>((uint64) (3L * rows));
+        KernelBuffer<float32> tb = heap KernelBuffer<float32>((uint64) (3L * rows));
+        v.run(s, ta, w, x, 3L, rows, cols);
+        pr.run(s, tb, w, x, 3L, rows, cols);
+        s.sync();
+        PatternContractTest.close("matvec by name, three tokens", ta, tb, 3L * rows);
         ValueCheck.credit(m);
     }
 

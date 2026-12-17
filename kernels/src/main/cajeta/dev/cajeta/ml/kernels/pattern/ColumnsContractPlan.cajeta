@@ -1,0 +1,39 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.Gemm;
+
+/**
+ * A prepared {@link Contract} by add and multiply over a dense left operand stored column by
+ * column and dense right rows, in its device form: the dense GEMM's wide tile at `E`, on the
+ * current stream.
+ */
+public final class ColumnsContractPlan<E> implements ContractPlan<E, E> {
+    public ColumnsContractPlan() { return; }
+
+    public #String kernel() { return "gemmTiled128".clone(); }
+
+    public boolean virtualWave() { return false; }
+
+    public int64 selections() { return 1L; }
+
+    public void bind(ViewArgs args) { args.expect(ViewArgs.ROWS); }
+
+    public #KernelBuffer<E> load(E[] file, int64 off, int64 rows, int64 cols) {
+        int64 n = rows * cols;
+        E[] slice = heap E[n];
+        int64 i = 0L;
+        while (i < n) { slice[i] = file[off + i]; i = i + 1L; }
+        KernelBuffer<E> w #= heap KernelBuffer<E>((uint64) n);
+        w.upload(slice);
+        return #w;
+    }
+
+    public int64 tokensFor(int64 tokens) { return tokens; }
+
+    public void run(KernelStream s, KernelBuffer<float32> y, KernelBuffer<E> w, KernelBuffer<E> x, int64 tokens, int64 rows, int64 cols) {
+        Gemm.tiled128<E>(y, x, w, tokens, rows, cols);
+    }
+}
