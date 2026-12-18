@@ -12,6 +12,8 @@ import dev.cajeta.ml.kernels.attn.AttnDecodeWave;
 import dev.cajeta.ml.kernels.attn.AttnPrefillChunks;
 import dev.cajeta.ml.kernels.attn.AttnPrefillRows;
 import dev.cajeta.ml.kernels.attn.AttnPrefillTile;
+import dev.cajeta.ml.kernels.attn.AttnReduce;
+import dev.cajeta.ml.kernels.gemm.PackQ8K;
 import dev.cajeta.ml.kernels.pattern.piece.AttendFold;
 import dev.cajeta.ml.kernels.pattern.piece.CausalRange;
 import dev.cajeta.ml.kernels.pattern.piece.PerRowRange;
@@ -25,7 +27,9 @@ import dev.cajeta.ml.kernels.pattern.piece.SpanRange;
  * range, the head ratio, the device and the order contract: the prefill drivers, the decode
  * drivers, and on a GPU the decode wave a row for any other range, a one-head wave for a ratio
  * the others do not take. A `PerRow` runs the batched decode drivers. Under `Stable` the GPU
- * prefill runs the tiles' split members, which round no operand to float16.
+ * prefill runs the tiles' split members, which round no operand to float16. The join is llm's
+ * reduce where a driver stands for it, and writes the output view: float32, float16 rows,
+ * slot-major float16 rows or q8_K; a form with no join writes float32 that is then converted.
  */
 public final class AttentionPlan {
     public static final int32 ITEMS = 0;
@@ -58,6 +62,11 @@ public final class AttentionPlan {
     boolean hasSplit256;
     boolean hasOne128;
     boolean hasOne256;
+    boolean hasReduce128;
+    boolean hasReduce256;
+    boolean hasPack;
+    boolean hasPackCpu;
+    boolean hasSlots;
     AttnDecodeRows<128> rows128;
     AttnDecodeWave<4, 4, 16, 4, 16> wave128;
     AttnDecodeWave<2, 8, 16, 1, 8> wave256;
@@ -71,6 +80,9 @@ public final class AttentionPlan {
     AttendJoin join;
     KernelBuffer<float32> part;
     int64 partLen;
+    KernelBuffer<float32> flat;
+    int64 flatLen;
+    KernelBuffer<int32> none;
     KernelBuffer<float16> keys;
     KernelBuffer<float16> values;
     KernelBuffer<int32> pages;
@@ -115,8 +127,16 @@ public final class AttentionPlan {
         this.hasSplit256 = Raw.serves("prefillTile256Split");
         this.hasOne128 = Raw.serves(k6);
         this.hasOne256 = Raw.serves(k7);
+        this.hasReduce128 = Raw.serves("reduce128");
+        this.hasReduce256 = Raw.serves("reduce256");
+        this.hasPack = Raw.serves("reducePackQ8");
+        this.hasPackCpu = Raw.serves("reducePackQ8Cpu");
+        this.hasSlots = Raw.serves("reduceF16Slots");
         this.part = null;
         this.partLen = 0L;
+        this.flat = null;
+        this.flatLen = 0L;
+        this.none #= heap KernelBuffer<int32>((uint64) 1L);
         this.keys = null;
         this.values = null;
         this.pages = null;
@@ -360,33 +380,36 @@ public final class AttentionPlan {
         }
     }
 
-    /** The attention of the query rows `q` over `range` into `out`; queued on `s`. */
-    public void run(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> q, AttendRange range) {
-        this.ready(range);
-        int32 form = this.formFor(range);
-        if (form == AttentionPlan.PREFILL_ROWS || form == AttentionPlan.PREFILL_CHUNKS || form == AttentionPlan.PREFILL_TILE || form == AttentionPlan.PREFILL_SPLIT) {
-            int32 startPos = range.a;
-            int32 window = range.b;
-            if (range.kind == AttendRange.SPAN) {
-                startPos = range.a + range.b - 1;
-                window = 0;
-                if (range.a > 0) { window = range.b; }
-            }
-            if (form == AttentionPlan.PREFILL_ROWS) {
-                this.pre128.runOn(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window, 8);
-            } else if (form == AttentionPlan.PREFILL_CHUNKS) {
-                this.pre256.runOn(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window, 8);
-            } else if (form == AttentionPlan.PREFILL_SPLIT && this.hd == 128) {
-                AttnPrefillTile.run128SplitOn(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window);
-            } else if (form == AttentionPlan.PREFILL_SPLIT) {
-                AttnPrefillTile.run256SplitOn(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window);
-            } else if (this.hd == 128) {
-                AttnPrefillTile.run128On(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window);
-            } else {
-                AttnPrefillTile.run256On(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window);
-            }
-            return;
+    static boolean prefill(int32 form) {
+        return form == AttentionPlan.PREFILL_ROWS || form == AttentionPlan.PREFILL_CHUNKS || form == AttentionPlan.PREFILL_TILE || form == AttentionPlan.PREFILL_SPLIT;
+    }
+
+    /** A form with no join, into float32 `out`. */
+    void direct(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> q, AttendRange range, int32 form) {
+        int32 startPos = range.a;
+        int32 window = range.b;
+        if (range.kind == AttendRange.SPAN) {
+            startPos = range.a + range.b - 1;
+            window = 0;
+            if (range.a > 0) { window = range.b; }
         }
+        if (form == AttentionPlan.PREFILL_ROWS) {
+            this.pre128.runOn(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window, 8);
+        } else if (form == AttentionPlan.PREFILL_CHUNKS) {
+            this.pre256.runOn(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window, 8);
+        } else if (form == AttentionPlan.PREFILL_SPLIT && this.hd == 128) {
+            AttnPrefillTile.run128SplitOn(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window);
+        } else if (form == AttentionPlan.PREFILL_SPLIT) {
+            AttnPrefillTile.run256SplitOn(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window);
+        } else if (this.hd == 128) {
+            AttnPrefillTile.run128On(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window);
+        } else {
+            AttnPrefillTile.run256On(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window);
+        }
+    }
+
+    /** The partials of `range` in `this.part`; returns the split count. */
+    int32 split(KernelStream s, KernelBuffer<float32> q, AttendRange range, int32 form) {
         int32 splits = this.splitsFor(range);
         int64 need = (int64) range.rows * (int64) this.nH * (int64) splits * (int64) (this.hd + 2);
         if (need > this.partLen) {
@@ -395,10 +418,111 @@ public final class AttentionPlan {
             this.partLen = need;
         }
         this.partials(s, this.part, q, range, form, splits);
-        if (range.kind == AttendRange.PER_ROW) {
-            this.join.runRowsOn(s, out, this.part, range.rows, this.nH, range.table, this.nH * splits * (this.hd + 2), this.hd);
+        return splits;
+    }
+
+    /** A float32 staging buffer of `n` values. */
+    KernelBuffer<float32> staging(KernelStream s, int64 n) {
+        if (n > this.flatLen) {
+            s.sync();
+            this.flat #= heap KernelBuffer<float32>((uint64) n);
+            this.flatLen = n;
+        }
+        return this.flat;
+    }
+
+    /** The attention of the query rows `q` over `range` into `out`; queued on `s`. */
+    public void run(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> q, AttendRange range) {
+        this.ready(range);
+        int32 form = this.formFor(range);
+        if (AttentionPlan.prefill(form)) {
+            this.direct(s, out, q, range, form);
+            return;
+        }
+        int32 splits = this.split(s, q, range, form);
+        int32 stride = this.nH * splits * (this.hd + 2);
+        boolean perRow = range.kind == AttendRange.PER_ROW;
+        KernelBuffer<int32> tab = this.none;
+        int32 tabbed = 0;
+        if (perRow) { tab = range.table; tabbed = 1; }
+        if (this.hd == 128 && this.hasReduce128 && !this.join.heads) {
+            AttnReduce.run128On(s, out, this.part, range.rows, this.nH, splits, tab, tabbed, stride, this.nH * 128);
+        } else if (this.hd == 256 && this.hasReduce256) {
+            AttnReduce.run256On(s, out, this.part, range.rows, this.nH, splits, tab, tabbed, stride, this.nH * 256);
+        } else if (perRow) {
+            this.join.runRowsOn(s, out, this.part, range.rows, this.nH, range.table, stride, this.hd);
         } else {
             this.join.runOn(s, out, this.part, range.rows * this.nH, splits, this.hd);
+        }
+    }
+
+    /** {@link #run} with the output as float16 rows laid out as the query. */
+    public void runF16(KernelStream s, KernelBuffer<float16> out, KernelBuffer<float32> q, AttendRange range) {
+        this.half(s, out, q, range, false);
+    }
+
+    /** {@link #run} with each output row in the slot-major float16 layout the float16 column GEMM reads ({@link dev.cajeta.ml.kernels.gemm.F16Cols#slotOffset}); `nH * headSize` a multiple of 256. */
+    public void runF16Slots(KernelStream s, KernelBuffer<float16> out, KernelBuffer<float32> q, AttendRange range) {
+        this.half(s, out, q, range, true);
+    }
+
+    void wide(AttendRange range, String kind) {
+        if ((this.nH * this.hd) % 256 != 0) {
+            throw heap XpuLaunchException("attention: a " + kind + " output needs nH * headSize a multiple of 256, not " + this.nH * this.hd);
+        }
+    }
+
+    void half(KernelStream s, KernelBuffer<float16> out, KernelBuffer<float32> q, AttendRange range, boolean slots) {
+        if (slots) { this.wide(range, "F16Slots"); }
+        this.ready(range);
+        int32 form = this.formFor(range);
+        int32 row = this.nH * this.hd;
+        if (AttentionPlan.prefill(form)) {
+            KernelBuffer<float32> f = this.staging(s, (int64) range.rows * (int64) row);
+            this.direct(s, f, q, range, form);
+            AttendJoin.halfOn(s, out, f, range.rows * row, row, slots);
+            return;
+        }
+        int32 splits = this.split(s, q, range, form);
+        int32 stride = this.nH * splits * (this.hd + 2);
+        boolean perRow = range.kind == AttendRange.PER_ROW;
+        KernelBuffer<int32> tab = this.none;
+        int32 tabbed = 0;
+        if (perRow) { tab = range.table; tabbed = 1; }
+        if (slots && this.hd == 128 && this.nH % 2 == 0 && this.hasSlots) {
+            AttnReduce.runSlotsOn(s, out, this.part, range.rows, this.nH, splits, tab, tabbed, stride, row);
+        } else if (perRow) {
+            this.join.runHalfOn(s, out, this.part, range.rows, this.nH, splits, tab, stride, this.hd, slots);
+        } else {
+            this.join.runHalfOn(s, out, this.part, range.rows, this.nH, splits, tab, 0, this.hd, slots);
+        }
+    }
+
+    /** {@link #run} with each output row as q8_K blocks of 256 values, 320 bytes each; `nH * headSize` a multiple of 256. */
+    public void runQ8k(KernelStream s, KernelBuffer<int8> out, KernelBuffer<float32> q, AttendRange range) {
+        this.wide(range, "Q8k");
+        this.ready(range);
+        int32 form = this.formFor(range);
+        int32 row = this.nH * this.hd;
+        if (AttentionPlan.prefill(form)) {
+            KernelBuffer<float32> f = this.staging(s, (int64) range.rows * (int64) row);
+            this.direct(s, f, q, range, form);
+            PackQ8K.rows(out, f, (int64) range.rows, (int64) row);
+            return;
+        }
+        int32 splits = this.split(s, q, range, form);
+        int32 stride = this.nH * splits * (this.hd + 2);
+        boolean perRow = range.kind == AttendRange.PER_ROW;
+        KernelBuffer<int32> tab = this.none;
+        int32 tabbed = 0;
+        if (perRow) { tab = range.table; tabbed = 1; }
+        boolean cpu = this.join.heads;
+        if (this.hd == 128 && this.nH % 2 == 0 && ((cpu && this.hasPackCpu) || (!cpu && this.hasPack))) {
+            AttnReduce.runPackOn(s, out, this.part, range.rows, this.nH, splits, tab, tabbed, stride, row / 256 * 320, cpu);
+        } else if (perRow) {
+            this.join.runQ8kOn(s, out, this.part, range.rows, this.nH, splits, tab, stride, this.hd);
+        } else {
+            this.join.runQ8kOn(s, out, this.part, range.rows, this.nH, splits, tab, 0, this.hd);
         }
     }
 

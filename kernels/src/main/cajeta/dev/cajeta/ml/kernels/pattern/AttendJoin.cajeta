@@ -1,9 +1,16 @@
 package dev.cajeta.ml.kernels.pattern;
 
+import cajeta.lang.Cajeta;
+import cajeta.lang.Math;
 import cajeta.lang.String;
+import cajeta.xpu.Barrier;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.KernelThread;
+import cajeta.xpu.Shared;
+import cajeta.xpu.Wave;
+import cajeta.xpu.Workgroup;
+import dev.cajeta.ml.kernels.gemm.F16Cols;
 
 /**
  * The join of attention's partials at head size `hd`: each query head of each row brings its
@@ -11,11 +18,13 @@ import cajeta.xpu.KernelThread;
  * adds them (a partial with no weight is skipped) and divides by the weight sum, into `out` laid
  * out as the query. With a row stride, row `r`'s partials start at `r * stride` and its split
  * count is entry `4 r + 3` of the row table. On the cpu a work item owns a head; on a GPU it owns
- * one output element.
+ * one output element. The output views write float16 rows, slot-major float16 rows
+ * ({@link F16Cols#slotOffset}) or q8_K blocks of 256 values (a work item, or on a GPU a
+ * workgroup, a block) with no float32 pass between.
  */
 @Unfused(deep = true)
 public final class AttendJoin {
-    boolean heads;
+    public boolean heads;
     KernelBuffer<int32> none;
 
     public AttendJoin() {
@@ -103,6 +112,178 @@ public final class AttendJoin {
             }
             out[e] = acc * (1.0f / l);
         }
+    }
+
+    /** Element `d` of query head `h`, joined as {@link #attendJoinElements} joins it. */
+    @Device
+    static float32 value(KernelBuffer<float32> part, KernelBuffer<int32> tab, uint32 h, uint32 d, uint32 nH, uint32 n,
+                         uint32 stride, uint32 hd) {
+        uint32 pb = AttendJoin.first(tab, h, nH, n, stride, hd);
+        uint32 splits = AttendJoin.count(tab, h, nH, n, stride);
+        float32 m = AttendJoin.top(part, pb, splits, hd);
+        float32 l = 0.0f;
+        float32 acc = 0.0f;
+        uint32 i = 0;
+        while (i < splits) {
+            uint32 sb = pb + i * (hd + 2);
+            if (part[sb + hd + 1] > 0.0f) {
+                float32 w = Math.exp(part[sb + hd] - m);
+                l = l + part[sb + hd + 1] * w;
+                acc = acc + part[sb + d] * w;
+            }
+            i = i + 1;
+        }
+        return acc * (1.0f / l);
+    }
+
+    /** Where element `e` of the joined rows (`row` values a row) lands: itself, or its slot-major place when `slots` is 1. */
+    @Device
+    static int64 place(uint32 e, uint32 row, uint32 slots) {
+        if (slots == 0) { return (int64) e; }
+        uint32 r = e / row;
+        return (int64) (r * row) + F16Cols.slotOffset((int64) (e - r * row), (int64) (row / 256));
+    }
+
+    @Kernel
+    public static void attendJoinHalf(KernelBuffer<float16> out, KernelBuffer<float32> part, uint32 heads, uint32 nH, uint32 n,
+                                      KernelBuffer<int32> tab, uint32 stride, uint32 hd, uint32 slots) {
+        uint32 e = KernelThread.globalIdX();
+        if (e < heads * hd) {
+            uint32 h = e / hd;
+            out[AttendJoin.place(e, nH * hd, slots)] = (float16) AttendJoin.value(part, tab, h, e - h * hd, nH, n, stride, hd);
+        }
+    }
+
+    /** Float32 rows to float16 at the same places, or slot-major ones when `slots` is 1: the view of a form with no join. */
+    @Kernel
+    public static void attendHalf(KernelBuffer<float16> out, KernelBuffer<float32> x, uint32 count, uint32 row, uint32 slots) {
+        uint32 e = KernelThread.globalIdX();
+        if (e < count) { out[AttendJoin.place(e, row, slots)] = (float16) x[e]; }
+    }
+
+    /** The q8_K bytes of block `at`: quants `q`, the eight sums of 32 and the scale. */
+    @Device
+    static void putScale(KernelBuffer<int8> out, int64 at, float32 bmax) {
+        int32 db = Cajeta.f32ToBits(bmax / 127.0f);
+        int32 k = 0;
+        while (k < 4) {
+            int32 b = (db >> (8 * k)) & 255;
+            if (b > 127) { b = b - 256; }
+            out[at + 288L + (int64) k] = (int8) b;
+            k = k + 1;
+        }
+    }
+
+    @Device
+    static void putSum(KernelBuffer<int8> out, int64 at, uint32 j, int32 tot) {
+        int32 k = 0;
+        while (k < 4) {
+            int32 b = (tot >> (8 * k)) & 255;
+            if (b > 127) { b = b - 256; }
+            out[at + 256L + (int64) (4 * j + (uint32) k)] = (int8) b;
+            k = k + 1;
+        }
+    }
+
+    @Kernel(targets = {"cpu"})
+    public static void attendJoinQ8k(KernelBuffer<int8> out, KernelBuffer<float32> part, uint32 blocks, uint32 nH, uint32 n,
+                                     KernelBuffer<int32> tab, uint32 stride, uint32 hd) {
+        uint32 blk = KernelThread.globalIdX();
+        if (blk < blocks) {
+            uint32 e0 = blk * 256;
+            float32 bmax = 0.0f;
+            uint32 t = 0;
+            while (t < 256) {
+                uint32 e = e0 + t;
+                float32 x = AttendJoin.value(part, tab, e / hd, e - (e / hd) * hd, nH, n, stride, hd);
+                if (x < 0.0f) { x = 0.0f - x; }
+                if (x > bmax) { bmax = x; }
+                t = t + 1;
+            }
+            float32 inv = 0.0f;
+            if (bmax > 0.0f) { inv = 127.0f / bmax; }
+            int64 at = (int64) blk * 320L;
+            uint32 j = 0;
+            while (j < 8) {
+                int32 tot = 0;
+                t = 0;
+                while (t < 32) {
+                    uint32 e = e0 + 32 * j + t;
+                    int32 qi = (int32) Math.round(AttendJoin.value(part, tab, e / hd, e - (e / hd) * hd, nH, n, stride, hd) * inv);
+                    out[at + (int64) (32 * j + t)] = (int8) qi;
+                    tot = tot + qi;
+                    t = t + 1;
+                }
+                AttendJoin.putSum(out, at, j, tot);
+                j = j + 1;
+            }
+            AttendJoin.putScale(out, at, bmax);
+        }
+    }
+
+    @Kernel(targets = {"gpu"}) @Wave(width = 32)
+    public static void attendJoinQ8kBlocks(KernelBuffer<int8> out, KernelBuffer<float32> part, uint32 blocks, uint32 nH, uint32 n,
+                                           KernelBuffer<int32> tab, uint32 stride, uint32 hd) {
+        Shared<float32> amx = shared float32[8];
+        uint32 tid = KernelThread.x();
+        uint32 blk = Workgroup.x();
+        uint32 w = tid / 32;
+        uint32 lane = tid % 32;
+        uint32 e = blk * 256 + tid;
+        float32 x = AttendJoin.value(part, tab, e / hd, e - (e / hd) * hd, nH, n, stride, hd);
+        float32 ax = x;
+        if (x < 0.0f) { ax = 0.0f - x; }
+        float32 wm = Wave.reduceMaxF32(ax);
+        if (lane == 0) { amx[w] = wm; }
+        Barrier.workgroup();
+        float32 bmax = amx[0];
+        uint32 j = 1;
+        while (j < 8) {
+            if (amx[j] > bmax) { bmax = amx[j]; }
+            j = j + 1;
+        }
+        float32 inv = 0.0f;
+        if (bmax > 0.0f) { inv = 127.0f / bmax; }
+        int32 qi = (int32) Math.round(x * inv);
+        int64 at = (int64) blk * 320L;
+        out[at + (int64) tid] = (int8) qi;
+        int32 tot = (int32) Wave.reduceSum((uint32) qi);
+        if (lane == 0) { AttendJoin.putSum(out, at, w, tot); }
+        if (tid == 0) { AttendJoin.putScale(out, at, bmax); }
+    }
+
+    /** `rows` rows of `nH` query heads into float16 rows, slot-major when `slots`; `stride` 0 for `splits` partials a head, else row r's at `r * stride` with its count in `tab`. Queued on `s`. */
+    public void runHalfOn(KernelStream s, KernelBuffer<float16> out, KernelBuffer<float32> part, int32 rows, int32 nH, int32 splits,
+                          KernelBuffer<int32> tab, int32 stride, int32 hd, boolean slots) {
+        uint32 e = (uint32) (rows * nH * hd);
+        uint32 sl = 0;
+        if (slots) { sl = 1; }
+        KernelBuffer<int32> t = tab;
+        if (t == null) { t = this.none; }
+        attendJoinHalf.launch(s, grid: [(e + 255) / 256], block: [256])
+            (out, part, (uint32) (rows * nH), (uint32) nH, (uint32) splits, t, (uint32) stride, (uint32) hd, sl);
+    }
+
+    /** As {@link #runHalfOn}, into q8_K blocks: `nH * hd` a multiple of 256. Queued on `s`. */
+    public void runQ8kOn(KernelStream s, KernelBuffer<int8> out, KernelBuffer<float32> part, int32 rows, int32 nH, int32 splits,
+                         KernelBuffer<int32> tab, int32 stride, int32 hd) {
+        uint32 blocks = (uint32) (rows * nH * hd / 256);
+        KernelBuffer<int32> t = tab;
+        if (t == null) { t = this.none; }
+        if (this.heads) {
+            attendJoinQ8k.launch(s, grid: [blocks], block: [1])
+                (out, part, blocks, (uint32) nH, (uint32) splits, t, (uint32) stride, (uint32) hd);
+        } else {
+            attendJoinQ8kBlocks.launch(s, grid: [blocks], block: [256])
+                (out, part, blocks, (uint32) nH, (uint32) splits, t, (uint32) stride, (uint32) hd);
+        }
+    }
+
+    /** Float32 rows (`count` values, `row` a row) to float16, slot-major when `slots`. Queued on `s`. */
+    public static void halfOn(KernelStream s, KernelBuffer<float16> out, KernelBuffer<float32> x, int32 count, int32 row, boolean slots) {
+        uint32 sl = 0;
+        if (slots) { sl = 1; }
+        attendHalf.launch(s, grid: [((uint32) count + 255) / 256], block: [256])(out, x, (uint32) count, (uint32) row, sl);
     }
 
     /** The kernel this device runs. */

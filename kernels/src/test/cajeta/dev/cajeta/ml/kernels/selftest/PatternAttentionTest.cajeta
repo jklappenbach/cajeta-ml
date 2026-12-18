@@ -1,6 +1,7 @@
 package dev.cajeta.ml.kernels.selftest;
 
 import cajeta.lang.Cajeta;
+import cajeta.lang.Math;
 import cajeta.lang.String;
 import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
@@ -23,6 +24,7 @@ import dev.cajeta.ml.kernels.pattern.Stable;
 import dev.cajeta.ml.kernels.pattern.piece.AttendFold;
 import dev.cajeta.ml.kernels.pattern.piece.CausalRange;
 import dev.cajeta.ml.kernels.attn.AttnDecodeWave;
+import dev.cajeta.ml.kernels.gemm.F16Cols;
 import dev.cajeta.ml.kernels.testing.ValueCheck;
 
 /** kernel-patterns spec 15.1, plan 9b: attention as one operation over a range, against softmax attention in float64 on 320 positions of 2 kv heads behind 5 permuted pages. */
@@ -249,6 +251,142 @@ public class PatternAttentionTest {
         }
         Assert.isTrue(d2.definitionFor(pr));
         Assert.isTrue(kd.startsWith("FoldBoundItems_") && kd.contains("PerRowRange"));
+    }
+
+    /** Whether `h` is `x` rounded to float16, within one float16 step. */
+    static boolean nearHalf(float16 h, float32 x) {
+        float64 d = (float64) h - (float64) x;
+        if (d < 0.0) { d = 0.0 - d; }
+        float64 ax = (float64) x;
+        if (ax < 0.0) { ax = 0.0 - ax; }
+        return d <= ax * 0.0009765625 + 0.0000001;
+    }
+
+    /** The q8_K blocks `got` against quantizing `x` on the host: each scale within 1e-5, each quant within one step, each stored sum its quants' sum. */
+    static void checkQ8k(int8[] got, float32[] x) {
+        int64 blocks = x.count() / 256L;
+        int64 b = 0L;
+        while (b < blocks) {
+            float32 bmax = 0.0f;
+            int64 t = 0L;
+            while (t < 256L) {
+                float32 a = x[b * 256L + t];
+                if (a < 0.0f) { a = 0.0f - a; }
+                if (a > bmax) { bmax = a; }
+                t = t + 1L;
+            }
+            float32 inv = 0.0f;
+            if (bmax > 0.0f) { inv = 127.0f / bmax; }
+            int64 at = b * 320L;
+            int32 bits = ((int32) got[at + 288L] & 255) | (((int32) got[at + 289L] & 255) << 8) | (((int32) got[at + 290L] & 255) << 16)
+                | (((int32) got[at + 291L] & 255) << 24);
+            float64 sc = (float64) Cajeta.bitsToF32(bits);
+            float64 want = (float64) (bmax / 127.0f);
+            float64 ds = sc - want;
+            if (ds < 0.0) { ds = 0.0 - ds; }
+            Assert.isTrue(ds <= want * 0.00001 + 0.0000000001);
+            int64 j = 0L;
+            while (j < 8L) {
+                int32 tot = 0;
+                t = 0L;
+                while (t < 32L) {
+                    int32 gq = (int32) got[at + j * 32L + t];
+                    int32 hq = (int32) Math.round(x[b * 256L + j * 32L + t] * inv);
+                    int32 dq = gq - hq;
+                    Assert.isTrue(dq <= 1 && dq >= 0 - 1);
+                    tot = tot + gq;
+                    t = t + 1L;
+                }
+                int32 st = ((int32) got[at + 256L + 4L * j] & 255) | (((int32) got[at + 257L + 4L * j] & 255) << 8)
+                    | (((int32) got[at + 258L + 4L * j] & 255) << 16) | (((int32) got[at + 259L + 4L * j] & 255) << 24);
+                Assert.isTrue(st == tot);
+                j = j + 1L;
+            }
+            b = b + 1L;
+        }
+    }
+
+    /** `range` through the float32 output and each view: float16 and slot-major float16 equal its rounding, q8_K its host quantization. */
+    static void viewsCase(AttentionPlan a, int64 hd, int32 group, AttendRange range, int32[] tab) {
+        int64 nH = (int64) (2 * group);
+        int64 row = nH * hd;
+        int64 n = (int64) range.rows * row;
+        float32[] qh #= PatternAttentionTest.query(n);
+        float32[] want #= PatternAttentionTest.runOver(a, hd, range, tab, qh);
+        float16[] kh #= PatternAttentionTest.plane(hd, 0L);
+        float16[] vh #= PatternAttentionTest.plane(hd, 999L);
+        KernelBuffer<float16> k = heap KernelBuffer<float16>((uint64) kh.count());
+        KernelBuffer<float16> v = heap KernelBuffer<float16>((uint64) vh.count());
+        KernelBuffer<float32> q = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<int32> pt = heap KernelBuffer<int32>((uint64) tab.count());
+        KernelBuffer<float16> oh = heap KernelBuffer<float16>((uint64) n);
+        KernelBuffer<float16> os = heap KernelBuffer<float16>((uint64) n);
+        int64 qn = n / 256L * 320L;
+        KernelBuffer<int8> o8 = heap KernelBuffer<int8>((uint64) qn);
+        k.upload(kh);
+        v.upload(vh);
+        q.upload(qh);
+        pt.upload(tab);
+        a.cache(k, v, pt);
+        KernelStream s #= KernelStream.current();
+        a.runF16(s, oh, q, range);
+        a.runF16Slots(s, os, q, range);
+        a.runQ8k(s, o8, q, range);
+        s.sync();
+        float16[] gh #= heap float16[n];
+        float16[] gs #= heap float16[n];
+        int8[] g8 #= heap int8[qn];
+        oh.download(gh);
+        os.download(gs);
+        o8.download(g8);
+        int64 i = 0L;
+        while (i < n) {
+            Assert.isTrue(PatternAttentionTest.nearHalf(gh[i], want[i]));
+            int64 r = i / row;
+            Assert.isTrue(PatternAttentionTest.nearHalf(gs[r * row + F16Cols.slotOffset(i - r * row, row / 256L)], want[i]));
+            i = i + 1L;
+        }
+        PatternAttentionTest.checkQ8k(g8, want);
+    }
+
+    /** kernel-patterns plan 9c.1.2: the output views of decode, batched decode and prefill at each route. */
+    @Test
+    public void theOutputViewsEqualTheirHostForms() {
+        int64[] m #= ValueCheck.mark();
+        int32[] lasts #= PatternAttentionTest.lastsOf(319, 40, 0, 200, 150);
+        int32[] bases #= PatternAttentionTest.lastsOf(1, 7, 13, 19, 25);
+        int32[] shared #= PatternAttentionTest.sharedTable(5);
+        int32[] one #= PatternAttentionTest.pageTable(0);
+        AttendRange pr #= PerRow.of(bases, lasts, 5, 0);
+        AttendRange dec #= Span.of(1, 0, 0, 300);
+        AttendRange pre #= Causal.of(9, 0, 280, 0);
+        AttentionPlan a4 #= PatternAttentionTest.plan(128L, 4, true);
+        PatternAttentionTest.viewsCase(a4, 128L, 4, pr, shared);
+        PatternAttentionTest.viewsCase(a4, 128L, 4, dec, one);
+        PatternAttentionTest.viewsCase(a4, 128L, 4, pre, one);
+        AttentionPlan a1 #= PatternAttentionTest.plan(128L, 1, true);
+        PatternAttentionTest.viewsCase(a1, 128L, 1, dec, one);
+        AttentionPlan a3 #= PatternAttentionTest.plan(128L, 3, false);
+        PatternAttentionTest.viewsCase(a3, 128L, 3, pr, shared);
+        AttentionPlan w2 #= PatternAttentionTest.plan(256L, 2, true);
+        PatternAttentionTest.viewsCase(w2, 256L, 2, pr, shared);
+        PatternAttentionTest.viewsCase(w2, 256L, 2, dec, one);
+        PatternAttentionTest.viewsCase(w2, 256L, 2, pre, one);
+        AttentionPlan d2 #= PatternAttentionTest.plan(64L, 2, false);
+        PatternAttentionTest.viewsCase(d2, 64L, 2, pr, shared);
+        PatternAttentionTest.viewsCase(d2, 64L, 2, pre, one);
+        boolean narrow = false;
+        AttentionPlan odd #= PatternAttentionTest.plan(96L, 5, false);
+        KernelBuffer<int8> o8 = heap KernelBuffer<int8>((uint64) 320L);
+        KernelBuffer<float32> q = heap KernelBuffer<float32>((uint64) 960L);
+        try {
+            odd.runQ8k(KernelStream.current(), o8, q, dec);
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            narrow = msg.contains("Q8k") && msg.contains("960");
+        }
+        Assert.isTrue(narrow);
+        ValueCheck.credit(m);
     }
 
     @Test
