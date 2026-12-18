@@ -16,18 +16,18 @@ import cajeta.xpu.Wave;
  * and walks the keys in blocks (scores by mma, an online softmax over the block with segmented
  * wave reductions, the probabilities as f16, then the values by mma into f32 accumulators), keys
  * and values paged ({@link PagedRows}). {@link #prefillTile128} is cajeta-llm's
- * `attnFlashPrefillF16Kernel` (64 query-head rows, 64-key blocks) and {@link #prefillTile256} its
+ * `attnFlashPrefillF16Kernel` (64 query-head rows, 64-key blocks; its bits with no window, and a sliding `window` added) and {@link #prefillTile256} its
  * `attnFlashPrefillF16Hd256Kernel` (32 rows, 32-key blocks, a sliding `window`), bit for bit.
  */
 public final class AttnPrefillTile {
     public AttnPrefillTile() { return; }
 
-    /** Head size 128 into `out` (laid out as `q`), `nH / nKv` a divisor of 64. */
+    /** Head size 128 into `out` (laid out as `q`), a nonzero `window` cutting row r to its last `window` positions; `nH / nKv` a divisor of 64. */
     @Kernel(targets = {"gpu"}) @FastMath @Wave(width = 32)
     @Occupancy(maxThreads = 256, minResident = 2)
     public static void prefillTile128(KernelBuffer<float32> out, KernelBuffer<float32> q, KernelBuffer<float16> kPool,
             KernelBuffer<float16> vPool, KernelBuffer<int32> pgTab, uint32 pgBase, uint32 rows, uint32 nH,
-            uint32 nKv, uint32 startPos, float32 scale) {
+            uint32 nKv, uint32 startPos, float32 scale, uint32 window) {
         Shared<float16> kv = shared float16[8704];
         Shared<float32> ss = shared float32[4352];
         Shared<float16> ps = shared float16[4608];
@@ -50,6 +50,8 @@ public final class AttnPrefillTile {
             uint32 lastPos = startPos + r0 + qt - 1;
             if (lastPos > startPos + rows - 1) { lastPos = startPos + rows - 1; }
             uint32 kEnd = lastPos + 1;
+            uint32 kStart = 0;
+            if (window > 0 && startPos + r0 + 1 > window) { kStart = startPos + r0 + 1 - window; }
             uint32 sp = tid / 4;
             uint32 sd = (tid % 4) * 32;
             uint32 sq = r0 + sp / group;
@@ -102,13 +104,17 @@ public final class AttnPrefillTile {
             uint32 rk = (tid % 4) * 16;
             uint32 rpos = startPos + r0 + rr / group;
             if (r0 + rr / group >= rows) { rpos = startPos + rows - 1; }
+            uint32 rlo = 0;
+            if (window > 0 && rpos + 1 > window) { rlo = rpos + 1 - window; }
+            uint32 span = rpos - rlo;
+            uint32 endR = kEnd - rlo;
             float32 mrun = -1.0e30f;
             float32 lrun = 0.0f;
             uint32 sBase = wr * 1088 + wc * 32;
             uint32 pBase = wr * 1152;
             uint32 oDim = wc * 64;
 
-            uint32 kb0 = 0;
+            uint32 kb0 = kStart;
             while (kb0 < kEnd) {
                 uint32 kpos = kb0 + kk;
                 if (kpos >= kEnd) { kpos = kEnd - 1; }
@@ -147,8 +153,8 @@ public final class AttnPrefillTile {
                 float32 mx = -1.0e30f;
                 uint32 j = 0;
                 while (j < 16) {
-                    uint32 kabs = kb0 + rk + j;
-                    if (kabs <= rpos && kabs < kEnd) {
+                    uint32 kabs = kb0 + rk + j - rlo;
+                    if (kabs <= span && kabs < endR) {
                         float32 sv = ss[rr * 68 + rk + j];
                         if (sv > mx) { mx = sv; }
                     }
@@ -162,9 +168,9 @@ public final class AttnPrefillTile {
                 float32 psum = 0.0f;
                 j = 0;
                 while (j < 16) {
-                    uint32 kabs2 = kb0 + rk + j;
+                    uint32 kabs2 = kb0 + rk + j - rlo;
                     float32 pv = 0.0f;
-                    if (kabs2 <= rpos && kabs2 < kEnd) {
+                    if (kabs2 <= span && kabs2 < endR) {
                         pv = Math.exp(ss[rr * 68 + rk + j] - mNew);
                     }
                     ps[rr * 72 + rk + j] = (float16) pv;
@@ -447,16 +453,6 @@ public final class AttnPrefillTile {
         }
     }
 
-    /** `rows` query rows of head size 128 from `startPos` into `out`. Queued on `s`. */
-    public static void run128On(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> q, KernelBuffer<float16> kPool,
-            KernelBuffer<float16> vPool, KernelBuffer<int32> pgTab, int32 pgBase, int32 rows, int32 nH, int32 nKv,
-            int32 startPos, float32 scale) {
-        int32 qt = 64 / (nH / nKv);
-        int64 tiles = ((int64) rows + (int64) qt - 1L) / (int64) qt;
-        prefillTile128.launch(s, grid: [(uint32) (tiles * (int64) nKv)], block: [256])
-            (out, q, kPool, vPool, pgTab, (uint32) pgBase, (uint32) rows, (uint32) nH, (uint32) nKv, (uint32) startPos, scale);
-    }
-
     /** `rows` query rows of head size 256 from `startPos` into `out`, `window` 0 the whole causal range. Queued on `s`. */
     public static void run256On(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> q, KernelBuffer<float16> kPool,
             KernelBuffer<float16> vPool, KernelBuffer<int32> pgTab, int32 pgBase, int32 rows, int32 nH, int32 nKv,
@@ -464,6 +460,17 @@ public final class AttnPrefillTile {
         int32 qt = 32 / (nH / nKv);
         int64 tiles = ((int64) rows + (int64) qt - 1L) / (int64) qt;
         prefillTile256.launch(s, grid: [(uint32) (tiles * (int64) nKv)], block: [256])
+            (out, q, kPool, vPool, pgTab, (uint32) pgBase, (uint32) rows, (uint32) nH, (uint32) nKv, (uint32) startPos, scale,
+             (uint32) window);
+    }
+
+    /** `rows` query rows of head size 128 from `startPos` into `out`, `window` 0 the whole causal range. Queued on `s`. */
+    public static void run128On(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> q, KernelBuffer<float16> kPool,
+            KernelBuffer<float16> vPool, KernelBuffer<int32> pgTab, int32 pgBase, int32 rows, int32 nH, int32 nKv,
+            int32 startPos, float32 scale, int32 window) {
+        int32 qt = 64 / (nH / nKv);
+        int64 tiles = ((int64) rows + (int64) qt - 1L) / (int64) qt;
+        prefillTile128.launch(s, grid: [(uint32) (tiles * (int64) nKv)], block: [256])
             (out, q, kPool, vPool, pgTab, (uint32) pgBase, (uint32) rows, (uint32) nH, (uint32) nKv, (uint32) startPos, scale,
              (uint32) window);
     }
