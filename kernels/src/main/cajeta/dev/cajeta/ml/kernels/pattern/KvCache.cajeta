@@ -1,0 +1,23 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.KernelBuffer;
+
+/** One layer's paged float16 keys and values and the page table they share, pages of 64 positions; all borrowed. */
+public final class KvCache {
+    public KernelBuffer<float16> keys;
+    public KernelBuffer<float16> values;
+    public KernelBuffer<int32> pages;
+
+    public KvCache(^KernelBuffer<float16> keys, ^KernelBuffer<float16> values, ^KernelBuffer<int32> pages) {
+        this.keys = keys;
+        this.values = values;
+        this.pages = pages;
+    }
+
+    public static #KvCache of(^KernelBuffer<float16> keys, ^KernelBuffer<float16> values, ^KernelBuffer<int32> pages) {
+        return heap KvCache(keys, values, pages);
+    }
+
+    /** The positions the page table can address from entry `base`. */
+    public int64 positionsFrom(int32 base) { return ((int64) this.pages.length() - (int64) base) * 64L; }
+}

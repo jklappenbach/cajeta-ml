@@ -1,0 +1,235 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.ml.kernels.gemm.PackQ8K;
+import dev.cajeta.ml.kernels.pattern.piece.GeluGate;
+import dev.cajeta.ml.kernels.pattern.piece.Plus;
+import dev.cajeta.ml.kernels.pattern.piece.RmsScale;
+import dev.cajeta.ml.kernels.pattern.piece.RmsScaleCentered;
+import dev.cajeta.ml.kernels.pattern.piece.SiluGate;
+import dev.cajeta.ml.kernels.pattern.piece.SumSq;
+
+/** One decoder layer over a step's rows: norm, projections, prep, attention, output and residual, then the feed-forward (kernel-patterns spec 15.3). */
+public final class LayerPlan {
+    int32 nH;
+    int32 nKv;
+    int32 hd;
+    int32 hidden;
+    int32 ffn;
+    float32 eps;
+    int32 form;
+    boolean qk;
+    boolean four;
+    boolean sub;
+    int32 window;
+    int32 glu;
+    int32 order;
+    PrepPlan prep;
+    AttentionPlan attn;
+    RowPlan<float32> norm;
+    Map2Plan<Plus, float32> add;
+    Map2Plan<SiluGate, float32> silu;
+    Map2Plan<GeluGate, float32> gelu;
+    KernelBuffer<float32> xn;
+    KernelBuffer<float32> qb;
+    KernelBuffer<float32> kb;
+    KernelBuffer<float32> vb;
+    KernelBuffer<float32> ao;
+    KernelBuffer<float32> ob;
+    KernelBuffer<float32> gb;
+    KernelBuffer<float32> ub;
+    KernelBuffer<int8> xq;
+    int64 cap;
+    String last;
+
+    /** Refuses `Exact`, a layer with experts, and a layer with no rotation. */
+    public LayerPlan(Decoder d, int32 order) {
+        if (order == 0) { throw heap XpuLaunchException("decoderLayer: Exact is not offered, attention calls exp"); }
+        if (d.moeCount > 0) { throw heap XpuLaunchException("decoderLayer: moe is not supported yet (plan Unit 9h)"); }
+        if (d.inv == null) { throw heap XpuLaunchException("decoderLayer: no rope; set rope(Rotary.of(invFreq))"); }
+        this.nH = d.nH;
+        this.nKv = d.nKv;
+        this.hd = d.hd;
+        this.hidden = d.hidden;
+        this.ffn = d.ffn;
+        this.eps = d.eps;
+        this.form = d.form;
+        this.qk = d.qk;
+        this.four = d.four;
+        this.sub = d.sub;
+        this.window = d.window;
+        this.glu = d.glu;
+        this.order = order;
+        Heads h #= Heads.of(d.nH, d.nKv, d.hd, d.scale);
+        Rotary rot #= Rotary.of(d.inv);
+        this.prep #= heap PrepPlan(h, rot);
+        this.attn #= heap AttentionPlan(h, order);
+        if (d.form == Norm.PLAIN) { this.norm #= heap RowChainPlan<SumSq, RmsScale, Rows, Stable, float32>(); }
+        else { this.norm #= heap RowChainPlan<SumSq, RmsScaleCentered, Rows, Stable, float32>(); }
+        this.add #= heap Map2Plan<Plus, float32>();
+        this.silu #= heap Map2Plan<SiluGate, float32>();
+        this.gelu #= heap Map2Plan<GeluGate, float32>();
+        this.cap = 0L;
+        this.last #= "";
+    }
+
+    /** Refuses a weight whose shape is not `rows` by `cols`, naming it. */
+    static void shape(String name, Weight w, int64 rows, int64 cols) {
+        if (w == null) { throw heap XpuLaunchException("decoderLayer: the layer has no " + name + " weight"); }
+        if (w.rows != rows || w.cols != cols) {
+            throw heap XpuLaunchException("decoderLayer: " + name + " is " + w.rows + " by " + w.cols + ", the layer needs " + rows + " by " + cols);
+        }
+    }
+
+    /** Refuses a missing norm weight a setting needs. */
+    static void needs(String setting, KernelBuffer<float32> a, KernelBuffer<float32> b) {
+        if (a == null || b == null) { throw heap XpuLaunchException("decoderLayer: " + setting + " is set but the layer has no " + setting + " weights"); }
+    }
+
+    void check(Layer l, KvCache c, At at) {
+        int64 qd = (int64) this.nH * (int64) this.hd;
+        int64 kvd = (int64) this.nKv * (int64) this.hd;
+        LayerPlan.shape("q", l.q, qd, (int64) this.hidden);
+        LayerPlan.shape("k", l.k, kvd, (int64) this.hidden);
+        LayerPlan.shape("v", l.v, kvd, (int64) this.hidden);
+        LayerPlan.shape("o", l.o, (int64) this.hidden, qd);
+        LayerPlan.shape("gate", l.gate, (int64) this.ffn, (int64) this.hidden);
+        LayerPlan.shape("up", l.up, (int64) this.ffn, (int64) this.hidden);
+        LayerPlan.shape("down", l.down, (int64) this.hidden, (int64) this.ffn);
+        if (this.qk) { LayerPlan.needs("qkNorm", l.qNorm, l.kNorm); }
+        if (this.four) { LayerPlan.needs("fourNorm", l.postAttnNorm, l.postFfnNorm); }
+        if (this.sub) { LayerPlan.needs("subNorm", l.attnSubNorm, l.ffnSubNorm); }
+        if (this.order == 1 && (l.q.packs() || l.k.packs() || l.v.packs() || l.o.packs() || l.gate.packs() || l.up.packs() || l.down.packs())) {
+            throw heap XpuLaunchException("decoderLayer: a weight was loaded for Free, which rounds activations; this plan is Stable");
+        }
+        int32 r = 0;
+        while (r < at.rows) {
+            int64 room = c.positionsFrom(at.base(r));
+            if ((int64) at.position(r) >= room) {
+                throw heap XpuLaunchException("decoderLayer: position " + at.position(r) + " is past the cache's " + room + " positions from base " + at.base(r));
+            }
+            r = r + 1;
+        }
+    }
+
+    void ensure(Layer l, int64 rows) {
+        int64 tp = rows;
+        int64 t = l.q.tokensFor(rows);
+        if (t > tp) { tp = t; }
+        t = l.k.tokensFor(rows);
+        if (t > tp) { tp = t; }
+        t = l.v.tokensFor(rows);
+        if (t > tp) { tp = t; }
+        t = l.o.tokensFor(rows);
+        if (t > tp) { tp = t; }
+        t = l.gate.tokensFor(rows);
+        if (t > tp) { tp = t; }
+        t = l.up.tokensFor(rows);
+        if (t > tp) { tp = t; }
+        t = l.down.tokensFor(rows);
+        if (t > tp) { tp = t; }
+        if (tp <= this.cap) { return; }
+        int64 qd = (int64) this.nH * (int64) this.hd;
+        int64 kvd = (int64) this.nKv * (int64) this.hd;
+        int64 widest = (int64) this.hidden;
+        if (qd > widest) { widest = qd; }
+        if ((int64) this.ffn > widest) { widest = (int64) this.ffn; }
+        this.xn #= heap KernelBuffer<float32>((uint64) (tp * (int64) this.hidden));
+        this.qb #= heap KernelBuffer<float32>((uint64) (tp * qd));
+        this.kb #= heap KernelBuffer<float32>((uint64) (tp * kvd));
+        this.vb #= heap KernelBuffer<float32>((uint64) (tp * kvd));
+        this.ao #= heap KernelBuffer<float32>((uint64) (tp * qd));
+        this.ob #= heap KernelBuffer<float32>((uint64) (tp * (int64) this.hidden));
+        this.gb #= heap KernelBuffer<float32>((uint64) (tp * (int64) this.ffn));
+        this.ub #= heap KernelBuffer<float32>((uint64) (tp * (int64) this.ffn));
+        this.xq #= heap KernelBuffer<int8>((uint64) (tp * ((widest + 255L) / 256L) * 320L));
+        this.cap = tp;
+    }
+
+    /** `x` packed to q8_K into the plan's buffer when any of `a`, `b`, `c` reads packed activations. */
+    void pack(KernelBuffer<float32> x, int64 rows, int64 cols, Weight a, Weight b, Weight c) {
+        boolean any = a.packs();
+        if (b != null && b.packs()) { any = true; }
+        if (c != null && c.packs()) { any = true; }
+        if (any) { PackQ8K.rows(this.xq, x, rows, cols); }
+    }
+
+    void note(String step, String kernel, boolean definition) {
+        String mark = "";
+        if (definition) { mark = "\tdefinition"; }
+        this.last #= this.last + step + "\t" + kernel + mark + "\n";
+    }
+
+    /** `x` (`at.rows` rows of the residual stream) through one layer in place; the rows' keys and values land in `cache`; queued on `s`, the current stream. */
+    public void run(KernelStream s, KernelBuffer<float32> x, Layer l, KvCache c, At at) {
+        this.check(l, c, at);
+        int64 rows = (int64) at.rows;
+        this.ensure(l, rows);
+        int64 h = (int64) this.hidden;
+        int64 qd = (int64) this.nH * (int64) this.hd;
+        int64 f = (int64) this.ffn;
+        this.last #= "";
+        this.norm.run(s, this.xn, x, l.attnNorm, rows, h, this.eps);
+        this.note("attn_norm", this.norm.kernel(), false);
+        this.pack(this.xn, rows, h, l.q, l.k, l.v);
+        l.q.run(s, this.qb, this.xn, this.xq, rows);
+        this.note("q", l.q.kernel(), l.q.definition());
+        l.k.run(s, this.kb, this.xn, this.xq, rows);
+        this.note("k", l.k.kernel(), l.k.definition());
+        l.v.run(s, this.vb, this.xn, this.xq, rows);
+        this.note("v", l.v.kernel(), l.v.definition());
+        if (this.qk) { this.prep.norm(l.qNorm, l.kNorm, this.eps, this.form); } else { this.prep.noNorm(); }
+        this.prep.run(s, this.qb, this.kb, this.vb, c.keys, c.values, c.pages, at);
+        this.note("prep", this.prep.kernelFor(at), this.prep.definitionFor(at));
+        AttendRange range = at.held(this.window);
+        this.attn.cache(c.keys, c.values, c.pages);
+        this.attn.run(s, this.ao, this.qb, range);
+        this.note("attend", this.attn.kernelFor(range), this.attn.definitionFor(range));
+        if (this.sub) {
+            this.norm.run(s, this.ao, this.ao, l.attnSubNorm, rows, qd, this.eps);
+            this.note("attn_sub_norm", this.norm.kernel(), false);
+        }
+        this.pack(this.ao, rows, qd, l.o, null, null);
+        l.o.run(s, this.ob, this.ao, this.xq, rows);
+        this.note("o", l.o.kernel(), l.o.definition());
+        if (this.four) {
+            this.norm.run(s, this.ob, this.ob, l.postAttnNorm, rows, h, this.eps);
+            this.note("post_attn_norm", this.norm.kernel(), false);
+        }
+        this.add.run(s, x, x, this.ob, rows * h, 0.0f);
+        this.note("residual", this.add.kernel(), true);
+        this.norm.run(s, this.xn, x, l.ffnNorm, rows, h, this.eps);
+        this.note("ffn_norm", this.norm.kernel(), false);
+        this.pack(this.xn, rows, h, l.gate, l.up, null);
+        l.gate.run(s, this.gb, this.xn, this.xq, rows);
+        this.note("gate", l.gate.kernel(), l.gate.definition());
+        l.up.run(s, this.ub, this.xn, this.xq, rows);
+        this.note("up", l.up.kernel(), l.up.definition());
+        if (this.glu == Glu.SILU) {
+            this.silu.run(s, this.gb, this.gb, this.ub, rows * f, 0.0f);
+            this.note("glu", this.silu.kernel(), true);
+        } else {
+            this.gelu.run(s, this.gb, this.gb, this.ub, rows * f, 0.0f);
+            this.note("glu", this.gelu.kernel(), true);
+        }
+        if (this.sub) {
+            this.norm.run(s, this.gb, this.gb, l.ffnSubNorm, rows, f, this.eps);
+            this.note("ffn_sub_norm", this.norm.kernel(), false);
+        }
+        this.pack(this.gb, rows, f, l.down, null, null);
+        l.down.run(s, this.ob, this.gb, this.xq, rows);
+        this.note("down", l.down.kernel(), l.down.definition());
+        if (this.four) {
+            this.norm.run(s, this.ob, this.ob, l.postFfnNorm, rows, h, this.eps);
+            this.note("post_ffn_norm", this.norm.kernel(), false);
+        }
+        this.add.run(s, x, x, this.ob, rows * h, 0.0f);
+        this.note("residual", this.add.kernel(), true);
+    }
+
+    /** The last run's steps, a line each: the step, its kernel, and `definition` where it ran a definition form. */
+    public #String steps() { return this.last.clone(); }
+}

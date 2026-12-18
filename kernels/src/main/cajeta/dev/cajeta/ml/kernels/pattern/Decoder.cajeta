@@ -1,0 +1,94 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.XpuLaunchException;
+
+/** A decoder layer's sizes and settings; with none set it is Llama's layer (kernel-patterns spec 15.3.1 to 15.3.10). */
+public final class Decoder {
+    public int32 nH;
+    public int32 nKv;
+    public int32 hd;
+    public float32 scale;
+    public int32 hidden;
+    public int32 ffn;
+    public float32 eps;
+    public int32 form;
+    public boolean qk;
+    public boolean four;
+    public boolean sub;
+    public KernelBuffer<float32> inv;
+    public int32 window;
+    public int32 glu;
+    public int32 moeCount;
+    public int32 moeUsed;
+    public int32 moeWidth;
+
+    public Decoder(Heads h, int32 hidden, int32 ffn) {
+        this.nH = h.nH;
+        this.nKv = h.nKv;
+        this.hd = h.headSize;
+        this.scale = h.scale;
+        this.hidden = hidden;
+        this.ffn = ffn;
+        this.eps = 0.00001f;
+        this.form = Norm.PLAIN;
+        this.qk = false;
+        this.four = false;
+        this.sub = false;
+        this.inv = null;
+        this.window = 0;
+        this.glu = Glu.SILU;
+        this.moeCount = 0;
+        this.moeUsed = 0;
+        this.moeWidth = 0;
+    }
+
+    /** Refuses a hidden or feed-forward width below 1. */
+    public static #Decoder of(Heads h, int32 hidden, int32 ffn) {
+        if (hidden < 1) { throw heap XpuLaunchException("Decoder: a hidden width of " + hidden); }
+        if (ffn < 1) { throw heap XpuLaunchException("Decoder: a feed-forward width of " + ffn); }
+        return heap Decoder(h, hidden, ffn);
+    }
+
+    /** Every norm of the layer: epsilon `eps`, form `Norm.PLAIN` or `Norm.ZERO_CENTERED`. */
+    public Decoder norm(float32 eps, int32 form) {
+        if (form != Norm.PLAIN && form != Norm.ZERO_CENTERED) { throw heap XpuLaunchException("Decoder: a norm form of " + form); }
+        this.eps = eps;
+        this.form = form;
+        return this;
+    }
+
+    /** Queries and keys are normalized per head before rotation. */
+    public Decoder qkNorm() { this.qk = true; return this; }
+
+    /** Each sublayer's output is normalized before the residual add. */
+    public Decoder fourNorm() { this.four = true; return this; }
+
+    /** The attention output and the feed-forward's inner activation are normalized before their projections. */
+    public Decoder subNorm() { this.sub = true; return this; }
+
+    /** Rotation by `r`'s inverse frequencies; borrows its buffer. */
+    public Decoder rope(^Rotary r) { this.inv = r.invFreq; return this; }
+
+    /** Attention reads the last `w` positions; 0 reads all. */
+    public Decoder window(int32 w) {
+        if (w < 0) { throw heap XpuLaunchException("Decoder: a window of " + w); }
+        this.window = w;
+        return this;
+    }
+
+    /** The feed-forward's gate activation, `Glu.SILU` or `Glu.GELU_TANH`. */
+    public Decoder ffn(int32 act) {
+        if (act != Glu.SILU && act != Glu.GELU_TANH) { throw heap XpuLaunchException("Decoder: a feed-forward activation of " + act); }
+        this.glu = act;
+        return this;
+    }
+
+    /** A mixture of experts in place of the feed-forward. */
+    public Decoder moe(Experts e) {
+        this.moeCount = e.count;
+        this.moeUsed = e.used;
+        this.moeWidth = e.width;
+        return this;
+    }
+}

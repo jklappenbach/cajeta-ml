@@ -1,0 +1,484 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.Math;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.At;
+import dev.cajeta.ml.kernels.pattern.Blocks;
+import dev.cajeta.ml.kernels.pattern.Contract;
+import dev.cajeta.ml.kernels.pattern.ContractPlan;
+import dev.cajeta.ml.kernels.pattern.Rows;
+import dev.cajeta.ml.kernels.pattern.piece.AddMul;
+import dev.cajeta.ml.kernels.pattern.Decoder;
+import dev.cajeta.ml.kernels.pattern.Exact;
+import dev.cajeta.ml.kernels.pattern.Experts;
+import dev.cajeta.ml.kernels.pattern.Free;
+import dev.cajeta.ml.kernels.pattern.Glu;
+import dev.cajeta.ml.kernels.pattern.Heads;
+import dev.cajeta.ml.kernels.pattern.KvCache;
+import dev.cajeta.ml.kernels.pattern.LayerPlan;
+import dev.cajeta.ml.kernels.pattern.Norm;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.Rotary;
+import dev.cajeta.ml.kernels.pattern.Stable;
+import dev.cajeta.ml.kernels.pattern.Weight;
+import dev.cajeta.ml.kernels.quant.Q4kBlock;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns spec 15.3, plan 9g: one decoder layer through `decoderLayer` against the layer on the host. */
+public class PatternLayerTest {
+    public PatternLayerTest() { return; }
+
+    /** Inverse frequencies at `base` for the fixture's head size. */
+    static #float32[] inverse(float64 base) {
+        int64 half = LayerFixture.HD / 2L;
+        float32[] a #= heap float32[half];
+        int64 d = 0L;
+        while (d < half) { a[d] = (float32) Math.pow(base, 0.0 - 2.0 * (float64) d / (float64) LayerFixture.HD); d = d + 1L; }
+        return #a;
+    }
+
+    static #Heads heads(int32 group) { return Heads.of(2 * group, 2, (int32) LayerFixture.HD, 0.125f); }
+
+    /** The worst error of `got` against `want` over the root mean square of `want`. */
+    static float64 relative(float32[] got, float64[] want, int64 from, int64 n) {
+        float64 sq = 0.0;
+        float64 worst = 0.0;
+        int64 i = 0L;
+        while (i < n) {
+            float64 w = want[from + i];
+            sq = sq + w * w;
+            float64 e = Math.abs((float64) got[from + i] - w);
+            if (e > worst) { worst = e; }
+            i = i + 1L;
+        }
+        return worst / Math.sqrt(sq / (float64) n);
+    }
+
+    /** Runs `p` over `at` from residual rows `x0` on a fresh cache behind `tab`; returns the rows and leaves the cache in `kOut` and `vOut`. */
+    static #float32[] run(LayerPlan p, LayerFixture fx, At at, int32[] tab, float32[] x0, float16[] kOut, float16[] vOut) {
+        float16[] kc #= PatternAttentionTest.plane(LayerFixture.HD, 0L);
+        float16[] vc #= PatternAttentionTest.plane(LayerFixture.HD, 999L);
+        return PatternLayerTest.runOn(p, fx, at, tab, x0, kc, vc, kOut, vOut);
+    }
+
+    /** `run` over the cache planes `kc` and `vc`. */
+    static #float32[] runOn(LayerPlan p, LayerFixture fx, At at, int32[] tab, float32[] x0, float16[] kc, float16[] vc, float16[] kOut, float16[] vOut) {
+        KernelBuffer<float16> kb = heap KernelBuffer<float16>((uint64) kc.count());
+        KernelBuffer<float16> vb = heap KernelBuffer<float16>((uint64) vc.count());
+        KernelBuffer<int32> pt = heap KernelBuffer<int32>((uint64) tab.count());
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) x0.count());
+        kb.upload(kc);
+        vb.upload(vc);
+        pt.upload(tab);
+        x.upload(x0);
+        KvCache c #= KvCache.of(kb, vb, pt);
+        KernelStream s #= KernelStream.current();
+        p.run(s, x, fx.layer, c, at);
+        s.sync();
+        float32[] got #= heap float32[x0.count()];
+        x.download(got);
+        kb.download(kOut);
+        vb.download(vOut);
+        return #got;
+    }
+
+    /** The plan for `d` against the host for `at`: the rows within `tol` of their root mean square, and the cache rows written within `tol` and a float16 step. */
+    static void check(Decoder d, LayerPlan p, LayerFixture fx, At at, int32[] tab, float32[] inv, float64 tol) {
+        int64 n = (int64) at.rows * LayerFixture.H;
+        float32[] x0 #= PatternPrepTest.rows(n, 4321L, 1.0f);
+        float16[] gk #= PatternAttentionTest.plane(LayerFixture.HD, 0L);
+        float16[] gv #= PatternAttentionTest.plane(LayerFixture.HD, 999L);
+        float32[] got #= PatternLayerTest.run(p, fx, at, tab, x0, gk, gv);
+        float64[] want #= heap float64[n];
+        int64 i = 0L;
+        while (i < n) { want[i] = (float64) x0[i]; i = i + 1L; }
+        float16[] hk #= PatternAttentionTest.plane(LayerFixture.HD, 0L);
+        float16[] hv #= PatternAttentionTest.plane(LayerFixture.HD, 999L);
+        fx.host(d, want, hk, hv, tab, at, inv);
+        float64 rel = PatternLayerTest.relative(got, want, 0L, n);
+        float64 krel = 0.0;
+        int32 r = 0;
+        while (r < at.rows) {
+            int64 slot = PatternPrepTest.slot(tab, at.base(r), at.position(r));
+            float64 kr = PatternLayerTest.stored(gk, hk, slot * fx.kvd, fx.kvd);
+            float64 vr = PatternLayerTest.stored(gv, hv, slot * fx.kvd, fx.kvd);
+            if (kr > krel) { krel = kr; }
+            if (vr > krel) { krel = vr; }
+            r = r + 1;
+        }
+        if (rel > tol || krel > tol) { System.stdout.println("layer: rows " + rel + ", cache " + krel + " over " + tol + "\n" + p.steps()); }
+        Assert.isTrue(rel <= tol);
+        Assert.isTrue(krel <= tol);
+    }
+
+    /** The worst difference of stored `got` from `want` over `n` values at `o`, past one float16 step, over the root mean square of `want`. */
+    static float64 stored(float16[] got, float16[] want, int64 o, int64 n) {
+        float64 sq = 0.0;
+        float64 worst = 0.0;
+        int64 e = 0L;
+        while (e < n) {
+            float64 w = (float64) (float32) want[o + e];
+            sq = sq + w * w;
+            float64 d = Math.abs((float64) (float32) got[o + e] - w) - Math.abs(w) * 0.001;
+            if (d > worst) { worst = d; }
+            e = e + 1L;
+        }
+        return worst / Math.sqrt(sq / (float64) n);
+    }
+
+    /** A plane of `rows` cache rows of the fixture's kv width. */
+    static #float16[] plane(int64 rows, int64 salt) {
+        int64 n = rows * LayerFixture.NKV * LayerFixture.HD;
+        float16[] a #= heap float16[n];
+        int64 i = 0L;
+        while (i < n) { a[i] = (float16) AttnDecodeRowsTest.rnd(i + salt); i = i + 1L; }
+        return #a;
+    }
+
+    /** `n` sequences of 5 pages each on pages of their own: sequence r's from entry `6 r + 1`, pages `5 r` to `5 r + 4` permuted. */
+    static #int32[] disjoint(int32 n) {
+        int32[] tab #= heap int32[(int64) (6 * n + 1)];
+        int32[] own #= PatternAttentionTest.pageTable(0);
+        int32 r = 0;
+        while (r < n) {
+            int32 j = 0;
+            while (j < 5) { tab[(int64) (6 * r + 1 + j)] = 5 * r + own[(int64) ((j + r) % 5)]; j = j + 1; }
+            r = r + 1;
+        }
+        return #tab;
+    }
+
+    static #Decoder llama(int32 group, Rotary rot) {
+        Heads h #= PatternLayerTest.heads(group);
+        Decoder d #= Decoder.of(h, (int32) LayerFixture.H, (int32) LayerFixture.F);
+        d.rope(rot);
+        return #d;
+    }
+
+    /** kernel-patterns plan 9g.1.1: with Llama's settings a layer over a prefill chunk equals the host's, float16 and Q4_K, and the cache holds the rows' keys and values. */
+    @Test
+    public void aLlamaLayerEqualsTheHostForFloat16AndQ4k() {
+        int64[] m #= ValueCheck.mark();
+        float32[] inv #= PatternLayerTest.inverse(10000.0);
+        KernelBuffer<float32> ib #= LayerFixture.on(inv);
+        Rotary rot #= Rotary.of(ib);
+        int32[] tab #= PatternAttentionTest.pageTable(2);
+        At prefill #= At.from(2, 100, 37);
+        At decode #= At.from(2, 250, 1);
+        Decoder d #= PatternLayerTest.llama(2, rot);
+        LayerFixture half #= heap LayerFixture(2);
+        half.halves<Stable>();
+        LayerPlan ps #= Patterns.decoderLayer<Stable>(d);
+        PatternLayerTest.check(d, ps, half, prefill, tab, inv, 0.002);
+        PatternLayerTest.check(d, ps, half, decode, tab, inv, 0.002);
+        LayerFixture exact #= heap LayerFixture(2);
+        exact.blocks<Stable>();
+        PatternLayerTest.check(d, ps, exact, prefill, tab, inv, 0.002);
+        LayerFixture fast #= heap LayerFixture(2);
+        fast.blocks<Free>();
+        LayerPlan pf #= Patterns.decoderLayer<Free>(d);
+        PatternLayerTest.check(d, pf, fast, prefill, tab, inv, 0.05);
+        PatternLayerTest.check(d, pf, fast, decode, tab, inv, 0.05);
+        Decoder d4 #= PatternLayerTest.llama(4, rot);
+        LayerFixture wide #= heap LayerFixture(4);
+        wide.blocks<Free>();
+        LayerPlan p4 #= Patterns.decoderLayer<Free>(d4);
+        PatternLayerTest.check(d4, p4, wide, prefill, tab, inv, 0.05);
+        PatternLayerTest.check(d4, p4, wide, decode, tab, inv, 0.05);
+        ValueCheck.credit(m);
+    }
+
+    /** Runs one setting's decoder against the host at prefill and decode on float16 weights. */
+    static void setting(Decoder d, LayerFixture fx, int32[] tab, float32[] inv) {
+        LayerPlan p #= Patterns.decoderLayer<Stable>(d);
+        At prefill #= At.from(2, 100, 37);
+        At decode #= At.from(2, 250, 1);
+        PatternLayerTest.check(d, p, fx, prefill, tab, inv, 0.002);
+        PatternLayerTest.check(d, p, fx, decode, tab, inv, 0.002);
+    }
+
+    /** kernel-patterns plan 9g.1.2: each setting changes only its own step, each against the host. */
+    @Test
+    public void eachSettingChangesOnlyItsOwnStep() {
+        int64[] m #= ValueCheck.mark();
+        float32[] inv #= PatternLayerTest.inverse(10000.0);
+        KernelBuffer<float32> ib #= LayerFixture.on(inv);
+        Rotary rot #= Rotary.of(ib);
+        float32[] local #= PatternLayerTest.inverse(1000000.0);
+        KernelBuffer<float32> lb #= LayerFixture.on(local);
+        Rotary second #= Rotary.of(lb);
+        int32[] tab #= PatternAttentionTest.pageTable(2);
+        LayerFixture fx #= heap LayerFixture(2);
+        fx.halves<Stable>();
+        Decoder zc #= PatternLayerTest.llama(2, rot);
+        zc.norm(0.000001f, Norm.ZERO_CENTERED);
+        PatternLayerTest.setting(zc, fx, tab, inv);
+        Decoder four #= PatternLayerTest.llama(2, rot);
+        four.fourNorm();
+        PatternLayerTest.setting(four, fx, tab, inv);
+        Decoder qk #= PatternLayerTest.llama(2, rot);
+        qk.qkNorm();
+        PatternLayerTest.setting(qk, fx, tab, inv);
+        Decoder sub #= PatternLayerTest.llama(2, rot);
+        sub.subNorm();
+        PatternLayerTest.setting(sub, fx, tab, inv);
+        Decoder geglu #= PatternLayerTest.llama(2, rot);
+        geglu.ffn(Glu.GELU_TANH);
+        PatternLayerTest.setting(geglu, fx, tab, inv);
+        Decoder win #= PatternLayerTest.llama(2, second);
+        win.window(64);
+        PatternLayerTest.setting(win, fx, tab, local);
+        Decoder gemma #= PatternLayerTest.llama(2, second);
+        gemma.norm(0.000001f, Norm.ZERO_CENTERED);
+        gemma.fourNorm();
+        gemma.qkNorm();
+        gemma.window(64);
+        gemma.ffn(Glu.GELU_TANH);
+        PatternLayerTest.setting(gemma, fx, tab, local);
+        ValueCheck.credit(m);
+    }
+
+    /** The largest difference between rows `a` from `ao` and `b` from `bo` over `n` values, over the root mean square of `b`'s. */
+    static float64 apart(float32[] a, int64 ao, float32[] b, int64 bo, int64 n) {
+        float64 sq = 0.0;
+        float64 worst = 0.0;
+        int64 i = 0L;
+        while (i < n) {
+            float64 w = (float64) b[bo + i];
+            sq = sq + w * w;
+            float64 e = Math.abs((float64) a[ao + i] - w);
+            if (e > worst) { worst = e; }
+            i = i + 1L;
+        }
+        return worst / Math.sqrt(sq / (float64) n);
+    }
+
+    /** Prefill of `n` rows then decode of one against prefill of `n + 1` on the last row, and batched decode against one decode a sequence, the sequences on pages of their own. */
+    static void steps(LayerPlan p, LayerFixture fx, int32 n, float64 tol) {
+        int64 h = LayerFixture.H;
+        int32[] tab #= PatternAttentionTest.pageTable(2);
+        float32[] x0 #= PatternPrepTest.rows((int64) (n + 1) * h, 4321L, 1.0f);
+        float16[] k1 #= PatternAttentionTest.plane(LayerFixture.HD, 0L);
+        float16[] v1 #= PatternAttentionTest.plane(LayerFixture.HD, 999L);
+        At whole #= At.from(2, 100, n + 1);
+        float32[] all #= PatternLayerTest.run(p, fx, whole, tab, x0, k1, v1);
+        float16[] kc #= PatternAttentionTest.plane(LayerFixture.HD, 0L);
+        float16[] vc #= PatternAttentionTest.plane(LayerFixture.HD, 999L);
+        KernelBuffer<float16> kb = heap KernelBuffer<float16>((uint64) kc.count());
+        KernelBuffer<float16> vb = heap KernelBuffer<float16>((uint64) vc.count());
+        KernelBuffer<int32> pt = heap KernelBuffer<int32>((uint64) tab.count());
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) x0.count());
+        kb.upload(kc);
+        vb.upload(vc);
+        pt.upload(tab);
+        x.upload(x0);
+        KvCache c #= KvCache.of(kb, vb, pt);
+        KernelStream s #= KernelStream.current();
+        At first #= At.from(2, 100, n);
+        p.run(s, x, fx.layer, c, first);
+        KernelBuffer<float32> last #= x.slice((uint64) ((int64) n * h), (uint64) h);
+        At one #= At.from(2, 100 + n, 1);
+        p.run(s, last, fx.layer, c, one);
+        s.sync();
+        float32[] got #= heap float32[x0.count()];
+        x.download(got);
+        float64 d = PatternLayerTest.apart(got, (int64) n * h, all, (int64) n * h, h);
+        if (d > tol) { System.stdout.println("prefill then decode: " + d + " over " + tol); }
+        Assert.isTrue(d <= tol);
+        int32[] own #= PatternLayerTest.disjoint(4);
+        int32[] bases #= PatternPrepTest.four(1, 7, 13, 19);
+        int32[] pos #= PatternPrepTest.four(319, 40, 0, 200);
+        At several #= At.rows(bases, pos, 4);
+        float32[] xb #= PatternPrepTest.rows(4L * h, 999L, 1.0f);
+        float16[] kp #= PatternLayerTest.plane(1280L, 0L);
+        float16[] vp #= PatternLayerTest.plane(1280L, 999L);
+        float16[] k4 #= PatternLayerTest.plane(1280L, 0L);
+        float16[] v4 #= PatternLayerTest.plane(1280L, 999L);
+        float32[] batched #= PatternLayerTest.runOn(p, fx, several, own, xb, kp, vp, k4, v4);
+        float32[] row #= heap float32[h];
+        int32 r = 0;
+        while (r < 4) {
+            int64 i = 0L;
+            while (i < h) { row[i] = xb[(int64) r * h + i]; i = i + 1L; }
+            At single #= At.from(bases[r], pos[r], 1);
+            float32[] alone #= PatternLayerTest.runOn(p, fx, single, own, row, kp, vp, k4, v4);
+            float64 e = PatternLayerTest.apart(batched, (int64) r * h, alone, 0L, h);
+            if (e > tol) { System.stdout.println("batched row " + r + ": " + e + " over " + tol); }
+            Assert.isTrue(e <= tol);
+            r = r + 1;
+        }
+    }
+
+    /** kernel-patterns plan 9g.1.3: prefill of n rows then decode of one equals prefill of n + 1 on the last row; batched decode equals one decode a sequence. */
+    @Test
+    public void prefillThenDecodeEqualsALongerPrefill() {
+        int64[] m #= ValueCheck.mark();
+        float32[] inv #= PatternLayerTest.inverse(10000.0);
+        KernelBuffer<float32> ib #= LayerFixture.on(inv);
+        Rotary rot #= Rotary.of(ib);
+        Decoder d #= PatternLayerTest.llama(2, rot);
+        LayerFixture half #= heap LayerFixture(2);
+        half.halves<Stable>();
+        LayerPlan ps #= Patterns.decoderLayer<Stable>(d);
+        PatternLayerTest.steps(ps, half, 36, 0.001);
+        LayerFixture fast #= heap LayerFixture(2);
+        fast.blocks<Free>();
+        LayerPlan pf #= Patterns.decoderLayer<Free>(d);
+        PatternLayerTest.steps(pf, fast, 36, 0.01);
+        ValueCheck.credit(m);
+    }
+
+    /** kernel-patterns plan 9g.1.4: refusals name the setting. */
+    @Test
+    public void refusalsNameTheSetting() {
+        float32[] inv #= PatternLayerTest.inverse(10000.0);
+        KernelBuffer<float32> ib #= LayerFixture.on(inv);
+        Rotary rot #= Rotary.of(ib);
+        Heads h #= PatternLayerTest.heads(2);
+        boolean width = false;
+        try {
+            Decoder d #= Decoder.of(h, 0, 512);
+        } catch (XpuLaunchException e) {
+            width = e.getMessage().contains("hidden width of 0");
+        }
+        Assert.isTrue(width);
+        boolean moe = false;
+        try {
+            Decoder d #= PatternLayerTest.llama(2, rot);
+            Experts ex #= Experts.of(8, 2, 512);
+            d.moe(ex);
+            LayerPlan p #= Patterns.decoderLayer<Free>(d);
+        } catch (XpuLaunchException e) {
+            moe = e.getMessage().contains("moe");
+        }
+        Assert.isTrue(moe);
+        boolean exact = false;
+        try {
+            Decoder d #= PatternLayerTest.llama(2, rot);
+            LayerPlan p #= Patterns.decoderLayer<Exact>(d);
+        } catch (XpuLaunchException e) {
+            exact = e.getMessage().contains("Exact");
+        }
+        Assert.isTrue(exact);
+        Decoder d #= PatternLayerTest.llama(2, rot);
+        LayerPlan p #= Patterns.decoderLayer<Stable>(d);
+        LayerFixture fx #= heap LayerFixture(2);
+        fx.halves<Stable>();
+        int32[] tab #= PatternAttentionTest.pageTable(0);
+        float32[] x0 #= PatternPrepTest.rows(LayerFixture.H, 1L, 1.0f);
+        float16[] kc #= PatternAttentionTest.plane(LayerFixture.HD, 0L);
+        float16[] vc #= PatternAttentionTest.plane(LayerFixture.HD, 999L);
+        boolean past = false;
+        try {
+            At at #= At.from(0, 330, 1);
+            float32[] got #= PatternLayerTest.run(p, fx, at, tab, x0, kc, vc);
+        } catch (XpuLaunchException e) {
+            past = e.getMessage().contains("position 330") && e.getMessage().contains("320 positions");
+        }
+        Assert.isTrue(past);
+        Decoder wideHeads #= PatternLayerTest.llama(4, rot);
+        LayerPlan pw #= Patterns.decoderLayer<Stable>(wideHeads);
+        boolean shape = false;
+        try {
+            At at #= At.from(0, 10, 1);
+            float32[] got #= PatternLayerTest.run(pw, fx, at, tab, x0, kc, vc);
+        } catch (XpuLaunchException e) {
+            shape = e.getMessage().contains("q is 256 by 256") && e.getMessage().contains("512 by 256");
+        }
+        Assert.isTrue(shape);
+        LayerFixture fast #= heap LayerFixture(2);
+        fast.blocks<Free>();
+        boolean rounding = false;
+        try {
+            At at #= At.from(0, 10, 1);
+            float32[] got #= PatternLayerTest.run(p, fast, at, tab, x0, kc, vc);
+        } catch (XpuLaunchException e) {
+            rounding = e.getMessage().contains("Free") && e.getMessage().contains("Stable");
+        }
+        Assert.isTrue(rounding);
+    }
+
+    /** kernel-patterns plan 9g.1.5: the plan lists each step's kernel and marks the definition forms. */
+    @Test
+    public void thePlanListsEachStepsKernel() {
+        float32[] inv #= PatternLayerTest.inverse(10000.0);
+        KernelBuffer<float32> ib #= LayerFixture.on(inv);
+        Rotary rot #= Rotary.of(ib);
+        Decoder d #= PatternLayerTest.llama(2, rot);
+        int32[] tab #= PatternAttentionTest.pageTable(0);
+        At at #= At.from(0, 100, 37);
+        float32[] x0 #= PatternPrepTest.rows(37L * LayerFixture.H, 1L, 1.0f);
+        float16[] kc #= PatternAttentionTest.plane(LayerFixture.HD, 0L);
+        float16[] vc #= PatternAttentionTest.plane(LayerFixture.HD, 999L);
+        LayerFixture half #= heap LayerFixture(2);
+        half.halves<Stable>();
+        LayerPlan ps #= Patterns.decoderLayer<Stable>(d);
+        float32[] a #= PatternLayerTest.run(ps, half, at, tab, x0, kc, vc);
+        String st #= ps.steps();
+        Assert.isTrue(st.startsWith("attn_norm\t"));
+        Assert.isTrue(st.contains("\nq\t") && st.contains("\nprep\t") && st.contains("\nattend\t") && st.contains("\nglu\t") && st.contains("\ndown\t"));
+        Assert.isTrue(st.contains("\tdefinition\n"));
+        LayerFixture fast #= heap LayerFixture(2);
+        fast.blocks<Free>();
+        LayerPlan pf #= Patterns.decoderLayer<Free>(d);
+        float32[] b #= PatternLayerTest.run(pf, fast, at, tab, x0, kc, vc);
+        String sf #= pf.steps();
+        String qFree #= PatternLayerTest.line(sf, "\nq\t", "\nk\t");
+        String qStable #= PatternLayerTest.line(st, "\nq\t", "\nk\t");
+        Assert.isTrue(!qFree.contains("definition"));
+        Assert.isTrue(qStable.contains("definition"));
+    }
+
+    /** The text of `s` from the line that starts at `from` up to the line that starts at `next`. */
+    static #String line(String s, String from, String next) {
+        int64 a = s.indexOf(from);
+        int64 b = s.indexOf(next);
+        Assert.isTrue(a >= 0L && b > a);
+        return s.substring((int32) a + 1, (int32) b);
+    }
+
+    /** `a` and `b` over the same left operand and 37 float32 rows give the same bits. */
+    static void sameBits<A>(ContractPlan<A, float32> a, ContractPlan<A, float32> b, KernelBuffer<A> wa, KernelBuffer<A> wb, int64 rows, int64 cols) {
+        float32[] xh #= PatternPrepTest.rows(37L * cols, 5L, 1.0f);
+        KernelBuffer<float32> x #= LayerFixture.on(xh);
+        KernelBuffer<float32> ya = heap KernelBuffer<float32>((uint64) (37L * rows));
+        KernelBuffer<float32> yb = heap KernelBuffer<float32>((uint64) (37L * rows));
+        KernelStream s #= KernelStream.current();
+        a.run(s, ya, wa, x, 37L, rows, cols);
+        b.run(s, yb, wb, x, 37L, rows, cols);
+        s.sync();
+        float32[] ha #= heap float32[37L * rows];
+        float32[] hb #= heap float32[37L * rows];
+        ya.download(ha);
+        yb.download(hb);
+        int64 i = 0L;
+        while (i < 37L * rows) { Assert.isTrue(ha[i] == hb[i]); i = i + 1L; }
+    }
+
+    /** The layer's exact projections over Q4_K and float16 give the same bits at wave widths 32 and 64. */
+    @Test
+    public void theExactProjectionsAgreeAtBothWaveWidths() {
+        int64[] m #= ValueCheck.mark();
+        float64[] into #= heap float64[256L * 512L];
+        int8[] fq #= LayerFixture.q4k(256L, 512L, 9L, into);
+        Contract<Blocks<Q4kBlock>, Rows, AddMul, Exact, int8, float32> cb = heap Contract<Blocks<Q4kBlock>, Rows, AddMul, Exact, int8, float32>();
+        ContractPlan<int8, float32> b32 #= cb.prepareFor(32);
+        ContractPlan<int8, float32> b64 #= cb.prepareFor(64);
+        KernelBuffer<int8> w32 #= b32.load(fq, 0L, 256L, 512L);
+        KernelBuffer<int8> w64 #= b64.load(fq, 0L, 256L, 512L);
+        PatternLayerTest.sameBits<int8>(b32, b64, w32, w64, 256L, 512L);
+        float16[] fh #= LayerFixture.halves(256L, 512L, 9L, into);
+        Contract<Rows, Rows, AddMul, Exact, float16, float32> ch = heap Contract<Rows, Rows, AddMul, Exact, float16, float32>();
+        ContractPlan<float16, float32> h32 #= ch.prepareFor(32);
+        ContractPlan<float16, float32> h64 #= ch.prepareFor(64);
+        KernelBuffer<float16> v32 #= h32.load(fh, 0L, 256L, 512L);
+        KernelBuffer<float16> v64 #= h64.load(fh, 0L, 256L, 512L);
+        PatternLayerTest.sameBits<float16>(h32, h64, v32, v64, 256L, 512L);
+        ValueCheck.credit(m);
+    }
+}

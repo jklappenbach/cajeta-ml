@@ -14,6 +14,8 @@ public final class At {
     public int32 startPos;
     public int32[] host;
     public KernelBuffer<int32> table;
+    AttendRange held;
+    int32 heldWindow;
 
     public At(int32 kind, int32 rows, int32 pgBase, int32 startPos) {
         this.kind = kind;
@@ -22,6 +24,8 @@ public final class At {
         this.startPos = startPos;
         this.host = null;
         this.table = null;
+        this.held = null;
+        this.heldWindow = 0;
     }
 
     /** Row `r` at position `startPos + r` of the sequence whose page table starts at `pgBase`; one row is decode. */
@@ -75,6 +79,15 @@ public final class At {
         int32 r = 0;
         while (r < this.rows) { bases[r] = this.base(r); lasts[r] = this.position(r); r = r + 1; }
         return PerRow.of(bases, lasts, this.rows, window);
+    }
+
+    /** `range(window)` kept on these rows, so the layers of one step share it and its device table. */
+    public AttendRange held(int32 window) {
+        if (this.held == null || this.heldWindow != window) {
+            this.held #= this.range(window);
+            this.heldWindow = window;
+        }
+        return this.held;
     }
 
     /** The device table of a `rows` set, uploaded on first use. */

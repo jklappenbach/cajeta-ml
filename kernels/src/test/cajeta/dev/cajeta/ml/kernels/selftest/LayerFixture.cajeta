@@ -1,0 +1,344 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.Math;
+import cajeta.xpu.KernelBuffer;
+import dev.cajeta.ml.kernels.pattern.At;
+import dev.cajeta.ml.kernels.pattern.Decoder;
+import dev.cajeta.ml.kernels.pattern.Glu;
+import dev.cajeta.ml.kernels.pattern.KvCache;
+import dev.cajeta.ml.kernels.pattern.Layer;
+import dev.cajeta.ml.kernels.pattern.Norm;
+import dev.cajeta.ml.kernels.pattern.Weight;
+import dev.cajeta.ml.kernels.quant.Q4kBlock;
+
+/** One decoder layer's weights on the host (float64) and the device (float16 or Q4_K), a 5-page cache behind a 2-entry lead, and the layer on the host. */
+public class LayerFixture {
+    public static final int64 H = 256L;
+    public static final int64 F = 512L;
+    public static final int64 HD = 64L;
+    public static final int64 NKV = 2L;
+
+    int64 nH;
+    int64 qd;
+    int64 kvd;
+    float64[] wq;
+    float64[] wk;
+    float64[] wv;
+    float64[] wo;
+    float64[] wg;
+    float64[] wu;
+    float64[] wd;
+    int8[] fq;
+    int8[] fk;
+    int8[] fv;
+    int8[] fo;
+    int8[] fg;
+    int8[] fu;
+    int8[] fd;
+    float16[] hq;
+    float16[] hk;
+    float16[] hv;
+    float16[] ho;
+    float16[] hg;
+    float16[] hu;
+    float16[] hdn;
+    float32[] attnNorm;
+    float32[] ffnNorm;
+    float32[] qNorm;
+    float32[] kNorm;
+    float32[] postAttn;
+    float32[] postFfn;
+    float32[] attnSub;
+    float32[] ffnSub;
+    KernelBuffer<float32> dAttnNorm;
+    KernelBuffer<float32> dFfnNorm;
+    KernelBuffer<float32> dQNorm;
+    KernelBuffer<float32> dKNorm;
+    KernelBuffer<float32> dPostAttn;
+    KernelBuffer<float32> dPostFfn;
+    KernelBuffer<float32> dAttnSub;
+    KernelBuffer<float32> dFfnSub;
+    Weight q;
+    Weight k;
+    Weight v;
+    Weight o;
+    Weight gate;
+    Weight up;
+    Weight down;
+    Layer layer;
+
+    /** Q4_K bytes for `rows` by `cols` with small scales, and the matrix they decode to in `into`. */
+    static #int8[] q4k(int64 rows, int64 cols, int64 seed, float64[] into) {
+        int64 bpr = cols / 256L;
+        int64 blocks = rows * bpr;
+        int8[] raw #= heap int8[blocks * 144L];
+        int64 s = seed;
+        int64 i = 0L;
+        while (i < blocks * 144L) {
+            s = (s * 1103515245L + 12345L) % 2147483648L;
+            raw[i] = (int8) ((s >> 16) % 256L);
+            i = i + 1L;
+        }
+        int64 b = 0L;
+        while (b < blocks) {
+            raw[b * 144L + 1L] = (int8) (24 + (int32) (b % 3L));
+            raw[b * 144L + 3L] = (int8) (20 + (int32) (b % 2L));
+            b = b + 1L;
+        }
+        int64 r = 0L;
+        while (r < rows) {
+            int64 c = 0L;
+            while (c < cols) {
+                into[r * cols + c] = BlockGemmRefTest.element(raw, (r * bpr + c / 256L) * 144L, c % 256L);
+                c = c + 1L;
+            }
+            r = r + 1L;
+        }
+        return #raw;
+    }
+
+    /** float16 values for `rows` by `cols`, and the matrix they are in `into`. */
+    static #float16[] halves(int64 rows, int64 cols, int64 salt, float64[] into) {
+        int64 n = rows * cols;
+        float16[] a #= heap float16[n];
+        int64 i = 0L;
+        while (i < n) {
+            a[i] = (float16) (AttnDecodeRowsTest.rnd(i + salt) * 0.1f);
+            into[i] = (float64) (float32) a[i];
+            i = i + 1L;
+        }
+        return #a;
+    }
+
+    static #KernelBuffer<float32> on(float32[] h) {
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) h.count());
+        b.upload(h);
+        return #b;
+    }
+
+    public LayerFixture(int32 group) {
+        this.nH = 2L * (int64) group;
+        this.qd = this.nH * LayerFixture.HD;
+        this.kvd = LayerFixture.NKV * LayerFixture.HD;
+        this.wq #= heap float64[this.qd * LayerFixture.H];
+        this.wk #= heap float64[this.kvd * LayerFixture.H];
+        this.wv #= heap float64[this.kvd * LayerFixture.H];
+        this.wo #= heap float64[LayerFixture.H * this.qd];
+        this.wg #= heap float64[LayerFixture.F * LayerFixture.H];
+        this.wu #= heap float64[LayerFixture.F * LayerFixture.H];
+        this.wd #= heap float64[LayerFixture.H * LayerFixture.F];
+        this.attnNorm #= PatternPrepTest.weights(LayerFixture.H, 11L);
+        this.ffnNorm #= PatternPrepTest.weights(LayerFixture.H, 22L);
+        this.qNorm #= PatternPrepTest.weights(LayerFixture.HD, 33L);
+        this.kNorm #= PatternPrepTest.weights(LayerFixture.HD, 44L);
+        this.postAttn #= PatternPrepTest.weights(LayerFixture.H, 55L);
+        this.postFfn #= PatternPrepTest.weights(LayerFixture.H, 66L);
+        this.attnSub #= PatternPrepTest.weights(this.qd, 77L);
+        this.ffnSub #= PatternPrepTest.weights(LayerFixture.F, 88L);
+        this.dAttnNorm #= LayerFixture.on(this.attnNorm);
+        this.dFfnNorm #= LayerFixture.on(this.ffnNorm);
+        this.dQNorm #= LayerFixture.on(this.qNorm);
+        this.dKNorm #= LayerFixture.on(this.kNorm);
+        this.dPostAttn #= LayerFixture.on(this.postAttn);
+        this.dPostFfn #= LayerFixture.on(this.postFfn);
+        this.dAttnSub #= LayerFixture.on(this.attnSub);
+        this.dFfnSub #= LayerFixture.on(this.ffnSub);
+        this.layer = null;
+    }
+
+    /** The weights as Q4_K blocks loaded for order `O`. */
+    public final void blocks<O>() {
+        this.fq #= LayerFixture.q4k(this.qd, LayerFixture.H, 101L, this.wq);
+        this.fk #= LayerFixture.q4k(this.kvd, LayerFixture.H, 202L, this.wk);
+        this.fv #= LayerFixture.q4k(this.kvd, LayerFixture.H, 303L, this.wv);
+        this.fo #= LayerFixture.q4k(LayerFixture.H, this.qd, 404L, this.wo);
+        this.fg #= LayerFixture.q4k(LayerFixture.F, LayerFixture.H, 505L, this.wg);
+        this.fu #= LayerFixture.q4k(LayerFixture.F, LayerFixture.H, 606L, this.wu);
+        this.fd #= LayerFixture.q4k(LayerFixture.H, LayerFixture.F, 707L, this.wd);
+        this.q #= Weight.blocks<Q4kBlock, O>(this.fq, 0L, this.qd, LayerFixture.H);
+        this.k #= Weight.blocks<Q4kBlock, O>(this.fk, 0L, this.kvd, LayerFixture.H);
+        this.v #= Weight.blocks<Q4kBlock, O>(this.fv, 0L, this.kvd, LayerFixture.H);
+        this.o #= Weight.blocks<Q4kBlock, O>(this.fo, 0L, LayerFixture.H, this.qd);
+        this.gate #= Weight.blocks<Q4kBlock, O>(this.fg, 0L, LayerFixture.F, LayerFixture.H);
+        this.up #= Weight.blocks<Q4kBlock, O>(this.fu, 0L, LayerFixture.F, LayerFixture.H);
+        this.down #= Weight.blocks<Q4kBlock, O>(this.fd, 0L, LayerFixture.H, LayerFixture.F);
+        this.bind();
+    }
+
+    /** The weights as float16 rows. */
+    public final void halves<O>() {
+        this.hq #= LayerFixture.halves(this.qd, LayerFixture.H, 101L, this.wq);
+        this.hk #= LayerFixture.halves(this.kvd, LayerFixture.H, 202L, this.wk);
+        this.hv #= LayerFixture.halves(this.kvd, LayerFixture.H, 303L, this.wv);
+        this.ho #= LayerFixture.halves(LayerFixture.H, this.qd, 404L, this.wo);
+        this.hg #= LayerFixture.halves(LayerFixture.F, LayerFixture.H, 505L, this.wg);
+        this.hu #= LayerFixture.halves(LayerFixture.F, LayerFixture.H, 606L, this.wu);
+        this.hdn #= LayerFixture.halves(LayerFixture.H, LayerFixture.F, 707L, this.wd);
+        this.q #= Weight.halves<O>(this.hq, 0L, this.qd, LayerFixture.H);
+        this.k #= Weight.halves<O>(this.hk, 0L, this.kvd, LayerFixture.H);
+        this.v #= Weight.halves<O>(this.hv, 0L, this.kvd, LayerFixture.H);
+        this.o #= Weight.halves<O>(this.ho, 0L, LayerFixture.H, this.qd);
+        this.gate #= Weight.halves<O>(this.hg, 0L, LayerFixture.F, LayerFixture.H);
+        this.up #= Weight.halves<O>(this.hu, 0L, LayerFixture.F, LayerFixture.H);
+        this.down #= Weight.halves<O>(this.hdn, 0L, LayerFixture.H, LayerFixture.F);
+        this.bind();
+    }
+
+    void bind() {
+        this.layer #= Layer.of(this.dAttnNorm, this.dFfnNorm, this.q, this.k, this.v, this.o, this.gate, this.up, this.down);
+        this.layer.qkNorm(this.dQNorm, this.dKNorm);
+        this.layer.fourNorm(this.dPostAttn, this.dPostFfn);
+        this.layer.subNorm(this.dAttnSub, this.dFfnSub);
+    }
+
+    /** `x[o .. o + n)` RMS-normalized by `w` in place. */
+    static void norm(float64[] x, int64 o, int64 n, float32[] w, float32 eps, int32 form) {
+        float64 ss = 0.0;
+        int64 i = 0L;
+        while (i < n) { ss = ss + x[o + i] * x[o + i]; i = i + 1L; }
+        float64 sc = 1.0 / Math.sqrt(ss / (float64) n + (float64) eps);
+        i = 0L;
+        while (i < n) {
+            float64 wi = (float64) w[i];
+            if (form == Norm.ZERO_CENTERED) { wi = 1.0 + wi; }
+            x[o + i] = x[o + i] * sc * wi;
+            i = i + 1L;
+        }
+    }
+
+    /** `y[yo + r]` = row r of `w` (`rows` by `cols`) times `x[xo ..)`. */
+    static void product(float64[] y, int64 yo, float64[] w, int64 rows, int64 cols, float64[] x, int64 xo) {
+        int64 r = 0L;
+        while (r < rows) {
+            float64 acc = 0.0;
+            int64 c = 0L;
+            while (c < cols) { acc = acc + w[r * cols + c] * x[xo + c]; c = c + 1L; }
+            y[yo + r] = acc;
+            r = r + 1L;
+        }
+    }
+
+    static void rotate(float64[] x, int64 o, int64 hd, float32[] inv, int32 pos) {
+        int64 half = hd / 2L;
+        int64 d = 0L;
+        while (d < half) {
+            float32 ang = (float32) pos * inv[d];
+            float64 c = Math.cos((float64) ang);
+            float64 s = Math.sin((float64) ang);
+            float64 a = x[o + d];
+            float64 b = x[o + d + half];
+            x[o + d] = a * c - b * s;
+            x[o + d + half] = a * s + b * c;
+            d = d + 1L;
+        }
+    }
+
+    static float64 act(int32 glu, float64 g) {
+        if (glu == Glu.SILU) { return g / (1.0 + Math.exp(0.0 - g)); }
+        float64 t = 0.7978845608 * (g + 0.044715 * g * g * g);
+        return 0.5 * g * (2.0 - 2.0 / (Math.exp(2.0 * t) + 1.0));
+    }
+
+    /** The layer `d` on the host over `x` (`at.rows` rows of `H`) in place; the rows' keys and values written to `kc` and `vc` through `tab`. */
+    public void host(Decoder d, float64[] x, float16[] kc, float16[] vc, int32[] tab, At at, float32[] inv) {
+        int64 rows = (int64) at.rows;
+        int64 h = LayerFixture.H;
+        int64 hd = LayerFixture.HD;
+        int64 group = this.nH / LayerFixture.NKV;
+        float64[] qs #= heap float64[rows * this.qd];
+        float64[] xn #= heap float64[h];
+        float64[] kr #= heap float64[this.kvd];
+        float64[] vr #= heap float64[this.kvd];
+        int64 r = 0L;
+        while (r < rows) {
+            int64 i = 0L;
+            while (i < h) { xn[i] = x[r * h + i]; i = i + 1L; }
+            LayerFixture.norm(xn, 0L, h, this.attnNorm, d.eps, d.form);
+            LayerFixture.product(qs, r * this.qd, this.wq, this.qd, h, xn, 0L);
+            LayerFixture.product(kr, 0L, this.wk, this.kvd, h, xn, 0L);
+            LayerFixture.product(vr, 0L, this.wv, this.kvd, h, xn, 0L);
+            int32 pos = at.position((int32) r);
+            int64 hh = 0L;
+            while (hh < this.nH) {
+                if (d.qk) { LayerFixture.norm(qs, r * this.qd + hh * hd, hd, this.qNorm, d.eps, d.form); }
+                LayerFixture.rotate(qs, r * this.qd + hh * hd, hd, inv, pos);
+                hh = hh + 1L;
+            }
+            int64 slot = PatternPrepTest.slot(tab, at.base((int32) r), pos);
+            hh = 0L;
+            while (hh < LayerFixture.NKV) {
+                if (d.qk) { LayerFixture.norm(kr, hh * hd, hd, this.kNorm, d.eps, d.form); }
+                LayerFixture.rotate(kr, hh * hd, hd, inv, pos);
+                hh = hh + 1L;
+            }
+            i = 0L;
+            while (i < this.kvd) {
+                kc[slot * this.kvd + i] = (float16) (float32) kr[i];
+                vc[slot * this.kvd + i] = (float16) (float32) vr[i];
+                i = i + 1L;
+            }
+            r = r + 1L;
+        }
+        float64[] ao #= heap float64[this.qd];
+        float64[] ob #= heap float64[h];
+        float64[] g #= heap float64[LayerFixture.F];
+        float64[] u #= heap float64[LayerFixture.F];
+        float64[] sc #= heap float64[320L];
+        r = 0L;
+        while (r < rows) {
+            int32 pos = at.position((int32) r);
+            int32 base = at.base((int32) r);
+            int64 count = (int64) pos + 1L;
+            int64 t0 = 0L;
+            if (d.window > 0 && count > (int64) d.window) { t0 = count - (int64) d.window; }
+            int64 hh = 0L;
+            while (hh < this.nH) {
+                int64 kvh = hh / group;
+                int64 qo = r * this.qd + hh * hd;
+                float64 big = -1.0e300;
+                int64 t = t0;
+                while (t < count) {
+                    int64 ro = PatternPrepTest.slot(tab, base, (int32) t) * this.kvd + kvh * hd;
+                    float64 s = 0.0;
+                    int64 e = 0L;
+                    while (e < hd) { s = s + qs[qo + e] * (float64) (float32) kc[ro + e]; e = e + 1L; }
+                    s = s * (float64) d.scale;
+                    sc[t] = s;
+                    if (s > big) { big = s; }
+                    t = t + 1L;
+                }
+                float64 den = 0.0;
+                int64 e = 0L;
+                while (e < hd) { ao[hh * hd + e] = 0.0; e = e + 1L; }
+                t = t0;
+                while (t < count) {
+                    int64 ro = PatternPrepTest.slot(tab, base, (int32) t) * this.kvd + kvh * hd;
+                    float64 wt = Math.exp(sc[t] - big);
+                    den = den + wt;
+                    e = 0L;
+                    while (e < hd) { ao[hh * hd + e] = ao[hh * hd + e] + wt * (float64) (float32) vc[ro + e]; e = e + 1L; }
+                    t = t + 1L;
+                }
+                e = 0L;
+                while (e < hd) { ao[hh * hd + e] = ao[hh * hd + e] / den; e = e + 1L; }
+                hh = hh + 1L;
+            }
+            if (d.sub) { LayerFixture.norm(ao, 0L, this.qd, this.attnSub, d.eps, d.form); }
+            LayerFixture.product(ob, 0L, this.wo, h, this.qd, ao, 0L);
+            if (d.four) { LayerFixture.norm(ob, 0L, h, this.postAttn, d.eps, d.form); }
+            int64 i = 0L;
+            while (i < h) { x[r * h + i] = x[r * h + i] + ob[i]; xn[i] = x[r * h + i]; i = i + 1L; }
+            LayerFixture.norm(xn, 0L, h, this.ffnNorm, d.eps, d.form);
+            LayerFixture.product(g, 0L, this.wg, LayerFixture.F, h, xn, 0L);
+            LayerFixture.product(u, 0L, this.wu, LayerFixture.F, h, xn, 0L);
+            i = 0L;
+            while (i < LayerFixture.F) { g[i] = LayerFixture.act(d.glu, g[i]) * u[i]; i = i + 1L; }
+            if (d.sub) { LayerFixture.norm(g, 0L, LayerFixture.F, this.ffnSub, d.eps, d.form); }
+            LayerFixture.product(ob, 0L, this.wd, h, LayerFixture.F, g, 0L);
+            if (d.four) { LayerFixture.norm(ob, 0L, h, this.postFfn, d.eps, d.form); }
+            i = 0L;
+            while (i < h) { x[r * h + i] = x[r * h + i] + ob[i]; i = i + 1L; }
+            r = r + 1L;
+        }
+    }
+}

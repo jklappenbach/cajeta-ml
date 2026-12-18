@@ -1,0 +1,55 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.KernelBuffer;
+
+/** One decoder layer's weights, borrowed: the norms as float32 and the seven projections (kernel-patterns spec 15.3.13). */
+public final class Layer {
+    public KernelBuffer<float32> attnNorm;
+    public KernelBuffer<float32> ffnNorm;
+    public KernelBuffer<float32> qNorm;
+    public KernelBuffer<float32> kNorm;
+    public KernelBuffer<float32> postAttnNorm;
+    public KernelBuffer<float32> postFfnNorm;
+    public KernelBuffer<float32> attnSubNorm;
+    public KernelBuffer<float32> ffnSubNorm;
+    public Weight q;
+    public Weight k;
+    public Weight v;
+    public Weight o;
+    public Weight gate;
+    public Weight up;
+    public Weight down;
+
+    public Layer(^KernelBuffer<float32> attnNorm, ^KernelBuffer<float32> ffnNorm, ^Weight q, ^Weight k, ^Weight v, ^Weight o,
+            ^Weight gate, ^Weight up, ^Weight down) {
+        this.attnNorm = attnNorm;
+        this.ffnNorm = ffnNorm;
+        this.q = q;
+        this.k = k;
+        this.v = v;
+        this.o = o;
+        this.gate = gate;
+        this.up = up;
+        this.down = down;
+        this.qNorm = null;
+        this.kNorm = null;
+        this.postAttnNorm = null;
+        this.postFfnNorm = null;
+        this.attnSubNorm = null;
+        this.ffnSubNorm = null;
+    }
+
+    public static #Layer of(^KernelBuffer<float32> attnNorm, ^KernelBuffer<float32> ffnNorm, ^Weight q, ^Weight k, ^Weight v,
+            ^Weight o, ^Weight gate, ^Weight up, ^Weight down) {
+        return heap Layer(attnNorm, ffnNorm, q, k, v, o, gate, up, down);
+    }
+
+    /** The per-head query and key norm weights, `headSize` each. */
+    public void qkNorm(^KernelBuffer<float32> qn, ^KernelBuffer<float32> kn) { this.qNorm = qn; this.kNorm = kn; }
+
+    /** The norms after attention and after the feed-forward, `hidden` each. */
+    public void fourNorm(^KernelBuffer<float32> postAttn, ^KernelBuffer<float32> postFfn) { this.postAttnNorm = postAttn; this.postFfnNorm = postFfn; }
+
+    /** The norms before the output projection (`nH * headSize`) and the down projection (`ffn`). */
+    public void subNorm(^KernelBuffer<float32> attnSub, ^KernelBuffer<float32> ffnSub) { this.attnSubNorm = attnSub; this.ffnSubNorm = ffnSub; }
+}

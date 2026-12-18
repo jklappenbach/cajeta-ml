@@ -1,0 +1,79 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.pattern.piece.AddMul;
+
+/** A projection's weight, `rows` outputs by `cols` inputs, loaded for the route its order contract takes (kernel-patterns spec 15.3.13). */
+public final class Weight {
+    public int64 rows;
+    public int64 cols;
+    public int32 order;
+    ContractPlan<int8, int8> packed;
+    ContractPlan<int8, float32> wide;
+    ContractPlan<float16, float32> half;
+    KernelBuffer<int8> bytes;
+    KernelBuffer<float16> halves;
+
+    public Weight(int64 rows, int64 cols, int32 order) {
+        this.rows = rows;
+        this.cols = cols;
+        this.order = order;
+        this.packed = null;
+        this.wide = null;
+        this.half = null;
+        this.bytes = null;
+        this.halves = null;
+    }
+
+    /** Blocks of format `P` at `file[off ..)`: under `Free` the format's drivers over q8_K activations, else decode on read over float32 activations. */
+    public static #Weight blocks<P, O>(int8[] file, int64 off, int64 rows, int64 cols) {
+        Weight w #= heap Weight(rows, cols, O.kind());
+        if (O.kind() == 2) {
+            Contract<Blocks<P>, Q8k, AddMul, Free, int8, int8> c = heap Contract<Blocks<P>, Q8k, AddMul, Free, int8, int8>();
+            w.packed #= c.prepare();
+            w.bytes #= w.packed.load(file, off, rows, cols);
+        } else {
+            Contract<Blocks<P>, Rows, AddMul, Exact, int8, float32> c = heap Contract<Blocks<P>, Rows, AddMul, Exact, int8, float32>();
+            w.wide #= c.prepare();
+            w.bytes #= w.wide.load(file, off, rows, cols);
+        }
+        return #w;
+    }
+
+    /** float16 rows at `file[off ..)`, the products in float32 over float32 activations. */
+    public static #Weight halves<O>(float16[] file, int64 off, int64 rows, int64 cols) {
+        Weight w #= heap Weight(rows, cols, O.kind());
+        Contract<Rows, Rows, AddMul, Exact, float16, float32> c = heap Contract<Rows, Rows, AddMul, Exact, float16, float32>();
+        w.half #= c.prepare();
+        w.halves #= w.half.load(file, off, rows, cols);
+        return #w;
+    }
+
+    /** Whether the route reads q8_K-packed activations. */
+    public boolean packs() { return this.packed != null; }
+
+    /** The rows of activations and outputs a run of `tokens` needs. */
+    public int64 tokensFor(int64 tokens) {
+        if (this.packed != null) { return this.packed.tokensFor(tokens); }
+        return tokens;
+    }
+
+    /** Whether the route is the exact form. */
+    public boolean definition() { return this.packed == null; }
+
+    /** The kernel the last run took. */
+    public #String kernel() {
+        if (this.packed != null) { return this.packed.kernel(); }
+        if (this.wide != null) { return this.wide.kernel(); }
+        return this.half.kernel();
+    }
+
+    /** `y[t * rows + r]` for `tokens` rows: from `xq` (q8_K) when the route packs, else from `x`. */
+    public void run(KernelStream s, KernelBuffer<float32> y, KernelBuffer<float32> x, KernelBuffer<int8> xq, int64 tokens) {
+        if (this.packed != null) { this.packed.run(s, y, this.bytes, xq, tokens, this.rows, this.cols); return; }
+        if (this.wide != null) { this.wide.run(s, y, this.bytes, x, tokens, this.rows, this.cols); return; }
+        this.half.run(s, y, this.halves, x, tokens, this.rows, this.cols);
+    }
+}
