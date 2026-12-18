@@ -1,0 +1,638 @@
+package dev.cajeta.ml.kernels.gemm;
+
+import cajeta.lang.Cajeta;
+import cajeta.xpu.Group;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Vector;
+import cajeta.xpu.Wave;
+
+/** llm's Q6_K decode mat-vecs on the split layout {@link BlockGemm} keeps Q6_K in on a GPU (row prefix of word-aligned scales, 208-byte blocks), plain and prefetching (kernel-patterns 9g.2.4). */
+public final class Q6SplitGemv {
+    public Q6SplitGemv() { return; }
+
+    /** A half's bits as float32 without a branch, as llm's `GgufFile.halfBitsToF32Branchless`. */
+    @Device
+    static float32 halfBits(int32 h) {
+        int32 sgn = (h >> 15) << 31;
+        int32 exp = (h >> 10) & 31;
+        int32 man = h & 1023;
+        int32 norm = sgn | ((exp + 112) << 23) | (man << 13);
+        int32 inf = sgn | (255 << 23) | (man << 13);
+        int32 sub = Cajeta.f32ToBits((float32) man * 5.9604644775390625e-8f) | sgn;
+        int32 m0 = (exp - 1) >> 31;
+        int32 m31 = (30 - exp) >> 31;
+        int32 mn = (m0 | m31) ^ (0 - 1);
+        return Cajeta.bitsToF32((norm & mn) | (inf & m31) | (sub & m0));
+    }
+
+    @Device
+    static float32 scaleAt(KernelBuffer<int8> scales, int64 idx) {
+        int64 so = idx * 2L;
+        Vector<int8,4> dh = scales.vload<4>(so - (so & 3L));
+        int32 w = ((int32) dh[0] & 255) | (((int32) dh[1] & 255) << 8)
+            | (((int32) dh[2] & 255) << 16) | (((int32) dh[3] & 255) << 24);
+        int32 sh = (int32) (so & 2L) * 8;
+        return Q6SplitGemv.halfBits((w >> sh) & 65535);
+    }
+
+    @Kernel(targets = {"gpu"})
+    @Occupancy(maxThreads = 256)
+    public static void q6Split(KernelBuffer<float32> y,
+            KernelBuffer<int8> packed, KernelBuffer<int8> xp,
+            uint32 rows, int64 blocksPerRow, int64 yOff, uint32 accum) {
+        uint32 wv = (uint32) Group.width();
+        uint32 lane = KernelThread.x() % wv;
+        uint32 wave = KernelThread.globalIdX() / wv;
+        uint32 lpr = 4 * (uint32) blocksPerRow;
+        uint32 rpw = 1;
+        uint32 rl = lane;
+        uint32 sub = 0;
+        uint32 R = 4;
+        if (lpr < wv) { rpw = wv / lpr; sub = lane / lpr; rl = lane - sub * lpr; R = 1; }
+        uint32 row0 = wave * R * rpw + sub;
+        uint32 prefix = (uint32) (((blocksPerRow * 2L + 3L) / 4L) * 4L);
+        uint32 rowBytes = prefix + (uint32) blocksPerRow * 208;
+        uint32 bpr = (uint32) blocksPerRow;
+        float32 acc0 = 0.0f;
+        float32 acc1 = 0.0f;
+        float32 acc2 = 0.0f;
+        float32 acc3 = 0.0f;
+        if (sub < rpw && row0 < rows) {
+            uint32 last = rows - 1;
+            uint32 r1 = row0 + 1; if (r1 > last) { r1 = last; }
+            uint32 r2 = row0 + 2; if (r2 > last) { r2 = last; }
+            uint32 r3 = row0 + 3; if (r3 > last) { r3 = last; }
+            float32 w1 = 0.0f; if (R > 1 && row0 + 1 < rows) { w1 = 1.0f; }
+            float32 w2 = 0.0f; if (R > 1 && row0 + 2 < rows) { w2 = 1.0f; }
+            float32 w3 = 0.0f; if (R > 1 && row0 + 3 < rows) { w3 = 1.0f; }
+            uint32 rb0 = row0 * rowBytes;
+            uint32 rb1 = r1 * rowBytes;
+            uint32 rb2 = r2 * rowBytes;
+            uint32 rb3 = r3 * rowBytes;
+            int32 m = (int32) (rl % 4);
+            int32 g = m / 2;
+            int32 a = m - g * 2;
+            uint32 b = rl / 4;
+            Vector<int32,4> z4 = heap Vector<int32,4>(0, 0, 0, 0);
+            while (b < bpr) {
+                uint32 xb = b * 320;
+                uint32 xa0 = xb + (uint32) (16 * (8 * g + a));
+                Vector<int8,4> dvs = xp.vload<4>((int64) xb + 288L);
+                Vector<int8,16> a_0 = xp.vload<16>((int64) xa0);
+                Vector<int8,16> a_1 = xp.vload<16>((int64) xa0 + 32L);
+                Vector<int8,16> a_2 = xp.vload<16>((int64) xa0 + 64L);
+                Vector<int8,16> a_3 = xp.vload<16>((int64) xa0 + 96L);
+                uint32 ro0 = rb0 + prefix + b * 208;
+                uint32 rqa0 = ro0 + (uint32) (64 * g + 16 * a);
+                uint32 rqh0 = ro0 + (uint32) (32 * g + 16 * a);
+                uint32 rsc0 = ro0 + (uint32) (8 * g);
+                Vector<int8,16> qlA0 = packed.vload<16>((int64) rqa0);
+                Vector<int8,16> qlB0 = packed.vload<16>((int64) rqa0 + 32L);
+                Vector<int8,16> qh0 = packed.vload<16>((int64) rqh0 + 128L);
+                Vector<int8,8> scv0 = packed.vload<8>((int64) rsc0 + 192L);
+                float32 dsc0 = Q6SplitGemv.scaleAt(packed,
+                    (int64) rb0 / 2L + (int64) b);
+                uint32 ro1 = rb1 + prefix + b * 208;
+                uint32 rqa1 = ro1 + (uint32) (64 * g + 16 * a);
+                uint32 rqh1 = ro1 + (uint32) (32 * g + 16 * a);
+                uint32 rsc1 = ro1 + (uint32) (8 * g);
+                Vector<int8,16> qlA1 = packed.vload<16>((int64) rqa1);
+                Vector<int8,16> qlB1 = packed.vload<16>((int64) rqa1 + 32L);
+                Vector<int8,16> qh1 = packed.vload<16>((int64) rqh1 + 128L);
+                Vector<int8,8> scv1 = packed.vload<8>((int64) rsc1 + 192L);
+                float32 dsc1 = Q6SplitGemv.scaleAt(packed,
+                    (int64) rb1 / 2L + (int64) b);
+                uint32 ro2 = rb2 + prefix + b * 208;
+                uint32 rqa2 = ro2 + (uint32) (64 * g + 16 * a);
+                uint32 rqh2 = ro2 + (uint32) (32 * g + 16 * a);
+                uint32 rsc2 = ro2 + (uint32) (8 * g);
+                Vector<int8,16> qlA2 = packed.vload<16>((int64) rqa2);
+                Vector<int8,16> qlB2 = packed.vload<16>((int64) rqa2 + 32L);
+                Vector<int8,16> qh2 = packed.vload<16>((int64) rqh2 + 128L);
+                Vector<int8,8> scv2 = packed.vload<8>((int64) rsc2 + 192L);
+                float32 dsc2 = Q6SplitGemv.scaleAt(packed,
+                    (int64) rb2 / 2L + (int64) b);
+                uint32 ro3 = rb3 + prefix + b * 208;
+                uint32 rqa3 = ro3 + (uint32) (64 * g + 16 * a);
+                uint32 rqh3 = ro3 + (uint32) (32 * g + 16 * a);
+                uint32 rsc3 = ro3 + (uint32) (8 * g);
+                Vector<int8,16> qlA3 = packed.vload<16>((int64) rqa3);
+                Vector<int8,16> qlB3 = packed.vload<16>((int64) rqa3 + 32L);
+                Vector<int8,16> qh3 = packed.vload<16>((int64) rqh3 + 128L);
+                Vector<int8,8> scv3 = packed.vload<8>((int64) rsc3 + 192L);
+                float32 dsc3 = Q6SplitGemv.scaleAt(packed,
+                    (int64) rb3 / 2L + (int64) b);
+                float32 xs = Cajeta.bitsToF32(((int32) dvs[0] & 255)
+                    | (((int32) dvs[1] & 255) << 8)
+                    | (((int32) dvs[2] & 255) << 16)
+                    | (((int32) dvs[3] & 255) << 24));
+                Vector<uint8,16> one = (a_0 ^ a_0).asUnsigned() | 1;
+                Vector<int32,4> sv_0 = one.dotAccum(a_0, z4);
+                Vector<int32,4> sv_1 = one.dotAccum(a_1, z4);
+                Vector<int32,4> sv_2 = one.dotAccum(a_2, z4);
+                Vector<int32,4> sv_3 = one.dotAccum(a_3, z4);
+                int32 as_0 = sv_0[0] + sv_0[1] + sv_0[2] + sv_0[3];
+                int32 as_1 = sv_1[0] + sv_1[1] + sv_1[2] + sv_1[3];
+                int32 as_2 = sv_2[0] + sv_2[1] + sv_2[2] + sv_2[3];
+                int32 as_3 = sv_3[0] + sv_3[1] + sv_3[2] + sv_3[3];
+                float32 d0 = dsc0 * xs;
+                int32 s0_0 = (int32) scv0[0];
+                int32 s1_0 = (int32) scv0[2];
+                int32 s2_0 = (int32) scv0[4];
+                int32 s3_0 = (int32) scv0[6];
+                if (a != 0) {
+                    s0_0 = (int32) scv0[1];
+                    s1_0 = (int32) scv0[3];
+                    s2_0 = (int32) scv0[5];
+                    s3_0 = (int32) scv0[7];
+                }
+                Vector<int32,4> wA0 = qlA0.asWords();
+                Vector<int32,4> wB0 = qlB0.asWords();
+                Vector<int32,4> wH0 = qh0.asWords();
+                Vector<uint8,16> q0_0 = ((wA0 & 252645135) | ((wH0 << 4) & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q1_0 = ((wB0 & 252645135) | ((wH0 << 2) & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q2_0 = (((wA0 >> 4) & 252645135) | (wH0 & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q3_0 = (((wB0 >> 4) & 252645135) | ((wH0 >> 2) & 808464432)).asBytes().asUnsigned();
+                Vector<int32,4> dv0_0 = q0_0.dotAccum(a_0, z4);
+                Vector<int32,4> dv1_0 = q1_0.dotAccum(a_1, z4);
+                Vector<int32,4> dv2_0 = q2_0.dotAccum(a_2, z4);
+                Vector<int32,4> dv3_0 = q3_0.dotAccum(a_3, z4);
+                int32 t0_0 = dv0_0[0] + dv0_0[1] + dv0_0[2] + dv0_0[3] - 32 * as_0;
+                int32 t1_0 = dv1_0[0] + dv1_0[1] + dv1_0[2] + dv1_0[3] - 32 * as_1;
+                int32 t2_0 = dv2_0[0] + dv2_0[1] + dv2_0[2] + dv2_0[3] - 32 * as_2;
+                int32 t3_0 = dv3_0[0] + dv3_0[1] + dv3_0[2] + dv3_0[3] - 32 * as_3;
+                acc0 = acc0 + d0 * (float32) (s0_0 * t0_0);
+                acc0 = acc0 + d0 * (float32) (s1_0 * t1_0);
+                acc0 = acc0 + d0 * (float32) (s2_0 * t2_0);
+                acc0 = acc0 + d0 * (float32) (s3_0 * t3_0);
+                float32 d1 = dsc1 * xs;
+                int32 s0_1 = (int32) scv1[0];
+                int32 s1_1 = (int32) scv1[2];
+                int32 s2_1 = (int32) scv1[4];
+                int32 s3_1 = (int32) scv1[6];
+                if (a != 0) {
+                    s0_1 = (int32) scv1[1];
+                    s1_1 = (int32) scv1[3];
+                    s2_1 = (int32) scv1[5];
+                    s3_1 = (int32) scv1[7];
+                }
+                Vector<int32,4> wA1 = qlA1.asWords();
+                Vector<int32,4> wB1 = qlB1.asWords();
+                Vector<int32,4> wH1 = qh1.asWords();
+                Vector<uint8,16> q0_1 = ((wA1 & 252645135) | ((wH1 << 4) & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q1_1 = ((wB1 & 252645135) | ((wH1 << 2) & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q2_1 = (((wA1 >> 4) & 252645135) | (wH1 & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q3_1 = (((wB1 >> 4) & 252645135) | ((wH1 >> 2) & 808464432)).asBytes().asUnsigned();
+                Vector<int32,4> dv0_1 = q0_1.dotAccum(a_0, z4);
+                Vector<int32,4> dv1_1 = q1_1.dotAccum(a_1, z4);
+                Vector<int32,4> dv2_1 = q2_1.dotAccum(a_2, z4);
+                Vector<int32,4> dv3_1 = q3_1.dotAccum(a_3, z4);
+                int32 t0_1 = dv0_1[0] + dv0_1[1] + dv0_1[2] + dv0_1[3] - 32 * as_0;
+                int32 t1_1 = dv1_1[0] + dv1_1[1] + dv1_1[2] + dv1_1[3] - 32 * as_1;
+                int32 t2_1 = dv2_1[0] + dv2_1[1] + dv2_1[2] + dv2_1[3] - 32 * as_2;
+                int32 t3_1 = dv3_1[0] + dv3_1[1] + dv3_1[2] + dv3_1[3] - 32 * as_3;
+                acc1 = acc1 + d1 * (float32) (s0_1 * t0_1);
+                acc1 = acc1 + d1 * (float32) (s1_1 * t1_1);
+                acc1 = acc1 + d1 * (float32) (s2_1 * t2_1);
+                acc1 = acc1 + d1 * (float32) (s3_1 * t3_1);
+                float32 d2 = dsc2 * xs;
+                int32 s0_2 = (int32) scv2[0];
+                int32 s1_2 = (int32) scv2[2];
+                int32 s2_2 = (int32) scv2[4];
+                int32 s3_2 = (int32) scv2[6];
+                if (a != 0) {
+                    s0_2 = (int32) scv2[1];
+                    s1_2 = (int32) scv2[3];
+                    s2_2 = (int32) scv2[5];
+                    s3_2 = (int32) scv2[7];
+                }
+                Vector<int32,4> wA2 = qlA2.asWords();
+                Vector<int32,4> wB2 = qlB2.asWords();
+                Vector<int32,4> wH2 = qh2.asWords();
+                Vector<uint8,16> q0_2 = ((wA2 & 252645135) | ((wH2 << 4) & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q1_2 = ((wB2 & 252645135) | ((wH2 << 2) & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q2_2 = (((wA2 >> 4) & 252645135) | (wH2 & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q3_2 = (((wB2 >> 4) & 252645135) | ((wH2 >> 2) & 808464432)).asBytes().asUnsigned();
+                Vector<int32,4> dv0_2 = q0_2.dotAccum(a_0, z4);
+                Vector<int32,4> dv1_2 = q1_2.dotAccum(a_1, z4);
+                Vector<int32,4> dv2_2 = q2_2.dotAccum(a_2, z4);
+                Vector<int32,4> dv3_2 = q3_2.dotAccum(a_3, z4);
+                int32 t0_2 = dv0_2[0] + dv0_2[1] + dv0_2[2] + dv0_2[3] - 32 * as_0;
+                int32 t1_2 = dv1_2[0] + dv1_2[1] + dv1_2[2] + dv1_2[3] - 32 * as_1;
+                int32 t2_2 = dv2_2[0] + dv2_2[1] + dv2_2[2] + dv2_2[3] - 32 * as_2;
+                int32 t3_2 = dv3_2[0] + dv3_2[1] + dv3_2[2] + dv3_2[3] - 32 * as_3;
+                acc2 = acc2 + d2 * (float32) (s0_2 * t0_2);
+                acc2 = acc2 + d2 * (float32) (s1_2 * t1_2);
+                acc2 = acc2 + d2 * (float32) (s2_2 * t2_2);
+                acc2 = acc2 + d2 * (float32) (s3_2 * t3_2);
+                float32 d3 = dsc3 * xs;
+                int32 s0_3 = (int32) scv3[0];
+                int32 s1_3 = (int32) scv3[2];
+                int32 s2_3 = (int32) scv3[4];
+                int32 s3_3 = (int32) scv3[6];
+                if (a != 0) {
+                    s0_3 = (int32) scv3[1];
+                    s1_3 = (int32) scv3[3];
+                    s2_3 = (int32) scv3[5];
+                    s3_3 = (int32) scv3[7];
+                }
+                Vector<int32,4> wA3 = qlA3.asWords();
+                Vector<int32,4> wB3 = qlB3.asWords();
+                Vector<int32,4> wH3 = qh3.asWords();
+                Vector<uint8,16> q0_3 = ((wA3 & 252645135) | ((wH3 << 4) & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q1_3 = ((wB3 & 252645135) | ((wH3 << 2) & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q2_3 = (((wA3 >> 4) & 252645135) | (wH3 & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q3_3 = (((wB3 >> 4) & 252645135) | ((wH3 >> 2) & 808464432)).asBytes().asUnsigned();
+                Vector<int32,4> dv0_3 = q0_3.dotAccum(a_0, z4);
+                Vector<int32,4> dv1_3 = q1_3.dotAccum(a_1, z4);
+                Vector<int32,4> dv2_3 = q2_3.dotAccum(a_2, z4);
+                Vector<int32,4> dv3_3 = q3_3.dotAccum(a_3, z4);
+                int32 t0_3 = dv0_3[0] + dv0_3[1] + dv0_3[2] + dv0_3[3] - 32 * as_0;
+                int32 t1_3 = dv1_3[0] + dv1_3[1] + dv1_3[2] + dv1_3[3] - 32 * as_1;
+                int32 t2_3 = dv2_3[0] + dv2_3[1] + dv2_3[2] + dv2_3[3] - 32 * as_2;
+                int32 t3_3 = dv3_3[0] + dv3_3[1] + dv3_3[2] + dv3_3[3] - 32 * as_3;
+                acc3 = acc3 + d3 * (float32) (s0_3 * t0_3);
+                acc3 = acc3 + d3 * (float32) (s1_3 * t1_3);
+                acc3 = acc3 + d3 * (float32) (s2_3 * t2_3);
+                acc3 = acc3 + d3 * (float32) (s3_3 * t3_3);
+                b = b + wv / 4;
+            }
+            acc1 = acc1 * w1;
+            acc2 = acc2 * w2;
+            acc3 = acc3 * w3;
+        }
+        if (R > 1) {
+            float32 t0 = Wave.reduceSumF32(acc0);
+            float32 t1 = Wave.reduceSumF32(acc1);
+            float32 t2 = Wave.reduceSumF32(acc2);
+            float32 t3 = Wave.reduceSumF32(acc3);
+            if (lane == 0) {
+                int64 o = yOff + (int64) row0;
+                if (accum != 0) {
+                    if (row0 < rows) { y[o] = y[o] + t0; }
+                    if (row0 + 1 < rows) { y[o + 1L] = y[o + 1L] + t1; }
+                    if (row0 + 2 < rows) { y[o + 2L] = y[o + 2L] + t2; }
+                    if (row0 + 3 < rows) { y[o + 3L] = y[o + 3L] + t3; }
+                } else {
+                    if (row0 < rows) { y[o] = t0; }
+                    if (row0 + 1 < rows) { y[o + 1L] = t1; }
+                    if (row0 + 2 < rows) { y[o + 2L] = t2; }
+                    if (row0 + 3 < rows) { y[o + 3L] = t3; }
+                }
+            }
+        } else {
+            uint32 r = 0;
+            while (r < rpw) {
+                float32 part = 0.0f;
+                if (sub == r) { part = acc0; }
+                float32 tot = Wave.reduceSumF32(part);
+                if (lane == 0 && wave * rpw + r < rows) {
+                    if (accum != 0) {
+                        y[yOff + (int64) (wave * rpw + r)] =
+                            y[yOff + (int64) (wave * rpw + r)] + tot;
+                    } else {
+                        y[yOff + (int64) (wave * rpw + r)] = tot;
+                    }
+                }
+                r = r + 1;
+            }
+        }
+    }
+
+    @Kernel(targets = {"gpu"})
+    @Occupancy(maxThreads = 256)
+    public static void q6SplitPf(KernelBuffer<float32> y,
+            KernelBuffer<int8> packed, KernelBuffer<int8> xp,
+            uint32 rows, int64 blocksPerRow, int64 yOff, uint32 accum) {
+        uint32 wv = (uint32) Group.width();
+        uint32 lane = KernelThread.x() % wv;
+        uint32 wave = KernelThread.globalIdX() / wv;
+        uint32 lpr = 4 * (uint32) blocksPerRow;
+        uint32 rpw = 1;
+        uint32 rl = lane;
+        uint32 sub = 0;
+        uint32 R = 4;
+        if (lpr < wv) { rpw = wv / lpr; sub = lane / lpr; rl = lane - sub * lpr; R = 1; }
+        uint32 row0 = wave * R * rpw + sub;
+        uint32 prefix = (uint32) (((blocksPerRow * 2L + 3L) / 4L) * 4L);
+        uint32 rowBytes = prefix + (uint32) blocksPerRow * 208;
+        uint32 bpr = (uint32) blocksPerRow;
+        float32 acc0 = 0.0f;
+        float32 acc1 = 0.0f;
+        float32 acc2 = 0.0f;
+        float32 acc3 = 0.0f;
+        if (sub < rpw && row0 < rows) {
+            uint32 last = rows - 1;
+            uint32 r1 = row0 + 1; if (r1 > last) { r1 = last; }
+            uint32 r2 = row0 + 2; if (r2 > last) { r2 = last; }
+            uint32 r3 = row0 + 3; if (r3 > last) { r3 = last; }
+            float32 w1 = 0.0f; if (R > 1 && row0 + 1 < rows) { w1 = 1.0f; }
+            float32 w2 = 0.0f; if (R > 1 && row0 + 2 < rows) { w2 = 1.0f; }
+            float32 w3 = 0.0f; if (R > 1 && row0 + 3 < rows) { w3 = 1.0f; }
+            uint32 rb0 = row0 * rowBytes;
+            uint32 rb1 = r1 * rowBytes;
+            uint32 rb2 = r2 * rowBytes;
+            uint32 rb3 = r3 * rowBytes;
+            int32 m = (int32) (rl % 4);
+            int32 g = m / 2;
+            int32 a = m - g * 2;
+            uint32 b = rl / 4;
+            Vector<int32,4> z4 = heap Vector<int32,4>(0, 0, 0, 0);
+            uint32 stepB = wv / 4;
+            Vector<int8,4> ndvs = xp.vload<4>((int64) (b * 320) + 288L);
+            Vector<int8,16> na_0 = xp.vload<16>((int64) (b * 320 + (uint32) (16 * (8 * g + a))));
+            Vector<int8,16> na_1 = xp.vload<16>((int64) (b * 320 + (uint32) (16 * (8 * g + a))) + 32L);
+            Vector<int8,16> na_2 = xp.vload<16>((int64) (b * 320 + (uint32) (16 * (8 * g + a))) + 64L);
+            Vector<int8,16> na_3 = xp.vload<16>((int64) (b * 320 + (uint32) (16 * (8 * g + a))) + 96L);
+            Vector<int8,16> nqlA0 = packed.vload<16>((int64) (rb0 + prefix + b * 208 + (uint32) (64 * g + 16 * a)));
+            Vector<int8,16> nqlB0 = packed.vload<16>((int64) (rb0 + prefix + b * 208 + (uint32) (64 * g + 16 * a)) + 32L);
+            Vector<int8,16> nqh0 = packed.vload<16>((int64) (rb0 + prefix + b * 208 + (uint32) (32 * g + 16 * a)) + 128L);
+            Vector<int8,8> nscv0 = packed.vload<8>((int64) (rb0 + prefix + b * 208 + (uint32) (8 * g)) + 192L);
+            Vector<int8,4> ndh0 = packed.vload<4>(((int64) (rb0 + 2 * b)) & (0L - 4L));
+            Vector<int8,16> nqlA1 = packed.vload<16>((int64) (rb1 + prefix + b * 208 + (uint32) (64 * g + 16 * a)));
+            Vector<int8,16> nqlB1 = packed.vload<16>((int64) (rb1 + prefix + b * 208 + (uint32) (64 * g + 16 * a)) + 32L);
+            Vector<int8,16> nqh1 = packed.vload<16>((int64) (rb1 + prefix + b * 208 + (uint32) (32 * g + 16 * a)) + 128L);
+            Vector<int8,8> nscv1 = packed.vload<8>((int64) (rb1 + prefix + b * 208 + (uint32) (8 * g)) + 192L);
+            Vector<int8,4> ndh1 = packed.vload<4>(((int64) (rb1 + 2 * b)) & (0L - 4L));
+            Vector<int8,16> nqlA2 = packed.vload<16>((int64) (rb2 + prefix + b * 208 + (uint32) (64 * g + 16 * a)));
+            Vector<int8,16> nqlB2 = packed.vload<16>((int64) (rb2 + prefix + b * 208 + (uint32) (64 * g + 16 * a)) + 32L);
+            Vector<int8,16> nqh2 = packed.vload<16>((int64) (rb2 + prefix + b * 208 + (uint32) (32 * g + 16 * a)) + 128L);
+            Vector<int8,8> nscv2 = packed.vload<8>((int64) (rb2 + prefix + b * 208 + (uint32) (8 * g)) + 192L);
+            Vector<int8,4> ndh2 = packed.vload<4>(((int64) (rb2 + 2 * b)) & (0L - 4L));
+            Vector<int8,16> nqlA3 = packed.vload<16>((int64) (rb3 + prefix + b * 208 + (uint32) (64 * g + 16 * a)));
+            Vector<int8,16> nqlB3 = packed.vload<16>((int64) (rb3 + prefix + b * 208 + (uint32) (64 * g + 16 * a)) + 32L);
+            Vector<int8,16> nqh3 = packed.vload<16>((int64) (rb3 + prefix + b * 208 + (uint32) (32 * g + 16 * a)) + 128L);
+            Vector<int8,8> nscv3 = packed.vload<8>((int64) (rb3 + prefix + b * 208 + (uint32) (8 * g)) + 192L);
+            Vector<int8,4> ndh3 = packed.vload<4>(((int64) (rb3 + 2 * b)) & (0L - 4L));
+            while (b < bpr) {
+                Vector<int8,4> dvs = ndvs;
+                Vector<int8,16> a_0 = na_0;
+                Vector<int8,16> a_1 = na_1;
+                Vector<int8,16> a_2 = na_2;
+                Vector<int8,16> a_3 = na_3;
+                Vector<int8,16> qlA0 = nqlA0;
+                Vector<int8,16> qlB0 = nqlB0;
+                Vector<int8,16> qh0 = nqh0;
+                Vector<int8,8> scv0 = nscv0;
+                Vector<int8,4> dh0 = ndh0;
+                Vector<int8,16> qlA1 = nqlA1;
+                Vector<int8,16> qlB1 = nqlB1;
+                Vector<int8,16> qh1 = nqh1;
+                Vector<int8,8> scv1 = nscv1;
+                Vector<int8,4> dh1 = ndh1;
+                Vector<int8,16> qlA2 = nqlA2;
+                Vector<int8,16> qlB2 = nqlB2;
+                Vector<int8,16> qh2 = nqh2;
+                Vector<int8,8> scv2 = nscv2;
+                Vector<int8,4> dh2 = ndh2;
+                Vector<int8,16> qlA3 = nqlA3;
+                Vector<int8,16> qlB3 = nqlB3;
+                Vector<int8,16> qh3 = nqh3;
+                Vector<int8,8> scv3 = nscv3;
+                Vector<int8,4> dh3 = ndh3;
+                uint32 bn = b + stepB;
+                int32 inr = (((int32) bn - (int32) bpr) >> 31) & 1;
+                uint32 bl = b + (uint32) (inr * (int32) stepB);
+                ndvs = xp.vload<4>((int64) (bl * 320) + 288L);
+                na_0 = xp.vload<16>((int64) (bl * 320 + (uint32) (16 * (8 * g + a))));
+                na_1 = xp.vload<16>((int64) (bl * 320 + (uint32) (16 * (8 * g + a))) + 32L);
+                na_2 = xp.vload<16>((int64) (bl * 320 + (uint32) (16 * (8 * g + a))) + 64L);
+                na_3 = xp.vload<16>((int64) (bl * 320 + (uint32) (16 * (8 * g + a))) + 96L);
+                nqlA0 = packed.vload<16>((int64) (rb0 + prefix + bl * 208 + (uint32) (64 * g + 16 * a)));
+                nqlB0 = packed.vload<16>((int64) (rb0 + prefix + bl * 208 + (uint32) (64 * g + 16 * a)) + 32L);
+                nqh0 = packed.vload<16>((int64) (rb0 + prefix + bl * 208 + (uint32) (32 * g + 16 * a)) + 128L);
+                nscv0 = packed.vload<8>((int64) (rb0 + prefix + bl * 208 + (uint32) (8 * g)) + 192L);
+                ndh0 = packed.vload<4>(((int64) (rb0 + 2 * bl)) & (0L - 4L));
+                nqlA1 = packed.vload<16>((int64) (rb1 + prefix + bl * 208 + (uint32) (64 * g + 16 * a)));
+                nqlB1 = packed.vload<16>((int64) (rb1 + prefix + bl * 208 + (uint32) (64 * g + 16 * a)) + 32L);
+                nqh1 = packed.vload<16>((int64) (rb1 + prefix + bl * 208 + (uint32) (32 * g + 16 * a)) + 128L);
+                nscv1 = packed.vload<8>((int64) (rb1 + prefix + bl * 208 + (uint32) (8 * g)) + 192L);
+                ndh1 = packed.vload<4>(((int64) (rb1 + 2 * bl)) & (0L - 4L));
+                nqlA2 = packed.vload<16>((int64) (rb2 + prefix + bl * 208 + (uint32) (64 * g + 16 * a)));
+                nqlB2 = packed.vload<16>((int64) (rb2 + prefix + bl * 208 + (uint32) (64 * g + 16 * a)) + 32L);
+                nqh2 = packed.vload<16>((int64) (rb2 + prefix + bl * 208 + (uint32) (32 * g + 16 * a)) + 128L);
+                nscv2 = packed.vload<8>((int64) (rb2 + prefix + bl * 208 + (uint32) (8 * g)) + 192L);
+                ndh2 = packed.vload<4>(((int64) (rb2 + 2 * bl)) & (0L - 4L));
+                nqlA3 = packed.vload<16>((int64) (rb3 + prefix + bl * 208 + (uint32) (64 * g + 16 * a)));
+                nqlB3 = packed.vload<16>((int64) (rb3 + prefix + bl * 208 + (uint32) (64 * g + 16 * a)) + 32L);
+                nqh3 = packed.vload<16>((int64) (rb3 + prefix + bl * 208 + (uint32) (32 * g + 16 * a)) + 128L);
+                nscv3 = packed.vload<8>((int64) (rb3 + prefix + bl * 208 + (uint32) (8 * g)) + 192L);
+                ndh3 = packed.vload<4>(((int64) (rb3 + 2 * bl)) & (0L - 4L));
+                float32 dsc0 = Q6SplitGemv.halfOfWord(((int32) dh0[0] & 255) | (((int32) dh0[1] & 255) << 8)
+                    | (((int32) dh0[2] & 255) << 16) | (((int32) dh0[3] & 255) << 24), (int64) (rb0 + 2 * b));
+                float32 dsc1 = Q6SplitGemv.halfOfWord(((int32) dh1[0] & 255) | (((int32) dh1[1] & 255) << 8)
+                    | (((int32) dh1[2] & 255) << 16) | (((int32) dh1[3] & 255) << 24), (int64) (rb1 + 2 * b));
+                float32 dsc2 = Q6SplitGemv.halfOfWord(((int32) dh2[0] & 255) | (((int32) dh2[1] & 255) << 8)
+                    | (((int32) dh2[2] & 255) << 16) | (((int32) dh2[3] & 255) << 24), (int64) (rb2 + 2 * b));
+                float32 dsc3 = Q6SplitGemv.halfOfWord(((int32) dh3[0] & 255) | (((int32) dh3[1] & 255) << 8)
+                    | (((int32) dh3[2] & 255) << 16) | (((int32) dh3[3] & 255) << 24), (int64) (rb3 + 2 * b));
+                float32 xs = Cajeta.bitsToF32(((int32) dvs[0] & 255)
+                    | (((int32) dvs[1] & 255) << 8)
+                    | (((int32) dvs[2] & 255) << 16)
+                    | (((int32) dvs[3] & 255) << 24));
+                Vector<uint8,16> one = (a_0 ^ a_0).asUnsigned() | 1;
+                Vector<int32,4> sv_0 = one.dotAccum(a_0, z4);
+                Vector<int32,4> sv_1 = one.dotAccum(a_1, z4);
+                Vector<int32,4> sv_2 = one.dotAccum(a_2, z4);
+                Vector<int32,4> sv_3 = one.dotAccum(a_3, z4);
+                int32 as_0 = sv_0[0] + sv_0[1] + sv_0[2] + sv_0[3];
+                int32 as_1 = sv_1[0] + sv_1[1] + sv_1[2] + sv_1[3];
+                int32 as_2 = sv_2[0] + sv_2[1] + sv_2[2] + sv_2[3];
+                int32 as_3 = sv_3[0] + sv_3[1] + sv_3[2] + sv_3[3];
+                float32 d0 = dsc0 * xs;
+                int32 s0_0 = (int32) scv0[0];
+                int32 s1_0 = (int32) scv0[2];
+                int32 s2_0 = (int32) scv0[4];
+                int32 s3_0 = (int32) scv0[6];
+                if (a != 0) {
+                    s0_0 = (int32) scv0[1];
+                    s1_0 = (int32) scv0[3];
+                    s2_0 = (int32) scv0[5];
+                    s3_0 = (int32) scv0[7];
+                }
+                Vector<int32,4> wA0 = qlA0.asWords();
+                Vector<int32,4> wB0 = qlB0.asWords();
+                Vector<int32,4> wH0 = qh0.asWords();
+                Vector<uint8,16> q0_0 = ((wA0 & 252645135) | ((wH0 << 4) & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q1_0 = ((wB0 & 252645135) | ((wH0 << 2) & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q2_0 = (((wA0 >> 4) & 252645135) | (wH0 & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q3_0 = (((wB0 >> 4) & 252645135) | ((wH0 >> 2) & 808464432)).asBytes().asUnsigned();
+                Vector<int32,4> dv0_0 = q0_0.dotAccum(a_0, z4);
+                Vector<int32,4> dv1_0 = q1_0.dotAccum(a_1, z4);
+                Vector<int32,4> dv2_0 = q2_0.dotAccum(a_2, z4);
+                Vector<int32,4> dv3_0 = q3_0.dotAccum(a_3, z4);
+                int32 t0_0 = dv0_0[0] + dv0_0[1] + dv0_0[2] + dv0_0[3] - 32 * as_0;
+                int32 t1_0 = dv1_0[0] + dv1_0[1] + dv1_0[2] + dv1_0[3] - 32 * as_1;
+                int32 t2_0 = dv2_0[0] + dv2_0[1] + dv2_0[2] + dv2_0[3] - 32 * as_2;
+                int32 t3_0 = dv3_0[0] + dv3_0[1] + dv3_0[2] + dv3_0[3] - 32 * as_3;
+                acc0 = acc0 + d0 * (float32) (s0_0 * t0_0);
+                acc0 = acc0 + d0 * (float32) (s1_0 * t1_0);
+                acc0 = acc0 + d0 * (float32) (s2_0 * t2_0);
+                acc0 = acc0 + d0 * (float32) (s3_0 * t3_0);
+                float32 d1 = dsc1 * xs;
+                int32 s0_1 = (int32) scv1[0];
+                int32 s1_1 = (int32) scv1[2];
+                int32 s2_1 = (int32) scv1[4];
+                int32 s3_1 = (int32) scv1[6];
+                if (a != 0) {
+                    s0_1 = (int32) scv1[1];
+                    s1_1 = (int32) scv1[3];
+                    s2_1 = (int32) scv1[5];
+                    s3_1 = (int32) scv1[7];
+                }
+                Vector<int32,4> wA1 = qlA1.asWords();
+                Vector<int32,4> wB1 = qlB1.asWords();
+                Vector<int32,4> wH1 = qh1.asWords();
+                Vector<uint8,16> q0_1 = ((wA1 & 252645135) | ((wH1 << 4) & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q1_1 = ((wB1 & 252645135) | ((wH1 << 2) & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q2_1 = (((wA1 >> 4) & 252645135) | (wH1 & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q3_1 = (((wB1 >> 4) & 252645135) | ((wH1 >> 2) & 808464432)).asBytes().asUnsigned();
+                Vector<int32,4> dv0_1 = q0_1.dotAccum(a_0, z4);
+                Vector<int32,4> dv1_1 = q1_1.dotAccum(a_1, z4);
+                Vector<int32,4> dv2_1 = q2_1.dotAccum(a_2, z4);
+                Vector<int32,4> dv3_1 = q3_1.dotAccum(a_3, z4);
+                int32 t0_1 = dv0_1[0] + dv0_1[1] + dv0_1[2] + dv0_1[3] - 32 * as_0;
+                int32 t1_1 = dv1_1[0] + dv1_1[1] + dv1_1[2] + dv1_1[3] - 32 * as_1;
+                int32 t2_1 = dv2_1[0] + dv2_1[1] + dv2_1[2] + dv2_1[3] - 32 * as_2;
+                int32 t3_1 = dv3_1[0] + dv3_1[1] + dv3_1[2] + dv3_1[3] - 32 * as_3;
+                acc1 = acc1 + d1 * (float32) (s0_1 * t0_1);
+                acc1 = acc1 + d1 * (float32) (s1_1 * t1_1);
+                acc1 = acc1 + d1 * (float32) (s2_1 * t2_1);
+                acc1 = acc1 + d1 * (float32) (s3_1 * t3_1);
+                float32 d2 = dsc2 * xs;
+                int32 s0_2 = (int32) scv2[0];
+                int32 s1_2 = (int32) scv2[2];
+                int32 s2_2 = (int32) scv2[4];
+                int32 s3_2 = (int32) scv2[6];
+                if (a != 0) {
+                    s0_2 = (int32) scv2[1];
+                    s1_2 = (int32) scv2[3];
+                    s2_2 = (int32) scv2[5];
+                    s3_2 = (int32) scv2[7];
+                }
+                Vector<int32,4> wA2 = qlA2.asWords();
+                Vector<int32,4> wB2 = qlB2.asWords();
+                Vector<int32,4> wH2 = qh2.asWords();
+                Vector<uint8,16> q0_2 = ((wA2 & 252645135) | ((wH2 << 4) & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q1_2 = ((wB2 & 252645135) | ((wH2 << 2) & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q2_2 = (((wA2 >> 4) & 252645135) | (wH2 & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q3_2 = (((wB2 >> 4) & 252645135) | ((wH2 >> 2) & 808464432)).asBytes().asUnsigned();
+                Vector<int32,4> dv0_2 = q0_2.dotAccum(a_0, z4);
+                Vector<int32,4> dv1_2 = q1_2.dotAccum(a_1, z4);
+                Vector<int32,4> dv2_2 = q2_2.dotAccum(a_2, z4);
+                Vector<int32,4> dv3_2 = q3_2.dotAccum(a_3, z4);
+                int32 t0_2 = dv0_2[0] + dv0_2[1] + dv0_2[2] + dv0_2[3] - 32 * as_0;
+                int32 t1_2 = dv1_2[0] + dv1_2[1] + dv1_2[2] + dv1_2[3] - 32 * as_1;
+                int32 t2_2 = dv2_2[0] + dv2_2[1] + dv2_2[2] + dv2_2[3] - 32 * as_2;
+                int32 t3_2 = dv3_2[0] + dv3_2[1] + dv3_2[2] + dv3_2[3] - 32 * as_3;
+                acc2 = acc2 + d2 * (float32) (s0_2 * t0_2);
+                acc2 = acc2 + d2 * (float32) (s1_2 * t1_2);
+                acc2 = acc2 + d2 * (float32) (s2_2 * t2_2);
+                acc2 = acc2 + d2 * (float32) (s3_2 * t3_2);
+                float32 d3 = dsc3 * xs;
+                int32 s0_3 = (int32) scv3[0];
+                int32 s1_3 = (int32) scv3[2];
+                int32 s2_3 = (int32) scv3[4];
+                int32 s3_3 = (int32) scv3[6];
+                if (a != 0) {
+                    s0_3 = (int32) scv3[1];
+                    s1_3 = (int32) scv3[3];
+                    s2_3 = (int32) scv3[5];
+                    s3_3 = (int32) scv3[7];
+                }
+                Vector<int32,4> wA3 = qlA3.asWords();
+                Vector<int32,4> wB3 = qlB3.asWords();
+                Vector<int32,4> wH3 = qh3.asWords();
+                Vector<uint8,16> q0_3 = ((wA3 & 252645135) | ((wH3 << 4) & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q1_3 = ((wB3 & 252645135) | ((wH3 << 2) & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q2_3 = (((wA3 >> 4) & 252645135) | (wH3 & 808464432)).asBytes().asUnsigned();
+                Vector<uint8,16> q3_3 = (((wB3 >> 4) & 252645135) | ((wH3 >> 2) & 808464432)).asBytes().asUnsigned();
+                Vector<int32,4> dv0_3 = q0_3.dotAccum(a_0, z4);
+                Vector<int32,4> dv1_3 = q1_3.dotAccum(a_1, z4);
+                Vector<int32,4> dv2_3 = q2_3.dotAccum(a_2, z4);
+                Vector<int32,4> dv3_3 = q3_3.dotAccum(a_3, z4);
+                int32 t0_3 = dv0_3[0] + dv0_3[1] + dv0_3[2] + dv0_3[3] - 32 * as_0;
+                int32 t1_3 = dv1_3[0] + dv1_3[1] + dv1_3[2] + dv1_3[3] - 32 * as_1;
+                int32 t2_3 = dv2_3[0] + dv2_3[1] + dv2_3[2] + dv2_3[3] - 32 * as_2;
+                int32 t3_3 = dv3_3[0] + dv3_3[1] + dv3_3[2] + dv3_3[3] - 32 * as_3;
+                acc3 = acc3 + d3 * (float32) (s0_3 * t0_3);
+                acc3 = acc3 + d3 * (float32) (s1_3 * t1_3);
+                acc3 = acc3 + d3 * (float32) (s2_3 * t2_3);
+                acc3 = acc3 + d3 * (float32) (s3_3 * t3_3);
+                b = bn;
+            }
+            acc1 = acc1 * w1;
+            acc2 = acc2 * w2;
+            acc3 = acc3 * w3;
+        }
+        if (R > 1) {
+            float32 t0 = Wave.reduceSumF32(acc0);
+            float32 t1 = Wave.reduceSumF32(acc1);
+            float32 t2 = Wave.reduceSumF32(acc2);
+            float32 t3 = Wave.reduceSumF32(acc3);
+            if (lane == 0) {
+                int64 o = yOff + (int64) row0;
+                if (accum != 0) {
+                    if (row0 < rows) { y[o] = y[o] + t0; }
+                    if (row0 + 1 < rows) { y[o + 1L] = y[o + 1L] + t1; }
+                    if (row0 + 2 < rows) { y[o + 2L] = y[o + 2L] + t2; }
+                    if (row0 + 3 < rows) { y[o + 3L] = y[o + 3L] + t3; }
+                } else {
+                    if (row0 < rows) { y[o] = t0; }
+                    if (row0 + 1 < rows) { y[o + 1L] = t1; }
+                    if (row0 + 2 < rows) { y[o + 2L] = t2; }
+                    if (row0 + 3 < rows) { y[o + 3L] = t3; }
+                }
+            }
+        } else {
+            uint32 r = 0;
+            while (r < rpw) {
+                float32 part = 0.0f;
+                if (sub == r) { part = acc0; }
+                float32 tot = Wave.reduceSumF32(part);
+                if (lane == 0 && wave * rpw + r < rows) {
+                    if (accum != 0) {
+                        y[yOff + (int64) (wave * rpw + r)] =
+                            y[yOff + (int64) (wave * rpw + r)] + tot;
+                    } else {
+                        y[yOff + (int64) (wave * rpw + r)] = tot;
+                    }
+                }
+                r = r + 1;
+            }
+        }
+    }
+
+    /** The half at byte offset `so` of the aligned little-endian word `w`, as float32. */
+    @Device
+    static float32 halfOfWord(int32 w, int64 so) {
+        int32 sh = (int32) (so & 2L) * 8;
+        return Q6SplitGemv.halfBits((w >> sh) & 65535);
+    }
+
+    static final int64 SLOTS = 4L;
+
+    /** Rows a wave for `bpr` blocks a row: as many as fill the wave's lanes, four lanes a block, else llm's slot count. */
+    static int64 rowsPerWave(int64 bpr, int64 wave) {
+        int64 lpr = 4L * bpr;
+        if (lpr < wave) { return wave / lpr; }
+        return SLOTS;
+    }
+
+    /** `y[yOff + r]` set, or added to with `accum`, for `rows` split-layout rows of `cols` against one q8_K token; `pf` takes the prefetching kernel; `wpb` waves a workgroup. Queued on `s`. */
+    public static void runOn(KernelStream s, boolean pf, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp,
+            int64 rows, int64 cols, int64 yOff, boolean accum, int64 wpb, int64 wave) {
+        int64 rpw = Q6SplitGemv.rowsPerWave(cols / 256L, wave);
+        int64 waves = (rows + rpw - 1L) / rpw;
+        uint32 groups = (uint32) ((waves + wpb - 1L) / wpb);
+        uint32 acc = 0;
+        if (accum) { acc = 1; }
+        if (pf) {
+            q6SplitPf.launch(s, grid: [groups], block: [(uint32) (wpb * wave)])(y, w, xp, (uint32) rows, cols / 256L, yOff, acc);
+            return;
+        }
+        q6Split.launch(s, grid: [groups], block: [(uint32) (wpb * wave)])(y, w, xp, (uint32) rows, cols / 256L, yOff, acc);
+    }
+}

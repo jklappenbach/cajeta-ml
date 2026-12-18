@@ -30,7 +30,7 @@ public final class BlockContractPlan implements ContractPlan<int8, int8> {
         this.lastCols = 256L;
     }
 
-    /** With `dec`, runs of up to `dec.most()` tokens take the decode mat-vec where this device has it. */
+    /** With `dec`, the runs it serves take the decode mat-vec where this device has it. */
     public BlockContractPlan(#QuantGemm drv, #QuantGemv dec) {
         this.drv #= drv;
         this.decodes = dec.usable();
@@ -41,7 +41,7 @@ public final class BlockContractPlan implements ContractPlan<int8, int8> {
         this.lastCols = 256L;
     }
 
-    boolean decodeFor(int64 tokens) { return this.decodes && tokens <= this.dec.most(); }
+    boolean decodeFor(int64 tokens) { return this.decodes && this.dec.serves(tokens); }
 
     /** The driver itself, for its accumulate, prewarm, choice listener and shape store. */
     public QuantGemm driver() { return this.drv; }
@@ -58,20 +58,7 @@ public final class BlockContractPlan implements ContractPlan<int8, int8> {
 
     public void bind(ViewArgs args) { args.expect(ViewArgs.ROWS); }
 
-    /** The GEMM's layout, followed by the file layout where the decode needs it and the two differ. */
-    public #KernelBuffer<int8> load(int8[] file, int64 off, int64 rows, int64 cols) {
-        KernelBuffer<int8> g #= this.drv.load(file, off, rows, cols);
-        if (!this.decodes || !this.dec.needsFileCopy()) { return #g; }
-        int64 n1 = (int64) g.length();
-        int64 n2 = this.dec.fileBytes(rows, cols);
-        int8[] both #= heap int8[n1 + n2];
-        g.download(both, n1);
-        int64 i = 0L;
-        while (i < n2) { both[n1 + i] = file[off + i]; i = i + 1L; }
-        KernelBuffer<int8> w #= heap KernelBuffer<int8>((uint64) (n1 + n2));
-        w.upload(both);
-        return #w;
-    }
+    public #KernelBuffer<int8> load(int8[] file, int64 off, int64 rows, int64 cols) { return this.drv.load(file, off, rows, cols); }
 
     public int64 tokensFor(int64 tokens) {
         if (this.decodeFor(tokens)) { return tokens; }
@@ -95,13 +82,7 @@ public final class BlockContractPlan implements ContractPlan<int8, int8> {
         this.lastCols = cols;
         this.lastDecode = this.decodeFor(tokens);
         if (this.lastDecode) {
-            if (this.dec.needsFileCopy()) {
-                int64 n2 = this.dec.fileBytes(rows, cols);
-                KernelBuffer<int8> f #= w.slice((uint64) ((int64) w.length() - n2), (uint64) n2);
-                this.dec.run(s, y, f, x, tokens, rows, cols, accum);
-            } else {
-                this.dec.run(s, y, w, x, tokens, rows, cols, accum);
-            }
+            this.dec.run(s, y, w, x, tokens, rows, cols, accum);
             return;
         }
         this.drv.run(s, y, w, x, tokens, rows, cols, accum);
