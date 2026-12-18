@@ -2,6 +2,7 @@ package dev.cajeta.ml.kernels.selftest;
 
 import cajeta.lang.String;
 import cajeta.lang.System;
+import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import dev.cajeta.unit.Assert;
@@ -24,7 +25,7 @@ import dev.cajeta.ml.kernels.quant.Q6kBlock;
 import dev.cajeta.ml.kernels.quant.Q80Block;
 import dev.cajeta.ml.kernels.testing.ValueCheck;
 
-/** kernel-patterns 7.1.1: Contract over the blocks of each of the eight formats: the drivers under Stable against decode on read under Exact. */
+/** kernel-patterns 7.1.1: Contract over the blocks of each of the eight formats: the drivers under Stable against decode on read under Exact; the K formats' decode mat-vec at 1 and 5 tokens (9g.2.3). */
 public class PatternContractBlocksTest {
     public PatternContractBlocksTest() { return; }
 
@@ -92,6 +93,13 @@ public class PatternContractBlocksTest {
         ContractPlan<int8, int8> peq4k #= eq4k.prepare();
         PatternContractBlocksTest.cross("Q4kBlock", psq4k, peq4k, fq4k, 37L);
         PatternContractBlocksTest.cross("Q4kBlock", psq4k, peq4k, fq4k, 128L);
+        PatternContractBlocksTest.cross("Q4kBlock", psq4k, peq4k, fq4k, 1L);
+        PatternContractBlocksTest.cross("Q4kBlock", psq4k, peq4k, fq4k, 5L);
+        if (Device.kernelUsable("BlockGemvWave_dev_cajeta_ml_kernels_quant_Q4kBlock_1_0_wave")) {
+            PatternContractBlocksTest.cross("Q4kBlock", psq4k, peq4k, fq4k, 1L);
+            String dk #= psq4k.kernel();
+            Assert.isTrue(dk.startsWith("BlockGemvWave_dev_cajeta_ml_kernels_quant_Q4kBlock_"));
+        }
         ContractPlan<int8, int8> pxq4k #= eq4k.prepareFor(64);
         PatternContractBlocksTest.sameBits("Q4kBlock", peq4k, pxq4k, fq4k);
         int8[] fq5k #= Q5kBlockTest.weight(256L * 2L);
@@ -101,6 +109,8 @@ public class PatternContractBlocksTest {
         ContractPlan<int8, int8> peq5k #= eq5k.prepare();
         PatternContractBlocksTest.cross("Q5kBlock", psq5k, peq5k, fq5k, 37L);
         PatternContractBlocksTest.cross("Q5kBlock", psq5k, peq5k, fq5k, 128L);
+        PatternContractBlocksTest.cross("Q5kBlock", psq5k, peq5k, fq5k, 1L);
+        PatternContractBlocksTest.cross("Q5kBlock", psq5k, peq5k, fq5k, 5L);
         ContractPlan<int8, int8> pxq5k #= eq5k.prepareFor(64);
         PatternContractBlocksTest.sameBits("Q5kBlock", peq5k, pxq5k, fq5k);
         int8[] fq6k #= Q6kBlockTest.weight(256L * 2L);
@@ -110,6 +120,8 @@ public class PatternContractBlocksTest {
         ContractPlan<int8, int8> peq6k #= eq6k.prepare();
         PatternContractBlocksTest.cross("Q6kBlock", psq6k, peq6k, fq6k, 37L);
         PatternContractBlocksTest.cross("Q6kBlock", psq6k, peq6k, fq6k, 128L);
+        PatternContractBlocksTest.cross("Q6kBlock", psq6k, peq6k, fq6k, 1L);
+        PatternContractBlocksTest.cross("Q6kBlock", psq6k, peq6k, fq6k, 5L);
         ContractPlan<int8, int8> pxq6k #= eq6k.prepareFor(64);
         PatternContractBlocksTest.sameBits("Q6kBlock", peq6k, pxq6k, fq6k);
         int8[] fq3k #= Q3kBlockTest.weight(256L * 2L);
@@ -119,6 +131,8 @@ public class PatternContractBlocksTest {
         ContractPlan<int8, int8> peq3k #= eq3k.prepare();
         PatternContractBlocksTest.cross("Q3kBlock", psq3k, peq3k, fq3k, 37L);
         PatternContractBlocksTest.cross("Q3kBlock", psq3k, peq3k, fq3k, 128L);
+        PatternContractBlocksTest.cross("Q3kBlock", psq3k, peq3k, fq3k, 1L);
+        PatternContractBlocksTest.cross("Q3kBlock", psq3k, peq3k, fq3k, 5L);
         ContractPlan<int8, int8> pxq3k #= eq3k.prepareFor(64);
         PatternContractBlocksTest.sameBits("Q3kBlock", peq3k, pxq3k, fq3k);
         int8[] fq2k #= Q2kBlockTest.weight(256L * 2L);
@@ -128,6 +142,8 @@ public class PatternContractBlocksTest {
         ContractPlan<int8, int8> peq2k #= eq2k.prepare();
         PatternContractBlocksTest.cross("Q2kBlock", psq2k, peq2k, fq2k, 37L);
         PatternContractBlocksTest.cross("Q2kBlock", psq2k, peq2k, fq2k, 128L);
+        PatternContractBlocksTest.cross("Q2kBlock", psq2k, peq2k, fq2k, 1L);
+        PatternContractBlocksTest.cross("Q2kBlock", psq2k, peq2k, fq2k, 5L);
         ContractPlan<int8, int8> pxq2k #= eq2k.prepareFor(64);
         PatternContractBlocksTest.sameBits("Q2kBlock", peq2k, pxq2k, fq2k);
         int8[] fq80 #= heap Block32Check<Q80Block>().weight(256L * 16L);

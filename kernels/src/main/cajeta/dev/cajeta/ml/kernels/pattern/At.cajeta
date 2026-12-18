@@ -71,9 +71,16 @@ public final class At {
         return this.host[(int64) (4 * r)];
     }
 
-    /** The attention range these rows read causally, the last `window` positions when `window` is not 0. */
+    /** The attention range these rows read causally, the last `window` positions when `window` is not 0; one row is a `Span`, decode. */
     public #AttendRange range(int32 window) {
-        if (this.kind == At.FROM) { return Causal.of(this.rows, this.pgBase, this.startPos, window); }
+        if (this.kind == At.FROM) {
+            if (this.rows == 1) {
+                int32 count = this.startPos + 1;
+                if (window > 0 && count > window) { count = window; }
+                return Span.of(1, this.pgBase, this.startPos + 1 - count, count);
+            }
+            return Causal.of(this.rows, this.pgBase, this.startPos, window);
+        }
         int32[] bases #= heap int32[(int64) this.rows];
         int32[] lasts #= heap int32[(int64) this.rows];
         int32 r = 0;

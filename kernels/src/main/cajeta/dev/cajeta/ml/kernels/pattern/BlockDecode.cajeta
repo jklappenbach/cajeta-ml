@@ -1,0 +1,113 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.time.Clock;
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.gemm.BlockGemvWave;
+
+/** llm's decode mat-vec members for K format `P` (rows a wave 1, 2 or 4, 2 or 4 waves a workgroup), one chosen by timing at first use of a shape. */
+public final class BlockDecode<P> implements QuantGemv {
+    BlockGemvWave<P, 1, 0> m1;
+    BlockGemvWave<P, 2, 0> m2;
+    BlockGemvWave<P, 4, 0> m4;
+    int64[] keys;
+    int32[] picks;
+    int32 known;
+    int32 last;
+    boolean lastCols;
+    KernelBuffer<float32> scratch;
+    int64 scratchCap;
+
+    public BlockDecode() {
+        this.m1 #= heap BlockGemvWave<P, 1, 0>();
+        this.m2 #= heap BlockGemvWave<P, 2, 0>();
+        this.m4 #= heap BlockGemvWave<P, 4, 0>();
+        this.keys #= heap int64[64];
+        this.picks #= heap int32[64];
+        this.known = 0;
+        this.last = 0;
+        this.lastCols = false;
+        this.scratch #= heap KernelBuffer<float32>((uint64) 16L);
+        this.scratchCap = 16L;
+    }
+
+    public boolean usable() { return Device.kernelUsable(this.m1.kernel()); }
+
+    public int64 most() { return 8L; }
+
+    public boolean needsFileCopy() { return P.splitRows() != 0; }
+
+    public int64 fileBytes(int64 rows, int64 cols) { return rows * (cols / 256L) * (int64) P.blockBytes(); }
+
+    /** Member `m` (rows a wave 1, 2, 4 by index 0 to 2, then 2 or 4 waves a workgroup by `m / 3`) for `tokens` rows. */
+    void launch(int32 m, KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp, int64 tokens, int64 rows, int64 cols) {
+        int64 wv = (int64) Device.waveSize();
+        int64 wpb = 2L;
+        if (m >= 3) { wpb = 4L; }
+        int32 r = m % 3;
+        int64 xs = cols / 256L * 320L;
+        if (tokens == 1L) {
+            if (r == 0) { this.m1.runOn(s, y, w, xp, rows, cols, 0L, false, wpb, wv); }
+            else if (r == 1) { this.m2.runOn(s, y, w, xp, rows, cols, 0L, false, wpb, wv); }
+            else { this.m4.runOn(s, y, w, xp, rows, cols, 0L, false, wpb, wv); }
+            return;
+        }
+        if (r == 0) { this.m1.runColsOn(s, y, w, xp, rows, cols, 0L, tokens, rows, xs, false, wpb, wv); }
+        else if (r == 1) { this.m2.runColsOn(s, y, w, xp, rows, cols, 0L, tokens, rows, xs, false, wpb, wv); }
+        else { this.m4.runColsOn(s, y, w, xp, rows, cols, 0L, tokens, rows, xs, false, wpb, wv); }
+    }
+
+    /** The member for `tokens` by `rows` by `cols`: remembered, else each timed three times on `w` and `xp` into scratch. */
+    int32 choose(KernelStream s, KernelBuffer<int8> w, KernelBuffer<int8> xp, int64 tokens, int64 rows, int64 cols) {
+        int64 key = (rows * 65536L + cols / 256L) * 16L + tokens;
+        int32 i = 0;
+        while (i < this.known) {
+            if (this.keys[(int64) i] == key) { return this.picks[(int64) i]; }
+            i = i + 1;
+        }
+        if (this.scratchCap < tokens * rows) {
+            s.sync();
+            this.scratch #= heap KernelBuffer<float32>((uint64) (tokens * rows));
+            this.scratchCap = tokens * rows;
+        }
+        int32 best = 0;
+        int64 bestNs = 0L;
+        int32 m = 0;
+        while (m < 6) {
+            this.launch(m, s, this.scratch, w, xp, tokens, rows, cols);
+            s.sync();
+            int64 t0 = Clock.nanoTime();
+            int32 k = 0;
+            while (k < 3) { this.launch(m, s, this.scratch, w, xp, tokens, rows, cols); k = k + 1; }
+            s.sync();
+            int64 ns = Clock.nanoTime() - t0;
+            if (m == 0 || ns < bestNs) { best = m; bestNs = ns; }
+            m = m + 1;
+        }
+        if (this.known < 64) {
+            this.keys[(int64) this.known] = key;
+            this.picks[(int64) this.known] = best;
+            this.known = this.known + 1;
+        }
+        return best;
+    }
+
+    public void run(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp, int64 tokens, int64 rows, int64 cols) {
+        int32 m = this.choose(s, w, xp, tokens, rows, cols);
+        this.last = m;
+        this.lastCols = tokens > 1L;
+        this.launch(m, s, y, w, xp, tokens, rows, cols);
+    }
+
+    public #String kernel() {
+        int32 r = this.last % 3;
+        String k #= "";
+        if (r == 0) { if (this.lastCols) { k #= this.m1.colsKernel(); } else { k #= this.m1.kernel(); } }
+        else if (r == 1) { if (this.lastCols) { k #= this.m2.colsKernel(); } else { k #= this.m2.kernel(); } }
+        else { if (this.lastCols) { k #= this.m4.colsKernel(); } else { k #= this.m4.kernel(); } }
+        if (this.last >= 3) { return k + " (4 waves)"; }
+        return k + " (2 waves)";
+    }
+}
