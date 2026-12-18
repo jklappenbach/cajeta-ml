@@ -3,6 +3,7 @@ package dev.cajeta.ml.kernels.pattern;
 import cajeta.lang.String;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
 import dev.cajeta.ml.kernels.gemm.QuantGemm;
 
 /**
@@ -78,6 +79,17 @@ public final class BlockContractPlan implements ContractPlan<int8, int8> {
     }
 
     public void run(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> x, int64 tokens, int64 rows, int64 cols) {
+        this.go(s, y, w, x, tokens, rows, cols, false);
+    }
+
+    public boolean adds(int64 tokens) { return this.decodeFor(tokens) || this.drv.tokensFor(tokens) == tokens; }
+
+    public void runAdd(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> x, int64 tokens, int64 rows, int64 cols) {
+        if (!this.adds(tokens)) { throw heap XpuLaunchException("Contract: the block form pads " + tokens + " tokens and cannot add into its output"); }
+        this.go(s, y, w, x, tokens, rows, cols, true);
+    }
+
+    void go(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> x, int64 tokens, int64 rows, int64 cols, boolean accum) {
         this.lastTokens = tokens;
         this.lastRows = rows;
         this.lastCols = cols;
@@ -86,12 +98,12 @@ public final class BlockContractPlan implements ContractPlan<int8, int8> {
             if (this.dec.needsFileCopy()) {
                 int64 n2 = this.dec.fileBytes(rows, cols);
                 KernelBuffer<int8> f #= w.slice((uint64) ((int64) w.length() - n2), (uint64) n2);
-                this.dec.run(s, y, f, x, tokens, rows, cols);
+                this.dec.run(s, y, f, x, tokens, rows, cols, accum);
             } else {
-                this.dec.run(s, y, w, x, tokens, rows, cols);
+                this.dec.run(s, y, w, x, tokens, rows, cols, accum);
             }
             return;
         }
-        this.drv.run(s, y, w, x, tokens, rows, cols, false);
+        this.drv.run(s, y, w, x, tokens, rows, cols, accum);
     }
 }

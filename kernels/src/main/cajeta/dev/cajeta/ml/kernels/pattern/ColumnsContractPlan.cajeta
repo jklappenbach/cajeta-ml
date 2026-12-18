@@ -3,6 +3,7 @@ package dev.cajeta.ml.kernels.pattern;
 import cajeta.lang.String;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
 import dev.cajeta.ml.kernels.Gemm;
 
 /**
@@ -35,5 +36,12 @@ public final class ColumnsContractPlan<E> implements ContractPlan<E, E> {
 
     public void run(KernelStream s, KernelBuffer<float32> y, KernelBuffer<E> w, KernelBuffer<E> x, int64 tokens, int64 rows, int64 cols) {
         Gemm.tiled128<E>(y, x, w, tokens, rows, cols);
+    }
+
+    public boolean adds(int64 tokens) { return false; }
+
+    /** Not offered by this form: refuses. */
+    public void runAdd(KernelStream s, KernelBuffer<float32> y, KernelBuffer<E> w, KernelBuffer<E> x, int64 tokens, int64 rows, int64 cols) {
+        throw heap XpuLaunchException("Contract: this form does not add into its output");
     }
 }

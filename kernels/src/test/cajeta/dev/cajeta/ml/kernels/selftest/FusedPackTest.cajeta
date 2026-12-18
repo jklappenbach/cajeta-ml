@@ -1,0 +1,93 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.Math;
+import cajeta.lang.System;
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.gemm.FusedPack;
+import dev.cajeta.ml.kernels.gemm.PackQ8K;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 9g.2.2.1 and 9g.2.2.2: llm's fused norm-and-pack and GLU-and-pack against the host and against `PackQ8K` over their own rows. */
+public class FusedPackTest {
+    public FusedPackTest() { return; }
+
+    /** The q8_K pack of `rows` rows of `out` by `PackQ8K` equals `packed` byte for byte, the 28 padding bytes a block aside. */
+    static void samePack(KernelBuffer<float32> out, KernelBuffer<int8> packed, int64 rows, int64 cols) {
+        KernelBuffer<int8> ref = heap KernelBuffer<int8>((uint64) (rows * cols / 256L * 320L));
+        PackQ8K.rows(ref, out, rows, cols);
+        KernelStream.current().sync();
+        int8[] a #= heap int8[rows * cols / 256L * 320L];
+        int8[] b #= heap int8[rows * cols / 256L * 320L];
+        packed.download(a);
+        ref.download(b);
+        int64 bad = 0L;
+        int64 first = 0L - 1L;
+        int64 i = 0L;
+        while (i < a.count()) {
+            if (i % 320L < 292L && a[i] != b[i]) { bad = bad + 1L; if (first < 0L) { first = i; } }
+            i = i + 1L;
+        }
+        if (bad > 0L) { System.stdout.println("fused pack: " + bad + " bytes differ, first at " + first + " (block " + first / 320L + ", byte " + first % 320L + "): " + a[first] + " against " + b[first]); }
+        Assert.isTrue(bad == 0L);
+    }
+
+    static void normCase(int64 rows, int64 cols, int32 form) {
+        float32[] xh #= PatternPrepTest.rows(rows * cols, 3L, 2.0f);
+        float32[] wh #= PatternPrepTest.weights(cols, 5L);
+        KernelBuffer<float32> x #= LayerFixture.on(xh);
+        KernelBuffer<float32> w #= LayerFixture.on(wh);
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<int8> packed = heap KernelBuffer<int8>((uint64) (rows * cols / 256L * 320L));
+        KernelStream s #= KernelStream.current();
+        FusedPack.normPackOn(s, out, packed, x, w, rows, cols, 0.00001f, form);
+        s.sync();
+        float32[] got #= heap float32[rows * cols];
+        out.download(got);
+        float64[] want #= heap float64[rows * cols];
+        int64 i = 0L;
+        while (i < rows * cols) { want[i] = (float64) xh[i]; i = i + 1L; }
+        int64 r = 0L;
+        while (r < rows) { LayerFixture.norm(want, r * cols, cols, wh, 0.00001f, form); r = r + 1L; }
+        i = 0L;
+        while (i < rows * cols) { Assert.isTrue(Math.abs((float64) got[i] - want[i]) <= 0.000002 * (1.0 + Math.abs(want[i]))); i = i + 1L; }
+        FusedPackTest.samePack(out, packed, rows, cols);
+    }
+
+    static void gluCase(int64 n, boolean gelu) {
+        float32[] gh #= PatternPrepTest.rows(n, 7L, 3.0f);
+        float32[] uh #= PatternPrepTest.rows(n, 9L, 2.0f);
+        KernelBuffer<float32> g #= LayerFixture.on(gh);
+        KernelBuffer<float32> u #= LayerFixture.on(uh);
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<int8> packed = heap KernelBuffer<int8>((uint64) (n / 256L * 320L));
+        KernelStream s #= KernelStream.current();
+        FusedPack.gluPackOn(s, out, packed, g, u, n, gelu);
+        s.sync();
+        float32[] got #= heap float32[n];
+        out.download(got);
+        int32 act = 1;
+        if (gelu) { act = 2; }
+        int64 i = 0L;
+        while (i < n) {
+            float64 want = LayerFixture.act(act, (float64) gh[i]) * (float64) uh[i];
+            Assert.isTrue(Math.abs((float64) got[i] - want) <= 0.000005 * (1.0 + Math.abs(want)));
+            i = i + 1L;
+        }
+        FusedPackTest.samePack(out, packed, n / 256L, 256L);
+    }
+
+    @Test
+    public void theFusedPacksEqualTheHostAndPackQ8k() {
+        if (!Device.kernelUsable("normPackRows")) { return; }
+        int64[] m #= ValueCheck.mark();
+        FusedPackTest.normCase(1L, 4096L, 0);
+        FusedPackTest.normCase(37L, 2560L, 1);
+        FusedPackTest.normCase(3L, 256L, 0);
+        FusedPackTest.gluCase(14336L, false);
+        FusedPackTest.gluCase(3L * 10240L, true);
+        ValueCheck.credit(m);
+    }
+}

@@ -1,9 +1,11 @@
 package dev.cajeta.ml.kernels.pattern;
 
 import cajeta.lang.String;
+import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.ml.kernels.gemm.FusedPack;
 import dev.cajeta.ml.kernels.gemm.PackQ8K;
 import dev.cajeta.ml.kernels.pattern.piece.GeluGate;
 import dev.cajeta.ml.kernels.pattern.piece.Plus;
@@ -43,6 +45,7 @@ public final class LayerPlan {
     KernelBuffer<float32> ub;
     KernelBuffer<int8> xq;
     int64 cap;
+    boolean fuse;
     String last;
 
     /** Refuses `Exact`, a layer with experts, and a layer with no rotation. */
@@ -73,6 +76,7 @@ public final class LayerPlan {
         this.silu #= heap Map2Plan<SiluGate, float32>();
         this.gelu #= heap Map2Plan<GeluGate, float32>();
         this.cap = 0L;
+        this.fuse = Device.kernelUsable("normPackRows");
         this.last #= "";
     }
 
@@ -157,6 +161,43 @@ public final class LayerPlan {
         if (any) { PackQ8K.rows(this.xq, x, rows, cols); }
     }
 
+    /** Whether any of `a`, `b`, `c` reads packed activations. */
+    static boolean anyPacks(Weight a, Weight b, Weight c) {
+        if (a.packs()) { return true; }
+        if (b != null && b.packs()) { return true; }
+        return c != null && c.packs();
+    }
+
+    /** The norm of `x` into the plan's float32 buffer, and its q8_K pack where any of `a`, `b`, `c` reads one: one launch on a GPU. */
+    void normFor(KernelStream s, String step, KernelBuffer<float32> x, KernelBuffer<float32> w, int64 rows, int64 cols, Weight a, Weight b, Weight c) {
+        if (this.fuse && LayerPlan.anyPacks(a, b, c)) {
+            FusedPack.normPackOn(s, this.xn, this.xq, x, w, rows, cols, this.eps, this.form);
+            this.note(step, "normPackRows", false);
+            return;
+        }
+        this.norm.run(s, this.xn, x, w, rows, cols, this.eps);
+        this.note(step, this.norm.kernel(), false);
+        this.pack(this.xn, rows, cols, a, b, c);
+    }
+
+    /** `w` over `in` added into the residual `x` where no post-norm sits between and its form adds, else into `ob`, normalized by `post` when set, then added. */
+    void project(KernelStream s, String step, Weight w, KernelBuffer<float32> in, KernelBuffer<float32> x, KernelBuffer<float32> post, int64 rows) {
+        int64 h = (int64) this.hidden;
+        if (!this.four && w.adds(rows)) {
+            w.runAdd(s, x, this.xq, rows);
+            this.note(step + "+residual", w.kernel(), w.definition());
+            return;
+        }
+        w.run(s, this.ob, in, this.xq, rows);
+        this.note(step, w.kernel(), w.definition());
+        if (this.four) {
+            this.norm.run(s, this.ob, this.ob, post, rows, h, this.eps);
+            this.note("post_" + step + "_norm", this.norm.kernel(), false);
+        }
+        this.add.run(s, x, x, this.ob, rows * h, 0.0f);
+        this.note("residual", this.add.kernel(), true);
+    }
+
     void note(String step, String kernel, boolean definition) {
         String mark = "";
         if (definition) { mark = "\tdefinition"; }
@@ -172,9 +213,7 @@ public final class LayerPlan {
         int64 qd = (int64) this.nH * (int64) this.hd;
         int64 f = (int64) this.ffn;
         this.last #= "";
-        this.norm.run(s, this.xn, x, l.attnNorm, rows, h, this.eps);
-        this.note("attn_norm", this.norm.kernel(), false);
-        this.pack(this.xn, rows, h, l.q, l.k, l.v);
+        this.normFor(s, "attn_norm", x, l.attnNorm, rows, h, l.q, l.k, l.v);
         l.q.run(s, this.qb, this.xn, this.xq, rows);
         this.note("q", l.q.kernel(), l.q.definition());
         l.k.run(s, this.kb, this.xn, this.xq, rows);
@@ -186,48 +225,42 @@ public final class LayerPlan {
         this.note("prep", this.prep.kernelFor(at), this.prep.definitionFor(at));
         AttendRange range = at.held(this.window);
         this.attn.cache(c.keys, c.values, c.pages);
-        this.attn.run(s, this.ao, this.qb, range);
-        this.note("attend", this.attn.kernelFor(range), this.attn.definitionFor(range));
-        if (this.sub) {
-            this.norm.run(s, this.ao, this.ao, l.attnSubNorm, rows, qd, this.eps);
-            this.note("attn_sub_norm", this.norm.kernel(), false);
+        if (l.o.packs() && !this.sub && qd % 256L == 0L) {
+            this.attn.runQ8k(s, this.xq, this.qb, range);
+            this.note("attend+pack", this.attn.kernelFor(range), this.attn.definitionFor(range));
+        } else {
+            this.attn.run(s, this.ao, this.qb, range);
+            this.note("attend", this.attn.kernelFor(range), this.attn.definitionFor(range));
+            if (this.sub) {
+                this.norm.run(s, this.ao, this.ao, l.attnSubNorm, rows, qd, this.eps);
+                this.note("attn_sub_norm", this.norm.kernel(), false);
+            }
+            this.pack(this.ao, rows, qd, l.o, null, null);
         }
-        this.pack(this.ao, rows, qd, l.o, null, null);
-        l.o.run(s, this.ob, this.ao, this.xq, rows);
-        this.note("o", l.o.kernel(), l.o.definition());
-        if (this.four) {
-            this.norm.run(s, this.ob, this.ob, l.postAttnNorm, rows, h, this.eps);
-            this.note("post_attn_norm", this.norm.kernel(), false);
-        }
-        this.add.run(s, x, x, this.ob, rows * h, 0.0f);
-        this.note("residual", this.add.kernel(), true);
-        this.norm.run(s, this.xn, x, l.ffnNorm, rows, h, this.eps);
-        this.note("ffn_norm", this.norm.kernel(), false);
-        this.pack(this.xn, rows, h, l.gate, l.up, null);
+        this.project(s, "o", l.o, this.ao, x, l.postAttnNorm, rows);
+        this.normFor(s, "ffn_norm", x, l.ffnNorm, rows, h, l.gate, l.up, null);
         l.gate.run(s, this.gb, this.xn, this.xq, rows);
         this.note("gate", l.gate.kernel(), l.gate.definition());
         l.up.run(s, this.ub, this.xn, this.xq, rows);
         this.note("up", l.up.kernel(), l.up.definition());
-        if (this.glu == Glu.SILU) {
-            this.silu.run(s, this.gb, this.gb, this.ub, rows * f, 0.0f);
-            this.note("glu", this.silu.kernel(), true);
+        if (this.fuse && l.down.packs() && !this.sub && f % 256L == 0L) {
+            FusedPack.gluPackOn(s, this.gb, this.xq, this.gb, this.ub, rows * f, this.glu == Glu.GELU_TANH);
+            this.note("glu+pack", "gluPack", false);
         } else {
-            this.gelu.run(s, this.gb, this.gb, this.ub, rows * f, 0.0f);
-            this.note("glu", this.gelu.kernel(), true);
+            if (this.glu == Glu.SILU) {
+                this.silu.run(s, this.gb, this.gb, this.ub, rows * f, 0.0f);
+                this.note("glu", this.silu.kernel(), true);
+            } else {
+                this.gelu.run(s, this.gb, this.gb, this.ub, rows * f, 0.0f);
+                this.note("glu", this.gelu.kernel(), true);
+            }
+            if (this.sub) {
+                this.norm.run(s, this.gb, this.gb, l.ffnSubNorm, rows, f, this.eps);
+                this.note("ffn_sub_norm", this.norm.kernel(), false);
+            }
+            this.pack(this.gb, rows, f, l.down, null, null);
         }
-        if (this.sub) {
-            this.norm.run(s, this.gb, this.gb, l.ffnSubNorm, rows, f, this.eps);
-            this.note("ffn_sub_norm", this.norm.kernel(), false);
-        }
-        this.pack(this.gb, rows, f, l.down, null, null);
-        l.down.run(s, this.ob, this.gb, this.xq, rows);
-        this.note("down", l.down.kernel(), l.down.definition());
-        if (this.four) {
-            this.norm.run(s, this.ob, this.ob, l.postFfnNorm, rows, h, this.eps);
-            this.note("post_ffn_norm", this.norm.kernel(), false);
-        }
-        this.add.run(s, x, x, this.ob, rows * h, 0.0f);
-        this.note("residual", this.add.kernel(), true);
+        this.project(s, "down", l.down, this.gb, x, l.postFfnNorm, rows);
     }
 
     /** The last run's steps, a line each: the step, its kernel, and `definition` where it ran a definition form. */

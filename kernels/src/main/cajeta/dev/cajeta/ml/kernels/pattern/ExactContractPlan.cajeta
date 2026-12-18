@@ -4,6 +4,7 @@ import cajeta.lang.String;
 import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
 
 /**
  * A prepared {@link Contract} in its exact form: the chunk partials of each output's products
@@ -86,5 +87,12 @@ public final class ExactContractPlan<L, X, S, A, B> implements ContractPlan<A, B
         else if (this.form == 2) { this.lanes64.runOn(s, dst, w, x, this.none, (uint32) rows, (uint32) cols, chunks, blocks); }
         else { this.lanes32.runOn(s, dst, w, x, this.none, (uint32) rows, (uint32) cols, chunks, blocks); }
         if (chunks > 1) { this.join.run(s, y, this.part, (int64) chunks, (int64) outputs); }
+    }
+
+    public boolean adds(int64 tokens) { return false; }
+
+    /** Not offered by this form: refuses. */
+    public void runAdd(KernelStream s, KernelBuffer<float32> y, KernelBuffer<A> w, KernelBuffer<B> x, int64 tokens, int64 rows, int64 cols) {
+        throw heap XpuLaunchException("Contract: this form does not add into its output");
     }
 }

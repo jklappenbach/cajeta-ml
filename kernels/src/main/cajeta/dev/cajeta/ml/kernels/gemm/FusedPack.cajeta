@@ -1,0 +1,263 @@
+package dev.cajeta.ml.kernels.gemm;
+
+import cajeta.lang.Cajeta;
+import cajeta.lang.Math;
+import cajeta.xpu.Barrier;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Shared;
+import cajeta.xpu.Wave;
+import cajeta.xpu.Workgroup;
+
+/** llm's fused activation packs as GPU drivers (kernel-patterns 9g.2.2): a row's RMS norm, or the GLU, with its q8_K pack in one launch. */
+public final class FusedPack {
+    public FusedPack() { return; }
+
+    /** One GLU value, `act` 1 GELU in its tanh form, else SiLU; 0 past `n`. */
+    @Device
+    static float32 gluOne(KernelBuffer<float32> g, KernelBuffer<float32> u,
+            uint32 i, uint32 n, int32 act) {
+        if (i >= n) { return 0.0f; }
+        float32 x = g[i];
+        float32 a = 0.0f;
+        if (act == 1) {
+            float32 t = 0.7978845608f * (x + 0.044715f * x * x * x);
+            float32 th = 1.0f - 2.0f / (Math.exp(2.0f * t) + 1.0f);
+            a = 0.5f * x * (1.0f + th);
+        } else {
+            a = x / (1.0f + Math.exp(0.0f - x));
+        }
+        return a * u[i];
+    }
+
+    /** llm's `rmsnormPackRowF32`: a workgroup of 256 a row normalizes it into `out` and packs it to q8_K in `packed`; `dim` whole 256s. */
+    @Kernel(targets = {"gpu"}) @Wave(width = 32)
+    public static void normPackRows(KernelBuffer<float32> out,
+            KernelBuffer<int8> packed, KernelBuffer<float32> x,
+            KernelBuffer<float32> w, uint32 dim, float32 eps,
+            int32 form) {
+        Shared<float32> part = shared float32[256];
+        Shared<int32> psum = shared int32[256];
+        uint32 lane = KernelThread.x();
+        uint32 xo = Workgroup.x() * dim;
+        int64 po = (int64) Workgroup.x() * (int64) (dim / 256) * 320L;
+        uint32 wid = lane / 32;
+        uint32 wl = lane % 32;
+        float32 ss = 0.0f;
+        uint32 i = lane;
+        while (i < dim) {
+            float32 v = x[xo + i];
+            ss = ss + v * v;
+            i = i + 256;
+        }
+        part[lane] = ss;
+        Barrier.workgroup();
+        uint32 rs = 128;
+        while (rs > 0) {
+            if (lane < rs) { part[lane] = part[lane] + part[lane + rs]; }
+            Barrier.workgroup();
+            rs = rs / 2;
+        }
+        float32 scale = 1.0f / Math.sqrt(part[0] / (float32) dim + eps);
+        uint32 blocks = dim / 256;
+        uint32 rounds = (blocks + 7) / 8;
+        uint32 r = 0;
+        while (r < rounds) {
+            uint32 bcur = r * 8 + wid;
+            float32 v0 = 0.0f; float32 v1 = 0.0f; float32 v2 = 0.0f; float32 v3 = 0.0f;
+            float32 v4 = 0.0f; float32 v5 = 0.0f; float32 v6 = 0.0f; float32 v7 = 0.0f;
+            uint32 e0 = bcur * 256 + wl * 8;
+            if (bcur < blocks) {
+                float32 w0 = w[e0]; float32 w1 = w[e0 + 1]; float32 w2 = w[e0 + 2];
+                float32 w3 = w[e0 + 3]; float32 w4 = w[e0 + 4]; float32 w5 = w[e0 + 5];
+                float32 w6 = w[e0 + 6]; float32 w7 = w[e0 + 7];
+                if (form == 1) {
+                    w0 = 1.0f + w0; w1 = 1.0f + w1; w2 = 1.0f + w2; w3 = 1.0f + w3;
+                    w4 = 1.0f + w4; w5 = 1.0f + w5; w6 = 1.0f + w6; w7 = 1.0f + w7;
+                }
+                v0 = x[xo + e0] * scale * w0;
+                v1 = x[xo + e0 + 1] * scale * w1;
+                v2 = x[xo + e0 + 2] * scale * w2;
+                v3 = x[xo + e0 + 3] * scale * w3;
+                v4 = x[xo + e0 + 4] * scale * w4;
+                v5 = x[xo + e0 + 5] * scale * w5;
+                v6 = x[xo + e0 + 6] * scale * w6;
+                v7 = x[xo + e0 + 7] * scale * w7;
+                out[xo + e0] = v0; out[xo + e0 + 1] = v1; out[xo + e0 + 2] = v2; out[xo + e0 + 3] = v3;
+                out[xo + e0 + 4] = v4; out[xo + e0 + 5] = v5; out[xo + e0 + 6] = v6; out[xo + e0 + 7] = v7;
+            }
+            float32 amax = 0.0f;
+            float32 av = v0; if (av < 0.0f) { av = 0.0f - av; } if (av > amax) { amax = av; }
+            av = v1; if (av < 0.0f) { av = 0.0f - av; } if (av > amax) { amax = av; }
+            av = v2; if (av < 0.0f) { av = 0.0f - av; } if (av > amax) { amax = av; }
+            av = v3; if (av < 0.0f) { av = 0.0f - av; } if (av > amax) { amax = av; }
+            av = v4; if (av < 0.0f) { av = 0.0f - av; } if (av > amax) { amax = av; }
+            av = v5; if (av < 0.0f) { av = 0.0f - av; } if (av > amax) { amax = av; }
+            av = v6; if (av < 0.0f) { av = 0.0f - av; } if (av > amax) { amax = av; }
+            av = v7; if (av < 0.0f) { av = 0.0f - av; } if (av > amax) { amax = av; }
+            float32 bmax = Wave.reduceMaxF32(amax);
+            float32 inv = 0.0f;
+            if (bmax > 0.0f) { inv = 127.0f / bmax; }
+            int64 ob = po + (int64) bcur * 320L;
+            int32 sm = 0;
+            if (bcur < blocks) {
+                int32 q0 = (int32) Math.round(v0 * inv);
+                int32 q1 = (int32) Math.round(v1 * inv);
+                int32 q2 = (int32) Math.round(v2 * inv);
+                int32 q3 = (int32) Math.round(v3 * inv);
+                int32 q4 = (int32) Math.round(v4 * inv);
+                int32 q5 = (int32) Math.round(v5 * inv);
+                int32 q6 = (int32) Math.round(v6 * inv);
+                int32 q7 = (int32) Math.round(v7 * inv);
+                int64 qo = ob + (int64) (wl * 8);
+                packed[qo] = (int8) q0; packed[qo + 1L] = (int8) q1;
+                packed[qo + 2L] = (int8) q2; packed[qo + 3L] = (int8) q3;
+                packed[qo + 4L] = (int8) q4; packed[qo + 5L] = (int8) q5;
+                packed[qo + 6L] = (int8) q6; packed[qo + 7L] = (int8) q7;
+                sm = q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7;
+            }
+            psum[lane] = sm;
+            Barrier.workgroup();
+            if (bcur < blocks && wl < 8) {
+                uint32 base = wid * 32 + wl * 4;
+                int32 tsum = psum[base] + psum[base + 1]
+                           + psum[base + 2] + psum[base + 3];
+                int64 so = ob + 256L + (int64) (wl * 4);
+                int32 b0 = tsum & 255;
+                int32 b1 = (tsum >> 8) & 255;
+                int32 b2 = (tsum >> 16) & 255;
+                int32 b3 = (tsum >> 24) & 255;
+                if (b0 > 127) { b0 = b0 - 256; }
+                if (b1 > 127) { b1 = b1 - 256; }
+                if (b2 > 127) { b2 = b2 - 256; }
+                if (b3 > 127) { b3 = b3 - 256; }
+                packed[so] = (int8) b0;
+                packed[so + 1L] = (int8) b1;
+                packed[so + 2L] = (int8) b2;
+                packed[so + 3L] = (int8) b3;
+            }
+            if (bcur < blocks && wl == 0) {
+                float32 dsc = bmax / 127.0f;
+                int32 db = Cajeta.f32ToBits(dsc);
+                int32 e1 = db & 255;
+                int32 e2 = (db >> 8) & 255;
+                int32 e3 = (db >> 16) & 255;
+                int32 e4 = (db >> 24) & 255;
+                if (e1 > 127) { e1 = e1 - 256; }
+                if (e2 > 127) { e2 = e2 - 256; }
+                if (e3 > 127) { e3 = e3 - 256; }
+                if (e4 > 127) { e4 = e4 - 256; }
+                packed[ob + 288L] = (int8) e1;
+                packed[ob + 289L] = (int8) e2;
+                packed[ob + 290L] = (int8) e3;
+                packed[ob + 291L] = (int8) e4;
+            }
+            Barrier.workgroup();
+            r = r + 1;
+        }
+    }
+
+    /** llm's `gluPackF32`: a wave a 256-value block writes `act(g) * u` to `out` and its q8_K pack to `packed`. */
+    @Kernel(targets = {"gpu"}) @Wave(width = 32)
+    public static void gluPack(KernelBuffer<float32> out,
+            KernelBuffer<int8> packed, KernelBuffer<float32> g,
+            KernelBuffer<float32> u, uint32 blocks, uint32 n, int32 act) {
+        Shared<int32> psum = shared int32[32];
+        uint32 lane = KernelThread.x();
+        uint32 blk = Workgroup.x();
+        if (blk < blocks) {
+            uint32 e0 = blk * 256 + lane * 8;
+            int64 ob = (int64) blk * 320L;
+            float32 v0 = FusedPack.gluOne(g, u, e0, n, act);
+            float32 v1 = FusedPack.gluOne(g, u, e0 + 1, n, act);
+            float32 v2 = FusedPack.gluOne(g, u, e0 + 2, n, act);
+            float32 v3 = FusedPack.gluOne(g, u, e0 + 3, n, act);
+            float32 v4 = FusedPack.gluOne(g, u, e0 + 4, n, act);
+            float32 v5 = FusedPack.gluOne(g, u, e0 + 5, n, act);
+            float32 v6 = FusedPack.gluOne(g, u, e0 + 6, n, act);
+            float32 v7 = FusedPack.gluOne(g, u, e0 + 7, n, act);
+            if (e0 < n) {
+                out[e0] = v0; out[e0 + 1] = v1; out[e0 + 2] = v2;
+                out[e0 + 3] = v3; out[e0 + 4] = v4; out[e0 + 5] = v5;
+                out[e0 + 6] = v6; out[e0 + 7] = v7;
+            }
+            float32 amax = 0.0f;
+            float32 av = v0; if (av < 0.0f) { av = 0.0f - av; } if (av > amax) { amax = av; }
+            av = v1; if (av < 0.0f) { av = 0.0f - av; } if (av > amax) { amax = av; }
+            av = v2; if (av < 0.0f) { av = 0.0f - av; } if (av > amax) { amax = av; }
+            av = v3; if (av < 0.0f) { av = 0.0f - av; } if (av > amax) { amax = av; }
+            av = v4; if (av < 0.0f) { av = 0.0f - av; } if (av > amax) { amax = av; }
+            av = v5; if (av < 0.0f) { av = 0.0f - av; } if (av > amax) { amax = av; }
+            av = v6; if (av < 0.0f) { av = 0.0f - av; } if (av > amax) { amax = av; }
+            av = v7; if (av < 0.0f) { av = 0.0f - av; } if (av > amax) { amax = av; }
+            float32 bmax = Wave.reduceMaxF32(amax);
+            float32 inv = 0.0f;
+            if (bmax > 0.0f) { inv = 127.0f / bmax; }
+            int32 q0 = (int32) Math.round(v0 * inv);
+            int32 q1 = (int32) Math.round(v1 * inv);
+            int32 q2 = (int32) Math.round(v2 * inv);
+            int32 q3 = (int32) Math.round(v3 * inv);
+            int32 q4 = (int32) Math.round(v4 * inv);
+            int32 q5 = (int32) Math.round(v5 * inv);
+            int32 q6 = (int32) Math.round(v6 * inv);
+            int32 q7 = (int32) Math.round(v7 * inv);
+            int64 qo = ob + (int64) (lane * 8);
+            packed[qo] = (int8) q0; packed[qo + 1L] = (int8) q1;
+            packed[qo + 2L] = (int8) q2; packed[qo + 3L] = (int8) q3;
+            packed[qo + 4L] = (int8) q4; packed[qo + 5L] = (int8) q5;
+            packed[qo + 6L] = (int8) q6; packed[qo + 7L] = (int8) q7;
+            psum[lane] = q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7;
+            Barrier.workgroup();
+            if (lane < 8) {
+                uint32 base = lane * 4;
+                int32 tot = psum[base] + psum[base + 1]
+                          + psum[base + 2] + psum[base + 3];
+                int64 so = ob + 256L + (int64) (lane * 4);
+                int32 b0 = tot & 255;
+                int32 b1 = (tot >> 8) & 255;
+                int32 b2 = (tot >> 16) & 255;
+                int32 b3 = (tot >> 24) & 255;
+                if (b0 > 127) { b0 = b0 - 256; }
+                if (b1 > 127) { b1 = b1 - 256; }
+                if (b2 > 127) { b2 = b2 - 256; }
+                if (b3 > 127) { b3 = b3 - 256; }
+                packed[so] = (int8) b0;
+                packed[so + 1L] = (int8) b1;
+                packed[so + 2L] = (int8) b2;
+                packed[so + 3L] = (int8) b3;
+            }
+            if (lane == 0) {
+                float32 dsc = bmax / 127.0f;
+                int32 db = Cajeta.f32ToBits(dsc);
+                int32 e1 = db & 255;
+                int32 e2 = (db >> 8) & 255;
+                int32 e3 = (db >> 16) & 255;
+                int32 e4 = (db >> 24) & 255;
+                if (e1 > 127) { e1 = e1 - 256; }
+                if (e2 > 127) { e2 = e2 - 256; }
+                if (e3 > 127) { e3 = e3 - 256; }
+                if (e4 > 127) { e4 = e4 - 256; }
+                packed[ob + 288L] = (int8) e1;
+                packed[ob + 289L] = (int8) e2;
+                packed[ob + 290L] = (int8) e3;
+                packed[ob + 291L] = (int8) e4;
+            }
+        }
+    }
+
+    /** `normPackRows` over `rows` rows of `dim`, `form` 1 for `x·(1 + w)`; queued on `s`. */
+    public static void normPackOn(KernelStream s, KernelBuffer<float32> out, KernelBuffer<int8> packed, KernelBuffer<float32> x,
+            KernelBuffer<float32> w, int64 rows, int64 dim, float32 eps, int32 form) {
+        normPackRows.launch(s, grid: [(uint32) rows], block: [256])(out, packed, x, w, (uint32) dim, eps, form);
+    }
+
+    /** `gluPack` over `n` values (whole 256s), `gelu` for the tanh GELU, else SiLU; `out` may be `g`; queued on `s`. */
+    public static void gluPackOn(KernelStream s, KernelBuffer<float32> out, KernelBuffer<int8> packed, KernelBuffer<float32> g,
+            KernelBuffer<float32> u, int64 n, boolean gelu) {
+        uint32 blocks = (uint32) (n / 256L);
+        int32 act = 0;
+        if (gelu) { act = 1; }
+        gluPack.launch(s, grid: [blocks], block: [32])(out, packed, g, u, blocks, (uint32) n, act);
+    }
+}

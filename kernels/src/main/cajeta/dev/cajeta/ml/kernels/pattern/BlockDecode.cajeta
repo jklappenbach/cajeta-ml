@@ -7,11 +7,14 @@ import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import dev.cajeta.ml.kernels.gemm.BlockGemvWave;
 
-/** llm's decode mat-vec members for K format `P` (rows a wave 1, 2 or 4, 2 or 4 waves a workgroup), one chosen by timing at first use of a shape. */
+/** llm's decode mat-vec members for K format `P` (rows a wave 1, 2 or 4, with or without the next block's loads issued early, 2 or 4 waves a workgroup), one chosen by timing at first use of a shape. */
 public final class BlockDecode<P> implements QuantGemv {
     BlockGemvWave<P, 1, 0> m1;
     BlockGemvWave<P, 2, 0> m2;
     BlockGemvWave<P, 4, 0> m4;
+    BlockGemvWave<P, 1, 1> p1;
+    BlockGemvWave<P, 2, 1> p2;
+    BlockGemvWave<P, 4, 1> p4;
     int64[] keys;
     int32[] picks;
     int32 known;
@@ -24,6 +27,9 @@ public final class BlockDecode<P> implements QuantGemv {
         this.m1 #= heap BlockGemvWave<P, 1, 0>();
         this.m2 #= heap BlockGemvWave<P, 2, 0>();
         this.m4 #= heap BlockGemvWave<P, 4, 0>();
+        this.p1 #= heap BlockGemvWave<P, 1, 1>();
+        this.p2 #= heap BlockGemvWave<P, 2, 1>();
+        this.p4 #= heap BlockGemvWave<P, 4, 1>();
         this.keys #= heap int64[64];
         this.picks #= heap int32[64];
         this.known = 0;
@@ -41,22 +47,29 @@ public final class BlockDecode<P> implements QuantGemv {
 
     public int64 fileBytes(int64 rows, int64 cols) { return rows * (cols / 256L) * (int64) P.blockBytes(); }
 
-    /** Member `m` (rows a wave 1, 2, 4 by index 0 to 2, then 2 or 4 waves a workgroup by `m / 3`) for `tokens` rows. */
-    void launch(int32 m, KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp, int64 tokens, int64 rows, int64 cols) {
+    /** Member `m`: rows a wave 1, 2, 4 by `m % 3`, prefetching when `m % 6` is 3 or more, 4 waves a workgroup when `m` is 6 or more, else 2. */
+    void launch(int32 m, KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp, int64 tokens, int64 rows, int64 cols, boolean accum) {
         int64 wv = (int64) Device.waveSize();
         int64 wpb = 2L;
-        if (m >= 3) { wpb = 4L; }
+        if (m >= 6) { wpb = 4L; }
         int32 r = m % 3;
+        boolean pf = m % 6 >= 3;
         int64 xs = cols / 256L * 320L;
         if (tokens == 1L) {
-            if (r == 0) { this.m1.runOn(s, y, w, xp, rows, cols, 0L, false, wpb, wv); }
-            else if (r == 1) { this.m2.runOn(s, y, w, xp, rows, cols, 0L, false, wpb, wv); }
-            else { this.m4.runOn(s, y, w, xp, rows, cols, 0L, false, wpb, wv); }
+            if (!pf && r == 0) { this.m1.runOn(s, y, w, xp, rows, cols, 0L, accum, wpb, wv); }
+            else if (!pf && r == 1) { this.m2.runOn(s, y, w, xp, rows, cols, 0L, accum, wpb, wv); }
+            else if (!pf) { this.m4.runOn(s, y, w, xp, rows, cols, 0L, accum, wpb, wv); }
+            else if (r == 0) { this.p1.runOn(s, y, w, xp, rows, cols, 0L, accum, wpb, wv); }
+            else if (r == 1) { this.p2.runOn(s, y, w, xp, rows, cols, 0L, accum, wpb, wv); }
+            else { this.p4.runOn(s, y, w, xp, rows, cols, 0L, accum, wpb, wv); }
             return;
         }
-        if (r == 0) { this.m1.runColsOn(s, y, w, xp, rows, cols, 0L, tokens, rows, xs, false, wpb, wv); }
-        else if (r == 1) { this.m2.runColsOn(s, y, w, xp, rows, cols, 0L, tokens, rows, xs, false, wpb, wv); }
-        else { this.m4.runColsOn(s, y, w, xp, rows, cols, 0L, tokens, rows, xs, false, wpb, wv); }
+        if (!pf && r == 0) { this.m1.runColsOn(s, y, w, xp, rows, cols, 0L, tokens, rows, xs, accum, wpb, wv); }
+        else if (!pf && r == 1) { this.m2.runColsOn(s, y, w, xp, rows, cols, 0L, tokens, rows, xs, accum, wpb, wv); }
+        else if (!pf) { this.m4.runColsOn(s, y, w, xp, rows, cols, 0L, tokens, rows, xs, accum, wpb, wv); }
+        else if (r == 0) { this.p1.runColsOn(s, y, w, xp, rows, cols, 0L, tokens, rows, xs, accum, wpb, wv); }
+        else if (r == 1) { this.p2.runColsOn(s, y, w, xp, rows, cols, 0L, tokens, rows, xs, accum, wpb, wv); }
+        else { this.p4.runColsOn(s, y, w, xp, rows, cols, 0L, tokens, rows, xs, accum, wpb, wv); }
     }
 
     /** The member for `tokens` by `rows` by `cols`: remembered, else each timed three times on `w` and `xp` into scratch. */
@@ -75,12 +88,12 @@ public final class BlockDecode<P> implements QuantGemv {
         int32 best = 0;
         int64 bestNs = 0L;
         int32 m = 0;
-        while (m < 6) {
-            this.launch(m, s, this.scratch, w, xp, tokens, rows, cols);
+        while (m < 12) {
+            this.launch(m, s, this.scratch, w, xp, tokens, rows, cols, false);
             s.sync();
             int64 t0 = Clock.nanoTime();
             int32 k = 0;
-            while (k < 3) { this.launch(m, s, this.scratch, w, xp, tokens, rows, cols); k = k + 1; }
+            while (k < 3) { this.launch(m, s, this.scratch, w, xp, tokens, rows, cols, false); k = k + 1; }
             s.sync();
             int64 ns = Clock.nanoTime() - t0;
             if (m == 0 || ns < bestNs) { best = m; bestNs = ns; }
@@ -94,20 +107,24 @@ public final class BlockDecode<P> implements QuantGemv {
         return best;
     }
 
-    public void run(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp, int64 tokens, int64 rows, int64 cols) {
+    public void run(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp, int64 tokens, int64 rows, int64 cols, boolean accum) {
         int32 m = this.choose(s, w, xp, tokens, rows, cols);
         this.last = m;
         this.lastCols = tokens > 1L;
-        this.launch(m, s, y, w, xp, tokens, rows, cols);
+        this.launch(m, s, y, w, xp, tokens, rows, cols, accum);
     }
 
     public #String kernel() {
         int32 r = this.last % 3;
+        boolean pf = this.last % 6 >= 3;
         String k #= "";
-        if (r == 0) { if (this.lastCols) { k #= this.m1.colsKernel(); } else { k #= this.m1.kernel(); } }
-        else if (r == 1) { if (this.lastCols) { k #= this.m2.colsKernel(); } else { k #= this.m2.kernel(); } }
-        else { if (this.lastCols) { k #= this.m4.colsKernel(); } else { k #= this.m4.kernel(); } }
-        if (this.last >= 3) { return k + " (4 waves)"; }
+        if (!pf && r == 0) { if (this.lastCols) { k #= this.m1.colsKernel(); } else { k #= this.m1.kernel(); } }
+        else if (!pf && r == 1) { if (this.lastCols) { k #= this.m2.colsKernel(); } else { k #= this.m2.kernel(); } }
+        else if (!pf) { if (this.lastCols) { k #= this.m4.colsKernel(); } else { k #= this.m4.kernel(); } }
+        else if (r == 0) { if (this.lastCols) { k #= this.p1.colsKernel(); } else { k #= this.p1.kernel(); } }
+        else if (r == 1) { if (this.lastCols) { k #= this.p2.colsKernel(); } else { k #= this.p2.kernel(); } }
+        else { if (this.lastCols) { k #= this.p4.colsKernel(); } else { k #= this.p4.kernel(); } }
+        if (this.last >= 6) { return k + " (4 waves)"; }
         return k + " (2 waves)";
     }
 }
