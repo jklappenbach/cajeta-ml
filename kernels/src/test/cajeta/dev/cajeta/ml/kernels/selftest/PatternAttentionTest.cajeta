@@ -226,14 +226,15 @@ public class PatternAttentionTest {
         AttendRange c #= Causal.of(37, 0, 0, 0);
         String ks #= st.kernelFor(c);
         String kf #= fr.kernelFor(c);
-        Assert.isTrue(!ks.startsWith("prefillTile"));
-        if (tile) { Assert.isTrue(kf.startsWith("prefillTile128")); }
+        Assert.isTrue(!ks.equals("prefillTile128"));
+        if (tile) { Assert.isTrue(kf.equals("prefillTile128")); Assert.isTrue(ks.equals("prefillTile128Split")); }
         PatternAttentionTest.causalCase(st, 128L, 4, 37, 0, 0, 0, 0.0001);
         PatternAttentionTest.spanCase(st, 128L, 4, 1, 0, 150, 0.0001);
         AttentionPlan sw #= PatternAttentionTest.plan(256L, 2, false);
         AttendRange cw #= Causal.of(9, 0, 100, 0);
         String kw #= sw.kernelFor(cw);
-        Assert.isTrue(!kw.startsWith("prefillTile"));
+        Assert.isTrue(!kw.equals("prefillTile256"));
+        if (tile) { Assert.isTrue(kw.equals("prefillTile256Split")); }
         PatternAttentionTest.causalCase(sw, 256L, 2, 9, 100, 0, 0, 0.0001);
         PatternAttentionTest.spanCase(sw, 256L, 2, 1, 0, 150, 0.0001);
         boolean threw = false;
@@ -371,7 +372,7 @@ public class PatternAttentionTest {
         AttnPrefillRowsTest.verify(got, qh, kh, vh, tab, group, rows, startPos, window, hd, PatternAttentionTest.scale(), 0.0001);
     }
 
-    /** On a GPU a range no prefill or decode driver serves runs the decode wave a row: any prefill under `Stable` and a `Span` of several rows; a windowed prefill under `Free` runs the tile. */
+    /** On a GPU a `Span` of several rows runs the decode wave a row; prefill under `Stable` runs the tiles' split members, under `Free` the float16 tiles, windowed or not. */
     @Test
     public void onAGpuTheDecodeWaveServesTheOtherRanges() {
         if (!Device.kernelUsable("AttnDecodeWave_4_4_16_4_16_decodeRows")) { return; }
@@ -388,9 +389,13 @@ public class PatternAttentionTest {
         String k4 #= sw.kernelFor(whole);
         if (Device.kernelUsable("prefillTile128")) { Assert.isTrue(k1.startsWith("prefillTile128")); }
         else { Assert.isTrue(k1.startsWith("AttnDecodeWave_4_4_16_4_16_decodeRows")); }
-        Assert.isTrue(k2.startsWith("AttnDecodeWave_4_4_16_4_16_decodeRows"));
+        Assert.isTrue(k2.startsWith("prefillTile128Split") || k2.startsWith("AttnDecodeWave_4_4_16_4_16_decodeRows"));
         Assert.isTrue(k3.startsWith("AttnDecodeWave_4_4_16_4_16_decodeRows"));
-        Assert.isTrue(k4.startsWith("AttnDecodeWave_2_8_16_1_8_decodeRows"));
+        Assert.isTrue(k4.startsWith("prefillTile256Split") || k4.startsWith("AttnDecodeWave_2_8_16_1_8_decodeRows"));
+        AttendRange odd #= Causal.of(9, 0, 280, 0);
+        AttentionPlan st3 #= PatternAttentionTest.plan(128L, 3, false);
+        String k5 #= st3.kernelFor(odd);
+        Assert.isTrue(k5.startsWith("FoldBoundItems_"));
         Assert.isTrue(!fr.definitionFor(windowed));
         PatternAttentionTest.causalCase(fr, 128L, 4, 40, 250, 70, 2, 0.005);
         PatternAttentionTest.causalCase(st, 128L, 4, 40, 250, 70, 2, 0.0001);

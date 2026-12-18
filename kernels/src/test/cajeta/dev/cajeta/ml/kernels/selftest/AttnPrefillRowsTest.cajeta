@@ -15,7 +15,7 @@ import dev.cajeta.ml.kernels.testing.ValueCheck;
 public class AttnPrefillRowsTest {
     public AttnPrefillRowsTest() { return; }
 
-    /** Driver `kind` (0 the one-key rows at 128, 1 the chunks, 2 the GPU tile) at head size `hd`: 2 kv heads of `group` query heads, `rows` query rows from `startPos`, `window` (0 the whole range), keys on 5 permuted pages of 64, each output within `tol`. */
+    /** Driver `kind` (0 the one-key rows at 128, 1 the chunks, 2 the GPU tile, 3 its split member) at head size `hd`: 2 kv heads of `group` query heads, `rows` query rows from `startPos`, `window` (0 the whole range), keys on 5 permuted pages of 64, each output within `tol`. */
     static void check(int64 hd, int32 kind, int32 group, int32 rows, int32 startPos, int32 window, float64 tol) {
         int32 nKv = 2;
         int32 nH = nKv * group;
@@ -46,7 +46,11 @@ public class AttnPrefillRowsTest {
         pt.upload(tab);
         float32 scale = 0.0883883f;
         KernelStream s #= KernelStream.current();
-        if (kind == 2 && hd == 128L) {
+        if (kind == 3 && hd == 128L) {
+            AttnPrefillTile.run128SplitOn(s, out, q, k, v, pt, 0, rows, nH, nKv, startPos, scale, window);
+        } else if (kind == 3) {
+            AttnPrefillTile.run256SplitOn(s, out, q, k, v, pt, 0, rows, nH, nKv, startPos, scale, window);
+        } else if (kind == 2 && hd == 128L) {
             AttnPrefillTile.run128On(s, out, q, k, v, pt, 0, rows, nH, nKv, startPos, scale, window);
         } else if (kind == 2) {
             AttnPrefillTile.run256On(s, out, q, k, v, pt, 0, rows, nH, nKv, startPos, scale, window);
@@ -138,6 +142,21 @@ public class AttnPrefillRowsTest {
         AttnPrefillRowsTest.check(128L, 2, 2, 9, 280, 100, 0.005);
         AttnPrefillRowsTest.check(256L, 2, 4, 37, 0, 0, 0.005);
         AttnPrefillRowsTest.check(256L, 2, 4, 40, 250, 70, 0.005);
+        ValueCheck.credit(m);
+    }
+
+    /** kernel-patterns 9b.2.5: the tiles' split members round no operand to float16, so they hold the float32 bound. */
+    @Test
+    public void theSplitTilesHoldTheFloat32Bound() {
+        String kn = "prefillTile128Split";
+        if (!Device.kernelUsable(kn)) { DeviceSkip.noKernel(kn, "the split prefill tiles are the GPU's (kernel-patterns 9b.2.5)"); return; }
+        int64[] m #= ValueCheck.mark();
+        AttnPrefillRowsTest.check(128L, 3, 4, 37, 0, 0, 0.0001);
+        AttnPrefillRowsTest.check(128L, 3, 4, 40, 250, 70, 0.0001);
+        AttnPrefillRowsTest.check(128L, 3, 2, 9, 280, 100, 0.0001);
+        AttnPrefillRowsTest.check(256L, 3, 4, 37, 0, 0, 0.0001);
+        AttnPrefillRowsTest.check(256L, 3, 4, 40, 250, 70, 0.0001);
+        AttnPrefillRowsTest.check(256L, 3, 2, 9, 280, 0, 0.0001);
         ValueCheck.credit(m);
     }
 }

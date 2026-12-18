@@ -22,7 +22,8 @@ import dev.cajeta.ml.kernels.pattern.piece.SpanRange;
  * the scaled scores, laid out as the query. The definition is {@link AttendFold} joined by
  * {@link AttendJoin}; at head sizes 128 and 256 the plan runs a tuned driver where one fits the
  * range, the head ratio, the device and the order contract: the prefill drivers, the decode
- * drivers, and on a GPU the decode wave a row for any other range.
+ * drivers, and on a GPU the decode wave a row for any other range. Under `Stable` the GPU
+ * prefill runs the tiles' split members, which round no operand to float16.
  */
 public final class AttentionPlan {
     public static final int32 ITEMS = 0;
@@ -33,6 +34,7 @@ public final class AttentionPlan {
     public static final int32 PREFILL_CHUNKS = 5;
     public static final int32 PREFILL_TILE = 6;
     public static final int32 ROWS_WAVE = 7;
+    public static final int32 PREFILL_SPLIT = 8;
 
     int32 hd;
     int32 nH;
@@ -48,6 +50,8 @@ public final class AttentionPlan {
     boolean hasPre256;
     boolean hasTile128;
     boolean hasTile256;
+    boolean hasSplit128;
+    boolean hasSplit256;
     AttnDecodeRows<128> rows128;
     AttnDecodeWave<4, 4, 16, 4, 16> wave128;
     AttnDecodeWave<2, 8, 16, 1, 8> wave256;
@@ -93,6 +97,8 @@ public final class AttentionPlan {
         this.hasPre256 = Raw.serves(k5);
         this.hasTile128 = Raw.serves("prefillTile128");
         this.hasTile256 = Raw.serves("prefillTile256");
+        this.hasSplit128 = Raw.serves("prefillTile128Split");
+        this.hasSplit256 = Raw.serves("prefillTile256Split");
         this.part = null;
         this.partLen = 0L;
         this.keys = null;
@@ -114,10 +120,12 @@ public final class AttentionPlan {
             if (this.hd == 128) {
                 if (this.hasPre128) { return AttentionPlan.PREFILL_ROWS; }
                 if (this.rounding && 64 % this.group == 0 && this.hasTile128) { return AttentionPlan.PREFILL_TILE; }
+                if (64 % this.group == 0 && this.hasSplit128) { return AttentionPlan.PREFILL_SPLIT; }
             }
             if (this.hd == 256) {
                 if (this.hasPre256) { return AttentionPlan.PREFILL_CHUNKS; }
                 if (this.rounding && 32 % this.group == 0 && this.hasTile256) { return AttentionPlan.PREFILL_TILE; }
+                if (32 % this.group == 0 && this.hasSplit256) { return AttentionPlan.PREFILL_SPLIT; }
             }
             return this.rowsForm();
         }
@@ -163,6 +171,10 @@ public final class AttentionPlan {
             if (this.hd == 128) { return "prefillTile128".clone(); }
             return "prefillTile256".clone();
         }
+        if (form == AttentionPlan.PREFILL_SPLIT) {
+            if (this.hd == 128) { return "prefillTile128Split".clone(); }
+            return "prefillTile256Split".clone();
+        }
         if (range.kind == AttendRange.CAUSAL) { return this.causal.kernel(); }
         return this.span.kernel();
     }
@@ -170,7 +182,7 @@ public final class AttentionPlan {
     /** How many runs each row's positions are folded in before the join: the plan's choice from the device, 1 for a form that needs none. */
     public int32 splitsFor(AttendRange range) {
         int32 form = this.formFor(range);
-        if (form == AttentionPlan.PREFILL_ROWS || form == AttentionPlan.PREFILL_CHUNKS || form == AttentionPlan.PREFILL_TILE) { return 1; }
+        if (form == AttentionPlan.PREFILL_ROWS || form == AttentionPlan.PREFILL_CHUNKS || form == AttentionPlan.PREFILL_TILE || form == AttentionPlan.PREFILL_SPLIT) { return 1; }
         int32 units = Device.multiprocessorCount();
         if (units < 1) { units = 16; }
         int32 lanes = 16 * units;
@@ -243,7 +255,7 @@ public final class AttentionPlan {
     public void run(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> q, AttendRange range) {
         this.ready(range);
         int32 form = this.formFor(range);
-        if (form == AttentionPlan.PREFILL_ROWS || form == AttentionPlan.PREFILL_CHUNKS || form == AttentionPlan.PREFILL_TILE) {
+        if (form == AttentionPlan.PREFILL_ROWS || form == AttentionPlan.PREFILL_CHUNKS || form == AttentionPlan.PREFILL_TILE || form == AttentionPlan.PREFILL_SPLIT) {
             int32 startPos = range.a;
             int32 window = range.b;
             if (range.kind == AttendRange.SPAN) {
@@ -255,6 +267,10 @@ public final class AttentionPlan {
                 this.pre128.runOn(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window, 8);
             } else if (form == AttentionPlan.PREFILL_CHUNKS) {
                 this.pre256.runOn(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window, 8);
+            } else if (form == AttentionPlan.PREFILL_SPLIT && this.hd == 128) {
+                AttnPrefillTile.run128SplitOn(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window);
+            } else if (form == AttentionPlan.PREFILL_SPLIT) {
+                AttnPrefillTile.run256SplitOn(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window);
             } else if (this.hd == 128) {
                 AttnPrefillTile.run128On(s, out, q, this.keys, this.values, this.pages, range.pgBase, range.rows, this.nH, this.nKv, startPos, this.scale, window);
             } else {
