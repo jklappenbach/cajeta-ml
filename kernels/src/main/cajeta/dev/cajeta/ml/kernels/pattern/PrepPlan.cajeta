@@ -1,0 +1,138 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.ml.kernels.attn.AttnPrep;
+import dev.cajeta.ml.kernels.pattern.piece.RmsScale;
+import dev.cajeta.ml.kernels.pattern.piece.RmsScaleCentered;
+import dev.cajeta.ml.kernels.pattern.piece.SumSq;
+
+/** Prepares a step's query, key and value rows for attention: the optional per-head norm, rotation, and the keys and values stored in the cache (kernel-patterns spec 15.1.15 to 15.1.17). */
+public final class PrepPlan {
+    public static final int32 ROWS = 0;
+    public static final int32 DECODE = 1;
+    public static final int32 DECODE_CPU = 2;
+    public static final int32 BATCH = 3;
+    public static final int32 NORM_ROWS = 4;
+
+    int32 nH;
+    int32 nKv;
+    int32 hd;
+    KernelBuffer<float32> inv;
+    KernelBuffer<float32> qw;
+    KernelBuffer<float32> kw;
+    boolean normed;
+    float32 eps;
+    int32 form;
+    RowPlan<float32> normPlan;
+    KernelBuffer<float32> cs;
+    KernelBuffer<int32> none;
+    boolean hasDecode;
+    boolean hasDecodeCpu;
+    boolean hasBatch;
+    boolean hasNormRows;
+
+    /** Refuses an odd head size and fewer than `headSize / 2` inverse frequencies. */
+    public PrepPlan(Heads h, ^Rotary r) {
+        if (h.headSize % 2 != 0) { throw heap XpuLaunchException("attendPrep: a head size of " + h.headSize + " is odd"); }
+        int64 half = (int64) (h.headSize / 2);
+        int64 have = (int64) r.invFreq.length();
+        if (have < half) {
+            throw heap XpuLaunchException("attendPrep: " + have + " inverse frequencies for a head size of " + h.headSize + ", which needs " + half);
+        }
+        this.nH = h.nH;
+        this.nKv = h.nKv;
+        this.hd = h.headSize;
+        this.inv = r.invFreq;
+        this.qw = r.invFreq;
+        this.kw = r.invFreq;
+        this.normed = false;
+        this.eps = 0.0f;
+        this.form = Norm.PLAIN;
+        this.normPlan = null;
+        this.cs #= heap KernelBuffer<float32>((uint64) 128L);
+        this.none #= heap KernelBuffer<int32>((uint64) 4L);
+        this.hasDecode = this.hd <= 256 && Device.kernelUsable("prepDecode");
+        this.hasDecodeCpu = this.hd == 128 && Device.kernelUsable("prepDecodeCpu");
+        this.hasBatch = this.hd <= 256 && Device.kernelUsable("prepBatch");
+        this.hasNormRows = this.hd <= 256 && Device.kernelUsable("prepNormRows");
+    }
+
+    /** Queries and keys are RMS-normalized per head by `qw` and `kw` before rotation, in `form` (`Norm.PLAIN` or `Norm.ZERO_CENTERED`). */
+    public void norm(^KernelBuffer<float32> qw, ^KernelBuffer<float32> kw, float32 eps, int32 form) {
+        if (form != Norm.PLAIN && form != Norm.ZERO_CENTERED) { throw heap XpuLaunchException("attendPrep: a norm form of " + form); }
+        this.qw = qw;
+        this.kw = kw;
+        this.normed = true;
+        this.eps = eps;
+        this.form = form;
+        if (form == Norm.PLAIN) { this.normPlan #= heap RowChainPlan<SumSq, RmsScale, Rows, Stable, float32>(); }
+        else { this.normPlan #= heap RowChainPlan<SumSq, RmsScaleCentered, Rows, Stable, float32>(); }
+    }
+
+    /** The form `at` runs: llm's fused decode or batch kernel where one serves, on a GPU the fused norm rows kernel when norms are given, else the norm row chain and `prepRows`. */
+    public int32 formFor(At at) {
+        if (at.kind == At.ROWS) {
+            if (this.hasBatch) { return PrepPlan.BATCH; }
+            return PrepPlan.ROWS;
+        }
+        if (at.rows == 1) {
+            if (this.hasDecodeCpu) { return PrepPlan.DECODE_CPU; }
+            if (this.hasDecode) { return PrepPlan.DECODE; }
+        }
+        if (this.normed && this.hasNormRows) { return PrepPlan.NORM_ROWS; }
+        return PrepPlan.ROWS;
+    }
+
+    /** Whether `at` runs the general form. */
+    public boolean definitionFor(At at) { return this.formFor(at) == PrepPlan.ROWS; }
+
+    /** The kernels `at` runs, joined by `+`. */
+    public #String kernelFor(At at) {
+        int32 f = this.formFor(at);
+        if (f == PrepPlan.DECODE_CPU) { return "prepDecodeCpu"; }
+        if (f == PrepPlan.DECODE) { return "prepDecode"; }
+        if (f == PrepPlan.BATCH) { return "prepBatch"; }
+        if (f == PrepPlan.NORM_ROWS) { return "prepNormRows"; }
+        if (this.normed) { return this.normPlan.kernel() + "+prepRows"; }
+        return "prepRows";
+    }
+
+    /** Prepares `at`'s rows of `q`, `k` and `v` in place and stores the keys and values in `keys` and `values` through `pages`. */
+    public void run(KernelStream s, KernelBuffer<float32> q, KernelBuffer<float32> k, KernelBuffer<float32> v,
+            KernelBuffer<float16> keys, KernelBuffer<float16> values, KernelBuffer<int32> pages, At at) {
+        int32 f = this.formFor(at);
+        if (f == PrepPlan.DECODE_CPU) {
+            AttnPrep.runDecodeCpuOn(s, q, k, v, keys, values, pages, this.qw, this.kw, this.inv, this.cs, this.nH, this.nKv,
+                this.normed, this.eps, this.form, at.pgBase, at.startPos);
+            return;
+        }
+        if (f == PrepPlan.DECODE) {
+            AttnPrep.runDecodeOn(s, q, k, v, keys, values, pages, this.qw, this.kw, this.inv, this.nH, this.nKv, this.hd,
+                this.normed, this.eps, this.form, at.pgBase, at.startPos);
+            return;
+        }
+        if (f == PrepPlan.BATCH) {
+            AttnPrep.runBatchOn(s, q, k, v, keys, values, pages, this.qw, this.kw, this.inv, this.nH, this.nKv, this.hd,
+                this.normed, this.eps, this.form, at.deviceTable(), at.rows);
+            return;
+        }
+        if (f == PrepPlan.NORM_ROWS) {
+            AttnPrep.runNormRowsOn(s, q, k, v, keys, values, pages, this.qw, this.kw, this.inv, this.nH, this.nKv, this.hd,
+                this.eps, this.form, this.none, false, at.pgBase, at.startPos, at.rows);
+            return;
+        }
+        if (this.normed) {
+            this.normPlan.run(s, q, q, this.qw, (int64) at.rows * (int64) this.nH, (int64) this.hd, this.eps);
+            this.normPlan.run(s, k, k, this.kw, (int64) at.rows * (int64) this.nKv, (int64) this.hd, this.eps);
+        }
+        boolean tabbed = at.kind == At.ROWS;
+        KernelBuffer<int32> tab = this.none;
+        if (tabbed) { tab = at.deviceTable(); }
+        AttnPrep.runRowsOn(s, q, k, v, keys, values, pages, this.inv, tab, tabbed, at.pgBase, at.startPos, at.rows, this.nH,
+            this.nKv, this.hd);
+    }
+}

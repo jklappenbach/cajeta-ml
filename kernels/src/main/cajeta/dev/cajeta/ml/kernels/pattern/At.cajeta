@@ -1,0 +1,89 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.XpuLaunchException;
+
+/** Where a step's rows sit: consecutive positions of one sequence, or one row for each of several (kernel-patterns spec 15.3.12). */
+public final class At {
+    public static final int32 FROM = 0;
+    public static final int32 ROWS = 1;
+
+    public int32 kind;
+    public int32 rows;
+    public int32 pgBase;
+    public int32 startPos;
+    public int32[] host;
+    public KernelBuffer<int32> table;
+
+    public At(int32 kind, int32 rows, int32 pgBase, int32 startPos) {
+        this.kind = kind;
+        this.rows = rows;
+        this.pgBase = pgBase;
+        this.startPos = startPos;
+        this.host = null;
+        this.table = null;
+    }
+
+    /** Row `r` at position `startPos + r` of the sequence whose page table starts at `pgBase`; one row is decode. */
+    public static #At from(int32 pgBase, int32 startPos, int32 rows) {
+        if (rows < 1) { throw heap XpuLaunchException("At: " + rows + " rows"); }
+        if (startPos < 0) { throw heap XpuLaunchException("At: a start of " + startPos); }
+        if (pgBase < 0) { throw heap XpuLaunchException("At: a page-table base of " + pgBase); }
+        return heap At(At.FROM, rows, pgBase, startPos);
+    }
+
+    /** Row `r` at `positions[r]` of the sequence whose table starts at `pgBases[r]`; the arrays are copied, and the plan uploads them on first use. */
+    public static #At rows(int32[] pgBases, int32[] positions, int32 n) {
+        if (n < 1) { throw heap XpuLaunchException("At: " + n + " rows"); }
+        if (pgBases.count() < (int64) n || positions.count() < (int64) n) {
+            throw heap XpuLaunchException("At: " + n + " rows but " + pgBases.count() + " bases and " + positions.count() + " positions");
+        }
+        int32[] tab #= heap int32[(int64) (4 * n)];
+        int32 r = 0;
+        while (r < n) {
+            if (pgBases[r] < 0 || positions[r] < 0) {
+                throw heap XpuLaunchException("At: row " + r + " has base " + pgBases[r] + " and position " + positions[r]);
+            }
+            tab[(int64) (4 * r)] = pgBases[r];
+            tab[(int64) (4 * r + 1)] = positions[r];
+            tab[(int64) (4 * r + 2)] = positions[r] + 1;
+            tab[(int64) (4 * r + 3)] = 1;
+            r = r + 1;
+        }
+        At at #= heap At(At.ROWS, n, 0, 0);
+        at.host #= tab;
+        return #at;
+    }
+
+    /** Row `r`'s position. */
+    public int32 position(int32 r) {
+        if (this.kind == At.FROM) { return this.startPos + r; }
+        return this.host[(int64) (4 * r + 1)];
+    }
+
+    /** Row `r`'s page-table base. */
+    public int32 base(int32 r) {
+        if (this.kind == At.FROM) { return this.pgBase; }
+        return this.host[(int64) (4 * r)];
+    }
+
+    /** The attention range these rows read causally, the last `window` positions when `window` is not 0. */
+    public #AttendRange range(int32 window) {
+        if (this.kind == At.FROM) { return Causal.of(this.rows, this.pgBase, this.startPos, window); }
+        int32[] bases #= heap int32[(int64) this.rows];
+        int32[] lasts #= heap int32[(int64) this.rows];
+        int32 r = 0;
+        while (r < this.rows) { bases[r] = this.base(r); lasts[r] = this.position(r); r = r + 1; }
+        return PerRow.of(bases, lasts, this.rows, window);
+    }
+
+    /** The device table of a `rows` set, uploaded on first use. */
+    public KernelBuffer<int32> deviceTable() {
+        if (this.table == null) {
+            KernelBuffer<int32> t = heap KernelBuffer<int32>((uint64) (4 * this.rows));
+            t.upload(this.host);
+            this.table #= t;
+        }
+        return this.table;
+    }
+}

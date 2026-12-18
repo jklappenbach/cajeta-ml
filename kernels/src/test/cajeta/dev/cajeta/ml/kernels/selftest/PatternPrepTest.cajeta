@@ -1,0 +1,474 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.Math;
+import cajeta.lang.String;
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.At;
+import dev.cajeta.ml.kernels.pattern.AttendRange;
+import dev.cajeta.ml.kernels.pattern.AttentionPlan;
+import dev.cajeta.ml.kernels.pattern.Heads;
+import dev.cajeta.ml.kernels.pattern.Norm;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.PrepPlan;
+import dev.cajeta.ml.kernels.pattern.Rotary;
+import dev.cajeta.ml.kernels.pattern.Stable;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns spec 15.1.15 to 15.1.17, plan 9d: queries and keys normalized, rotated and placed in the paged float16 cache, against the host. */
+public class PatternPrepTest {
+    public PatternPrepTest() { return; }
+
+    static float32 eps() { return 0.000001f; }
+
+    /** Inverse frequencies at base 10000 for head size `hd`. */
+    static #float32[] inverse(int64 hd) {
+        int64 half = hd / 2L;
+        float32[] a #= heap float32[half];
+        int64 d = 0L;
+        while (d < half) { a[d] = (float32) Math.pow(10000.0, 0.0 - 2.0 * (float64) d / (float64) hd); d = d + 1L; }
+        return #a;
+    }
+
+    static #float32[] rows(int64 n, int64 salt, float32 scale) {
+        float32[] a #= heap float32[n];
+        int64 i = 0L;
+        while (i < n) { a[i] = AttnDecodeRowsTest.rnd(i + salt) * scale; i = i + 1L; }
+        return #a;
+    }
+
+    /** Norm weights about one, a different set for queries and keys. */
+    static #float32[] weights(int64 hd, int64 salt) {
+        float32[] a #= heap float32[hd];
+        int64 i = 0L;
+        while (i < hd) { a[i] = 1.0f + AttnDecodeRowsTest.rnd(i + salt) * 0.5f; i = i + 1L; }
+        return #a;
+    }
+
+    /** The plane row that holds position `t` for the sequence whose table starts at `base`. */
+    static int64 slot(int32[] tab, int32 base, int32 t) { return (int64) tab[(int64) (base + t / 64)] * 64L + (int64) (t % 64); }
+
+    /** One head of `x` at `o` RMS-normalized by `w` in place, as `x·w` (form 0) or `x·(1 + w)`. */
+    static void hostNorm(float32[] x, int64 o, int64 hd, float32[] w, int32 form) {
+        float64 ss = 0.0;
+        int64 i = 0L;
+        while (i < hd) { ss = ss + (float64) x[o + i] * (float64) x[o + i]; i = i + 1L; }
+        float64 sc = 1.0 / Math.sqrt(ss / (float64) hd + (float64) PatternPrepTest.eps());
+        i = 0L;
+        while (i < hd) {
+            float64 wi = (float64) w[i];
+            if (form == Norm.ZERO_CENTERED) { wi = 1.0 + wi; }
+            x[o + i] = (float32) ((float64) x[o + i] * sc * wi);
+            i = i + 1L;
+        }
+    }
+
+    /** One head of `x` at `o` rotated by the half-split pairing at position `pos`. */
+    static void hostRotate(float32[] x, int64 o, int64 hd, float32[] inv, int32 pos) {
+        int64 half = hd / 2L;
+        int64 d = 0L;
+        while (d < half) {
+            float32 ang = (float32) pos * inv[d];
+            float64 c = Math.cos((float64) ang);
+            float64 s = Math.sin((float64) ang);
+            float64 a = (float64) x[o + d];
+            float64 b = (float64) x[o + d + half];
+            x[o + d] = (float32) (a * c - b * s);
+            x[o + d + half] = (float32) (a * s + b * c);
+            d = d + 1L;
+        }
+    }
+
+    /** What prep does, on the host: norms when `qw` is given, rotation, and the keys and values written to `kc` and `vc` at each row's slot. */
+    static void hostPrep(float32[] q, float32[] k, float32[] v, float16[] kc, float16[] vc, int32[] tab, At at, int32 nH, int64 hd,
+            float32[] inv, float32[] qw, float32[] kw, int32 form) {
+        int64 kvDim = 2L * hd;
+        int32 r = 0;
+        while (r < at.rows) {
+            int32 pos = at.position(r);
+            int64 h = 0L;
+            while (h < (int64) nH) {
+                int64 o = ((int64) r * (int64) nH + h) * hd;
+                if (qw != null) { PatternPrepTest.hostNorm(q, o, hd, qw, form); }
+                PatternPrepTest.hostRotate(q, o, hd, inv, pos);
+                h = h + 1L;
+            }
+            int64 row = PatternPrepTest.slot(tab, at.base(r), pos);
+            h = 0L;
+            while (h < 2L) {
+                int64 o = (int64) r * kvDim + h * hd;
+                if (kw != null) { PatternPrepTest.hostNorm(k, o, hd, kw, form); }
+                PatternPrepTest.hostRotate(k, o, hd, inv, pos);
+                int64 d = 0L;
+                while (d < hd) {
+                    kc[row * kvDim + h * hd + d] = (float16) k[o + d];
+                    vc[row * kvDim + h * hd + d] = (float16) v[o + d];
+                    d = d + 1L;
+                }
+                h = h + 1L;
+            }
+            r = r + 1;
+        }
+    }
+
+    static void near(float32[] got, float32[] want, float64 tol) {
+        int64 i = 0L;
+        while (i < want.count()) {
+            Assert.isTrue(Math.abs((float64) got[i] - (float64) want[i]) <= tol);
+            i = i + 1L;
+        }
+    }
+
+    /** Whether `h` is within one float16 step of `x` plus 1e-4, the bound the rotation is held to. */
+    static boolean nearStored(float16 h, float32 x) {
+        float64 ax = Math.abs((float64) x);
+        return Math.abs((float64) h - (float64) x) <= ax * 0.0009765625 + 0.0001;
+    }
+
+    /** The cache `got` against `before`: the rows prep wrote within `nearStored` of the host's rows `src`, the rest unchanged. */
+    static void cacheMatches(float16[] got, float16[] before, float32[] src, int32[] tab, At at, int64 hd) {
+        int64 kvDim = 2L * hd;
+        boolean[] wrote #= heap boolean[320L];
+        int32 r = 0;
+        while (r < at.rows) {
+            int64 row = PatternPrepTest.slot(tab, at.base(r), at.position(r));
+            wrote[row] = true;
+            int64 d = 0L;
+            while (d < kvDim) {
+                Assert.isTrue(PatternPrepTest.nearStored(got[row * kvDim + d], src[(int64) r * kvDim + d]));
+                d = d + 1L;
+            }
+            r = r + 1;
+        }
+        int64 row = 0L;
+        while (row < 320L) {
+            if (!wrote[row]) {
+                int64 d = 0L;
+                while (d < kvDim) {
+                    Assert.isTrue((float32) got[row * kvDim + d] == (float32) before[row * kvDim + d]);
+                    d = d + 1L;
+                }
+            }
+            row = row + 1L;
+        }
+    }
+
+    /** Runs prep for `at` over the table `tab` on `group` query heads a kv head, then checks q, k and both cache planes against the host. */
+    static void prepCase(int64 hd, int32 group, At at, int32[] tab, boolean norm, int32 form) {
+        int32 nH = 2 * group;
+        int64 n = (int64) at.rows;
+        float32[] qh #= PatternPrepTest.rows(n * (int64) nH * hd, 31L, 3.0f);
+        float32[] kh #= PatternPrepTest.rows(n * 2L * hd, 517L, 2.0f);
+        float32[] vh #= PatternPrepTest.rows(n * 2L * hd, 9001L, 1.0f);
+        float32[] inv #= PatternPrepTest.inverse(hd);
+        float32[] qw #= PatternPrepTest.weights(hd, 77L);
+        float32[] kw #= PatternPrepTest.weights(hd, 177L);
+        float16[] kc0 #= PatternAttentionTest.plane(hd, 0L);
+        float16[] vc0 #= PatternAttentionTest.plane(hd, 999L);
+        KernelBuffer<float32> q = heap KernelBuffer<float32>((uint64) qh.count());
+        KernelBuffer<float32> k = heap KernelBuffer<float32>((uint64) kh.count());
+        KernelBuffer<float32> v = heap KernelBuffer<float32>((uint64) vh.count());
+        KernelBuffer<float32> ib = heap KernelBuffer<float32>((uint64) inv.count());
+        KernelBuffer<float32> qwb = heap KernelBuffer<float32>((uint64) hd);
+        KernelBuffer<float32> kwb = heap KernelBuffer<float32>((uint64) hd);
+        KernelBuffer<float16> kc = heap KernelBuffer<float16>((uint64) kc0.count());
+        KernelBuffer<float16> vc = heap KernelBuffer<float16>((uint64) vc0.count());
+        KernelBuffer<int32> pt = heap KernelBuffer<int32>((uint64) tab.count());
+        q.upload(qh);
+        k.upload(kh);
+        v.upload(vh);
+        ib.upload(inv);
+        qwb.upload(qw);
+        kwb.upload(kw);
+        kc.upload(kc0);
+        vc.upload(vc0);
+        pt.upload(tab);
+        Heads heads #= Heads.of(nH, 2, (int32) hd, PatternAttentionTest.scale());
+        Rotary rot #= Rotary.of(ib);
+        PrepPlan p #= Patterns.attendPrep(heads, rot);
+        if (norm) { p.norm(qwb, kwb, PatternPrepTest.eps(), form); }
+        KernelStream s #= KernelStream.current();
+        p.run(s, q, k, v, kc, vc, pt, at);
+        s.sync();
+        float32[] gq #= heap float32[qh.count()];
+        float32[] gk #= heap float32[kh.count()];
+        float16[] gkc #= heap float16[kc0.count()];
+        float16[] gvc #= heap float16[vc0.count()];
+        q.download(gq);
+        k.download(gk);
+        kc.download(gkc);
+        vc.download(gvc);
+        float16[] kc1 #= PatternAttentionTest.plane(hd, 0L);
+        float16[] vc1 #= PatternAttentionTest.plane(hd, 999L);
+        if (norm) { PatternPrepTest.hostPrep(qh, kh, vh, kc1, vc1, tab, at, nH, hd, inv, qw, kw, form); }
+        else { PatternPrepTest.hostPrep(qh, kh, vh, kc1, vc1, tab, at, nH, hd, inv, null, null, form); }
+        PatternPrepTest.near(gq, qh, 0.0001);
+        PatternPrepTest.near(gk, kh, 0.0001);
+        PatternPrepTest.cacheMatches(gkc, kc0, kh, tab, at, hd);
+        PatternPrepTest.cacheMatches(gvc, vc0, vh, tab, at, hd);
+    }
+
+    static #int32[] four(int32 a, int32 b, int32 c, int32 d) {
+        int32[] x #= heap int32[4];
+        x[0] = a;
+        x[1] = b;
+        x[2] = c;
+        x[3] = d;
+        return #x;
+    }
+
+    /** Four sequences of the shared table, one decode row each. */
+    static #At batch() {
+        int32[] bases #= PatternPrepTest.four(1, 7, 13, 19);
+        int32[] pos #= PatternPrepTest.four(319, 40, 0, 200);
+        return At.rows(bases, pos, 4);
+    }
+
+    /** kernel-patterns plan 9d.1.1: rotation by an inverse-frequency buffer at each row's position matches the host, from a start and from a table. */
+    @Test
+    public void rotationMatchesTheHostFromAStartAndFromATable() {
+        int64[] m #= ValueCheck.mark();
+        int32[] own #= PatternAttentionTest.pageTable(2);
+        int32[] shared #= PatternAttentionTest.sharedTable(4);
+        At decode #= At.from(2, 250, 1);
+        At prefill #= At.from(2, 100, 37);
+        At several #= PatternPrepTest.batch();
+        PatternPrepTest.prepCase(128L, 4, decode, own, false, 0);
+        PatternPrepTest.prepCase(128L, 4, prefill, own, false, 0);
+        PatternPrepTest.prepCase(128L, 4, several, shared, false, 0);
+        PatternPrepTest.prepCase(64L, 2, decode, own, false, 0);
+        PatternPrepTest.prepCase(64L, 2, several, shared, false, 0);
+        PatternPrepTest.prepCase(256L, 2, decode, own, false, 0);
+        PatternPrepTest.prepCase(256L, 2, prefill, own, false, 0);
+        PatternPrepTest.prepCase(256L, 2, several, shared, false, 0);
+        PatternPrepTest.prepCase(96L, 3, prefill, own, false, 0);
+        ValueCheck.credit(m);
+    }
+
+    /** kernel-patterns plan 9d.1.2: with norm weights, queries and keys are RMS-normalized per head before rotation, as `x·w` or `x·(1 + w)`; head size 288 takes the general form everywhere. */
+    @Test
+    public void normWeightsNormalizeEachHeadBeforeRotation() {
+        int64[] m #= ValueCheck.mark();
+        int32[] own #= PatternAttentionTest.pageTable(2);
+        int32[] shared #= PatternAttentionTest.sharedTable(4);
+        At decode #= At.from(2, 250, 1);
+        At prefill #= At.from(2, 100, 37);
+        At several #= PatternPrepTest.batch();
+        PatternPrepTest.prepCase(128L, 4, decode, own, true, Norm.PLAIN);
+        PatternPrepTest.prepCase(128L, 4, decode, own, true, Norm.ZERO_CENTERED);
+        PatternPrepTest.prepCase(128L, 4, prefill, own, true, Norm.PLAIN);
+        PatternPrepTest.prepCase(128L, 4, prefill, own, true, Norm.ZERO_CENTERED);
+        PatternPrepTest.prepCase(128L, 4, several, shared, true, Norm.ZERO_CENTERED);
+        PatternPrepTest.prepCase(256L, 2, decode, own, true, Norm.ZERO_CENTERED);
+        PatternPrepTest.prepCase(256L, 2, several, shared, true, Norm.PLAIN);
+        PatternPrepTest.prepCase(64L, 2, decode, own, true, Norm.PLAIN);
+        PatternPrepTest.prepCase(288L, 2, prefill, own, true, Norm.ZERO_CENTERED);
+        PatternPrepTest.prepCase(288L, 2, decode, own, true, Norm.PLAIN);
+        ValueCheck.credit(m);
+    }
+
+    /** kernel-patterns plan 9d.1.3: keys and values land in the cache as float16 at the rows' pages, across a page boundary and through a ring table. */
+    @Test
+    public void keysAndValuesLandInTheCacheAtTheirPages() {
+        int64[] m #= ValueCheck.mark();
+        int32[] own #= PatternAttentionTest.pageTable(0);
+        int32[] ring #= heap int32[5];
+        ring[0] = 3;
+        ring[1] = 0;
+        ring[2] = 3;
+        ring[3] = 0;
+        ring[4] = 3;
+        At across #= At.from(0, 60, 10);
+        At wraps #= At.from(0, 120, 20);
+        At one #= At.from(0, 191, 1);
+        PatternPrepTest.prepCase(128L, 4, across, own, false, 0);
+        PatternPrepTest.prepCase(128L, 4, wraps, ring, false, 0);
+        PatternPrepTest.prepCase(128L, 4, one, ring, true, Norm.PLAIN);
+        PatternPrepTest.prepCase(256L, 2, wraps, ring, true, Norm.PLAIN);
+        ValueCheck.credit(m);
+    }
+
+    /** Prep then attention for `at` over `window`, against causal softmax attention on the host from the raw rows prepared on the host. */
+    static void attendCase(int64 hd, int32 group, At at, int32[] tab, int32 window, boolean norm) {
+        int32 nH = 2 * group;
+        int64 n = (int64) at.rows;
+        int64 per = (int64) nH * hd;
+        float32[] qh #= PatternPrepTest.rows(n * per, 31L, 3.0f);
+        float32[] kh #= PatternPrepTest.rows(n * 2L * hd, 517L, 2.0f);
+        float32[] vh #= PatternPrepTest.rows(n * 2L * hd, 9001L, 1.0f);
+        float32[] inv #= PatternPrepTest.inverse(hd);
+        float32[] qw #= PatternPrepTest.weights(hd, 77L);
+        float32[] kw #= PatternPrepTest.weights(hd, 177L);
+        float16[] kc0 #= PatternAttentionTest.plane(hd, 0L);
+        float16[] vc0 #= PatternAttentionTest.plane(hd, 999L);
+        KernelBuffer<float32> q = heap KernelBuffer<float32>((uint64) qh.count());
+        KernelBuffer<float32> k = heap KernelBuffer<float32>((uint64) kh.count());
+        KernelBuffer<float32> v = heap KernelBuffer<float32>((uint64) vh.count());
+        KernelBuffer<float32> ib = heap KernelBuffer<float32>((uint64) inv.count());
+        KernelBuffer<float32> qwb = heap KernelBuffer<float32>((uint64) hd);
+        KernelBuffer<float32> kwb = heap KernelBuffer<float32>((uint64) hd);
+        KernelBuffer<float16> kc = heap KernelBuffer<float16>((uint64) kc0.count());
+        KernelBuffer<float16> vc = heap KernelBuffer<float16>((uint64) vc0.count());
+        KernelBuffer<int32> pt = heap KernelBuffer<int32>((uint64) tab.count());
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) qh.count());
+        q.upload(qh);
+        k.upload(kh);
+        v.upload(vh);
+        ib.upload(inv);
+        qwb.upload(qw);
+        kwb.upload(kw);
+        kc.upload(kc0);
+        vc.upload(vc0);
+        pt.upload(tab);
+        Heads heads #= Heads.of(nH, 2, (int32) hd, PatternAttentionTest.scale());
+        Rotary rot #= Rotary.of(ib);
+        PrepPlan p #= Patterns.attendPrep(heads, rot);
+        if (norm) { p.norm(qwb, kwb, PatternPrepTest.eps(), Norm.ZERO_CENTERED); }
+        AttentionPlan a #= Patterns.attend<Stable>(heads);
+        a.cache(kc, vc, pt);
+        AttendRange range #= at.range(window);
+        KernelStream s #= KernelStream.current();
+        p.run(s, q, k, v, kc, vc, pt, at);
+        a.run(s, out, q, range);
+        s.sync();
+        float32[] got #= heap float32[qh.count()];
+        out.download(got);
+        if (norm) { PatternPrepTest.hostPrep(qh, kh, vh, kc0, vc0, tab, at, nH, hd, inv, qw, kw, Norm.ZERO_CENTERED); }
+        else { PatternPrepTest.hostPrep(qh, kh, vh, kc0, vc0, tab, at, nH, hd, inv, null, null, 0); }
+        float32[] q1 #= heap float32[per];
+        float32[] g1 #= heap float32[per];
+        int32[] sub #= heap int32[5];
+        int32 r = 0;
+        while (r < at.rows) {
+            int64 i = 0L;
+            while (i < per) { q1[i] = qh[(int64) r * per + i]; g1[i] = got[(int64) r * per + i]; i = i + 1L; }
+            int32 j = 0;
+            while (j < 5) { sub[j] = tab[(int64) (at.base(r) + j)]; j = j + 1; }
+            AttnPrefillRowsTest.verify(g1, q1, kc0, vc0, sub, group, 1, at.position(r), window, hd, PatternAttentionTest.scale(), 0.001);
+            r = r + 1;
+        }
+    }
+
+    /** kernel-patterns plan 9d.1.4: `attendPrep` then `attend` equals attention computed on the host from the raw rows. */
+    @Test
+    public void prepThenAttendEqualsHostAttentionFromRawRows() {
+        int64[] m #= ValueCheck.mark();
+        int32[] own #= PatternAttentionTest.pageTable(2);
+        int32[] shared #= PatternAttentionTest.sharedTable(4);
+        At decode #= At.from(2, 250, 1);
+        At prefill #= At.from(2, 100, 37);
+        At several #= PatternPrepTest.batch();
+        PatternPrepTest.attendCase(128L, 4, decode, own, 0, false);
+        PatternPrepTest.attendCase(128L, 4, prefill, own, 0, true);
+        PatternPrepTest.attendCase(128L, 4, prefill, own, 64, false);
+        PatternPrepTest.attendCase(128L, 4, several, shared, 0, true);
+        PatternPrepTest.attendCase(256L, 2, decode, own, 0, true);
+        PatternPrepTest.attendCase(256L, 2, several, shared, 64, false);
+        ValueCheck.credit(m);
+    }
+
+    /** Inverse frequencies for head size `hd` on the device. */
+    static #KernelBuffer<float32> inverseOn(int64 hd) {
+        float32[] inv #= PatternPrepTest.inverse(hd);
+        KernelBuffer<float32> ib = heap KernelBuffer<float32>((uint64) inv.count());
+        ib.upload(inv);
+        return #ib;
+    }
+
+    static #PrepPlan plan(int64 hd, int32 group, boolean norm, ^KernelBuffer<float32> ib) {
+        Heads heads #= Heads.of(2 * group, 2, (int32) hd, PatternAttentionTest.scale());
+        Rotary rot #= Rotary.of(ib);
+        PrepPlan p #= Patterns.attendPrep(heads, rot);
+        if (norm) { p.norm(ib, ib, PatternPrepTest.eps(), Norm.PLAIN); }
+        return #p;
+    }
+
+    /** Decode and batched decode run llm's fused prep kernels; prefill runs the general rows kernel, with norms on a GPU the fused norm rows kernel, else after the norm row chain. */
+    @Test
+    public void decodeAndBatchRunLlmsPrepKernels() {
+        KernelBuffer<float32> i128 #= PatternPrepTest.inverseOn(128L);
+        KernelBuffer<float32> i64 #= PatternPrepTest.inverseOn(64L);
+        PrepPlan p128 #= PatternPrepTest.plan(128L, 4, true, i128);
+        PrepPlan p64 #= PatternPrepTest.plan(64L, 2, false, i64);
+        PrepPlan plain #= PatternPrepTest.plan(128L, 4, false, i128);
+        At decode #= At.from(2, 250, 1);
+        At prefill #= At.from(2, 100, 37);
+        At several #= PatternPrepTest.batch();
+        String d128 #= p128.kernelFor(decode);
+        String d64 #= p64.kernelFor(decode);
+        String b128 #= p128.kernelFor(several);
+        String f128 #= p128.kernelFor(prefill);
+        String fPlain #= plain.kernelFor(prefill);
+        if (Device.kernelUsable("prepDecodeCpu")) { Assert.isTrue(d128.equals("prepDecodeCpu")); }
+        else { Assert.isTrue(d128.equals("prepDecode")); }
+        Assert.isTrue(d64.equals("prepDecode"));
+        Assert.isTrue(b128.equals("prepBatch"));
+        if (Device.kernelUsable("prepNormRows")) { Assert.isTrue(f128.equals("prepNormRows")); Assert.isTrue(!p128.definitionFor(prefill)); }
+        else { Assert.isTrue(f128.startsWith("RowChain") && f128.endsWith("+prepRows")); Assert.isTrue(p128.definitionFor(prefill)); }
+        Assert.isTrue(fPlain.equals("prepRows"));
+        Assert.isTrue(plain.definitionFor(prefill));
+        Assert.isTrue(!p128.definitionFor(decode));
+        Assert.isTrue(!p128.definitionFor(several));
+    }
+
+    /** Refusals name the argument: an odd head size, a short inverse-frequency buffer, rows, a start, and the table's arrays. */
+    @Test
+    public void refusalsNameTheArgument() {
+        KernelBuffer<float32> ib = heap KernelBuffer<float32>((uint64) 32L);
+        boolean odd = false;
+        try {
+            Heads h #= Heads.of(2, 2, 63, 0.1f);
+            Rotary r #= Rotary.of(ib);
+            PrepPlan p #= Patterns.attendPrep(h, r);
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            odd = msg.contains("attendPrep") && msg.contains("head size of 63");
+        }
+        Assert.isTrue(odd);
+        boolean shortInv = false;
+        try {
+            Heads h #= Heads.of(2, 2, 128, 0.1f);
+            Rotary r #= Rotary.of(ib);
+            PrepPlan p #= Patterns.attendPrep(h, r);
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            shortInv = msg.contains("attendPrep") && msg.contains("32 inverse frequencies") && msg.contains("64");
+        }
+        Assert.isTrue(shortInv);
+        boolean none = false;
+        try {
+            At a #= At.from(0, 0, 0);
+        } catch (XpuLaunchException e) {
+            none = e.getMessage().contains("At: 0 rows");
+        }
+        Assert.isTrue(none);
+        boolean start = false;
+        try {
+            At a #= At.from(0, -1, 3);
+        } catch (XpuLaunchException e) {
+            start = e.getMessage().contains("At: a start of -1");
+        }
+        Assert.isTrue(start);
+        int32[] four #= PatternPrepTest.four(1, 2, 3, 4);
+        int32[] three #= heap int32[3];
+        boolean shortArrays = false;
+        try {
+            At a #= At.rows(three, four, 4);
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            shortArrays = msg.contains("At: 4 rows") && msg.contains("3 bases") && msg.contains("4 positions");
+        }
+        Assert.isTrue(shortArrays);
+        int32[] neg #= PatternPrepTest.four(1, 2, -1, 4);
+        boolean negative = false;
+        try {
+            At a #= At.rows(four, neg, 4);
+        } catch (XpuLaunchException e) {
+            negative = e.getMessage().contains("At: row 2 has base 3 and position -1");
+        }
+        Assert.isTrue(negative);
+    }
+}
