@@ -221,16 +221,64 @@ public final class AttendJoin {
         }
     }
 
+    /** A block's joined value at element `e`, with each partial's weight and weighted sum computed once in `sw` and `sl` when a block holds whole heads of 64 or more (`256 % hd == 0`), else by {@link #value}; the same arithmetic in the same order either way. */
+    @Device
+    static float32 blockValue(KernelBuffer<float32> part, KernelBuffer<int32> tab, Shared<float32> sm, Shared<float32> sw, Shared<float32> sl,
+                              uint32 blk, uint32 tid, uint32 nH, uint32 n, uint32 stride, uint32 hd) {
+        uint32 e = blk * 256 + tid;
+        if (hd < 64 || 256 % hd != 0) { return AttendJoin.value(part, tab, e / hd, e - (e / hd) * hd, nH, n, stride, hd); }
+        uint32 hb = 256 / hd;
+        uint32 h0 = blk * hb;
+        uint32 splits = AttendJoin.count(tab, h0, nH, n, stride);
+        if (tid < hb * splits) {
+            uint32 sb = AttendJoin.first(tab, h0 + tid / splits, nH, n, stride, hd) + (tid % splits) * (hd + 2);
+            sm[tid] = part[sb + hd];
+            sl[tid] = part[sb + hd + 1];
+        }
+        Barrier.workgroup();
+        if (tid < hb * splits) {
+            uint32 g0 = (tid / splits) * splits;
+            float32 m = 0.0f - 3.0e38f;
+            uint32 i = 0;
+            while (i < splits) {
+                if (sl[g0 + i] > 0.0f && sm[g0 + i] > m) { m = sm[g0 + i]; }
+                i = i + 1;
+            }
+            float32 w = 0.0f;
+            if (sl[tid] > 0.0f) { w = Math.exp(sm[tid] - m); }
+            sw[tid] = w;
+        }
+        Barrier.workgroup();
+        uint32 hh = tid / hd;
+        uint32 d = tid - hh * hd;
+        uint32 pb = AttendJoin.first(tab, h0 + hh, nH, n, stride, hd);
+        float32 l = 0.0f;
+        float32 acc = 0.0f;
+        uint32 i = 0;
+        while (i < splits) {
+            uint32 k = hh * splits + i;
+            if (sl[k] > 0.0f) {
+                float32 w = sw[k];
+                l = l + sl[k] * w;
+                acc = acc + part[pb + i * (hd + 2) + d] * w;
+            }
+            i = i + 1;
+        }
+        return acc * (1.0f / l);
+    }
+
     @Kernel(targets = {"gpu"}) @Wave(width = 32)
     public static void attendJoinQ8kBlocks(KernelBuffer<int8> out, KernelBuffer<float32> part, uint32 blocks, uint32 nH, uint32 n,
                                            KernelBuffer<int32> tab, uint32 stride, uint32 hd) {
         Shared<float32> amx = shared float32[8];
+        Shared<float32> sm = shared float32[256];
+        Shared<float32> sw = shared float32[256];
+        Shared<float32> sl = shared float32[256];
         uint32 tid = KernelThread.x();
         uint32 blk = Workgroup.x();
         uint32 w = tid / 32;
         uint32 lane = tid % 32;
-        uint32 e = blk * 256 + tid;
-        float32 x = AttendJoin.value(part, tab, e / hd, e - (e / hd) * hd, nH, n, stride, hd);
+        float32 x = AttendJoin.blockValue(part, tab, sm, sw, sl, blk, tid, nH, n, stride, hd);
         float32 ax = x;
         if (x < 0.0f) { ax = 0.0f - x; }
         float32 wm = Wave.reduceMaxF32(ax);
