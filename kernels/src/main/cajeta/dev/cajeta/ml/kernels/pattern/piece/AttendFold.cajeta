@@ -8,13 +8,14 @@ import dev.cajeta.ml.kernels.pattern.BoundPlan;
 
 /**
  * Bound fold piece: softmax attention by the online softmax over the positions the range piece
- * `R` gives each query row. Segment `g` is split `g % splits` of query head `(g / splits) % nH`
- * of row `g / (splits * nH)`; a step scores one position's key row against the head's query,
- * rescales when the score is a new maximum, and adds the value row by its weight. The answer is
- * the partial at `g * (hd + 2)`: the unscaled accumulator, then the maximum and the weight sum.
- * `x` is the query (`rows * nH * hd`), the bound buffers the paged keys, the paged values and
- * the page table; `par` is nKv, group, splits, the scale's bits, the head size, the page-table
- * base, and the range's two numbers.
+ * `R` gives each query row. Segment `g` is split `g % par[2]` of query head `(g / par[2]) % nH`
+ * of row `g / (par[2] * nH)`; a row folds in its own `R.splits` runs and a segment past them is
+ * idle. A step scores one position's key row against the head's query, rescales when the score
+ * is a new maximum, and adds the value row by its weight. The answer is the partial at
+ * `R.part(row) + (head * splits + split) * (hd + 2)`: the unscaled accumulator, then the maximum
+ * and the weight sum. `x` is the query (`rows * nH * hd`), the bound buffers the paged keys, the
+ * paged values and the page table; `par` is nKv, group, splits, the scale's bits, the head size,
+ * the page-table base, and the range's two numbers, then whatever the range piece reads.
  */
 public final class AttendFold<R> {
     public AttendFold() { return; }
@@ -28,22 +29,38 @@ public final class AttendFold<R> {
     }
 
     @Device
+    static uint32 split(KernelBuffer<int32> par, uint32 g) { return g - (g / (uint32) par[2]) * (uint32) par[2]; }
+
+    @Device
+    static boolean live(KernelBuffer<int32> par, uint32 g) { return AttendFold.split(par, g) < R.splits(par, AttendFold.row(par, g)); }
+
+    /** Where segment `g`'s partial starts. */
+    @Device
+    static uint32 at(KernelBuffer<int32> par, uint32 g) {
+        uint32 nH = (uint32) par[0] * (uint32) par[1];
+        uint32 rh = g / (uint32) par[2];
+        uint32 r = rh / nH;
+        return R.part(par, r) + ((rh - r * nH) * R.splits(par, r) + AttendFold.split(par, g)) * ((uint32) par[4] + 2);
+    }
+
+    @Device
     static uint32 per(KernelBuffer<int32> par, uint32 g) {
-        uint32 splits = (uint32) par[2];
-        return (R.count(par, AttendFold.row(par, g)) + splits - 1) / splits;
+        uint32 r = AttendFold.row(par, g);
+        uint32 splits = R.splits(par, r);
+        return (R.count(par, r) + splits - 1) / splits;
     }
 
     @Device
     static uint32 skipped(KernelBuffer<int32> par, uint32 g) {
-        uint32 splits = (uint32) par[2];
         uint32 c = R.count(par, AttendFold.row(par, g));
-        uint32 t0 = (g - (g / splits) * splits) * AttendFold.per(par, g);
+        uint32 t0 = AttendFold.split(par, g) * AttendFold.per(par, g);
         if (t0 > c) { t0 = c; }
         return t0;
     }
 
     @Device
     public static uint32 steps(KernelBuffer<int32> par, uint32 p0, uint32 p1, uint32 g) {
+        if (!AttendFold.live(par, g)) { return 0; }
         uint32 c = R.count(par, AttendFold.row(par, g));
         uint32 t0 = AttendFold.skipped(par, g);
         uint32 t1 = t0 + AttendFold.per(par, g);
@@ -54,10 +71,12 @@ public final class AttendFold<R> {
     @Device
     public static Vector<float32,4> init(KernelBuffer<float32> out, KernelBuffer<float32> q, KernelBuffer<float16> k, KernelBuffer<float16> v,
                                          KernelBuffer<int32> tab, KernelBuffer<int32> par, uint32 p0, uint32 p1, uint32 g) {
-        uint32 hd = (uint32) par[4];
-        uint32 pb = g * (hd + 2);
-        uint32 d = 0;
-        while (d < hd) { out[pb + d] = 0.0f; d = d + 1; }
+        if (AttendFold.live(par, g)) {
+            uint32 hd = (uint32) par[4];
+            uint32 pb = AttendFold.at(par, g);
+            uint32 d = 0;
+            while (d < hd) { out[pb + d] = 0.0f; d = d + 1; }
+        }
         return heap Vector<float32,4>(0.0f - 3.0e38f, 0.0f, 0.0f, 0.0f);
     }
 
@@ -74,17 +93,20 @@ public final class AttendFold<R> {
         uint32 nH = nKv * group;
         uint32 rh = g / (uint32) par[2];
         uint32 hh = rh - (rh / nH) * nH;
-        uint32 t = R.first(par, AttendFold.row(par, g)) + AttendFold.skipped(par, g) + j;
-        uint32 ko = PagedRows.row(tab, (uint32) par[5], t) * (nKv * hd) + (hh / group) * hd;
-        return OnlineSoftmax.fold(state, out, g * (hd + 2), q, rh * hd, k, v, ko, Cajeta.bitsToF32(par[3]), hd);
+        uint32 r = AttendFold.row(par, g);
+        uint32 t = R.first(par, r) + AttendFold.skipped(par, g) + j;
+        uint32 ko = PagedRows.row(tab, R.base(par, r), t) * (nKv * hd) + (hh / group) * hd;
+        return OnlineSoftmax.fold(state, out, AttendFold.at(par, g), q, rh * hd, k, v, ko, Cajeta.bitsToF32(par[3]), hd);
     }
 
     /** The running maximum and weight sum after the partial's accumulator. */
     @Device
     public static void finish(Vector<float32,4> state, KernelBuffer<float32> out, KernelBuffer<int32> par, uint32 p0, uint32 p1, uint32 g) {
-        uint32 hd = (uint32) par[4];
-        uint32 pb = g * (hd + 2);
-        out[pb + hd] = state[0];
-        out[pb + hd + 1] = state[1];
+        if (AttendFold.live(par, g)) {
+            uint32 hd = (uint32) par[4];
+            uint32 pb = AttendFold.at(par, g);
+            out[pb + hd] = state[0];
+            out[pb + hd + 1] = state[1];
+        }
     }
 }

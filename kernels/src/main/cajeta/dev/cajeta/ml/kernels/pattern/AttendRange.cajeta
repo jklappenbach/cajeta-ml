@@ -1,15 +1,22 @@
 package dev.cajeta.ml.kernels.pattern;
 
-/** The positions each query row of an attention reads, built by {@link Causal} or {@link Span}. */
+import cajeta.xpu.KernelBuffer;
+
+/** The positions each query row of an attention reads, built by {@link Causal}, {@link Span} or {@link PerRow}. */
 public final class AttendRange {
     public static final int32 CAUSAL = 0;
     public static final int32 SPAN = 1;
+    public static final int32 PER_ROW = 2;
 
     public int32 kind;
     public int32 rows;
     public int32 pgBase;
     public int32 a;
     public int32 b;
+    public int32[] host;
+    public KernelBuffer<int32> table;
+    public int32 key;
+    public int32 splits;
 
     public AttendRange(int32 kind, int32 rows, int32 pgBase, int32 a, int32 b) {
         this.kind = kind;
@@ -17,11 +24,16 @@ public final class AttendRange {
         this.pgBase = pgBase;
         this.a = a;
         this.b = b;
+        this.host = null;
+        this.table = null;
+        this.key = 0 - 1;
+        this.splits = 0;
     }
 
     /** The range's name in an error. */
     public #String name() {
         if (this.kind == AttendRange.CAUSAL) { return "Causal".clone(); }
+        if (this.kind == AttendRange.PER_ROW) { return "PerRow".clone(); }
         return "Span".clone();
     }
 }

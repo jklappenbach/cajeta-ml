@@ -1,0 +1,36 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.XpuLaunchException;
+
+/** Batched decode's range: row `r` reads from page-table base `pgBases[r]` up to position `lasts[r]`, the last `window` of them when `window` is not 0. */
+public final class PerRow {
+    public PerRow() { return; }
+
+    /** `rows` rows, one a sequence; the arrays are copied, and the plan that runs the range adds its split counts. */
+    public static #AttendRange of(int32[] pgBases, int32[] lasts, int32 rows, int32 window) {
+        if (rows < 1) { throw heap XpuLaunchException("PerRow: " + rows + " rows"); }
+        if (pgBases.count() < (int64) rows || lasts.count() < (int64) rows) {
+            throw heap XpuLaunchException("PerRow: " + rows + " rows but " + pgBases.count() + " bases and " + lasts.count() + " lasts");
+        }
+        if (window < 0) { throw heap XpuLaunchException("PerRow: a window of " + window); }
+        int32[] tab #= heap int32[(int64) (4 * rows)];
+        int32 most = 0;
+        int32 r = 0;
+        while (r < rows) {
+            int32 base = pgBases[r];
+            int32 last = lasts[r];
+            if (base < 0 || last < 0) { throw heap XpuLaunchException("PerRow: row " + r + " has base " + base + " and last " + last); }
+            int32 count = last + 1;
+            if (window > 0 && count > window) { count = window; }
+            tab[(int64) (4 * r)] = base;
+            tab[(int64) (4 * r + 1)] = last;
+            tab[(int64) (4 * r + 2)] = count;
+            tab[(int64) (4 * r + 3)] = 0;
+            if (count > most) { most = count; }
+            r = r + 1;
+        }
+        AttendRange range #= heap AttendRange(AttendRange.PER_ROW, rows, 0, window, most);
+        range.host #= tab;
+        return #range;
+    }
+}

@@ -17,6 +17,7 @@ import dev.cajeta.ml.kernels.pattern.FoldBound;
 import dev.cajeta.ml.kernels.pattern.Free;
 import dev.cajeta.ml.kernels.pattern.Heads;
 import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.PerRow;
 import dev.cajeta.ml.kernels.pattern.Span;
 import dev.cajeta.ml.kernels.pattern.Stable;
 import dev.cajeta.ml.kernels.pattern.piece.AttendFold;
@@ -66,9 +67,14 @@ public class PatternAttentionTest {
 
     /** Runs `range` (its page table at `lead`) on a plan of `group` query heads a kv head and returns the output, `rows * nH * hd`. */
     static #float32[] run(AttentionPlan a, int64 hd, int32 group, AttendRange range, int32 lead, float32[] qh) {
+        int32[] tab #= PatternAttentionTest.pageTable(lead);
+        return PatternAttentionTest.runOver(a, hd, range, tab, qh);
+    }
+
+    /** Runs `range` over the page table `tab` and returns the output. */
+    static #float32[] runOver(AttentionPlan a, int64 hd, AttendRange range, int32[] tab, float32[] qh) {
         float16[] kh #= PatternAttentionTest.plane(hd, 0L);
         float16[] vh #= PatternAttentionTest.plane(hd, 999L);
-        int32[] tab #= PatternAttentionTest.pageTable(lead);
         int64 qn = qh.count();
         KernelBuffer<float16> k = heap KernelBuffer<float16>((uint64) kh.count());
         KernelBuffer<float16> v = heap KernelBuffer<float16>((uint64) vh.count());
@@ -118,6 +124,131 @@ public class PatternAttentionTest {
             AttnPrefillRowsTest.verify(g1, q1, kh, vh, tab, group, 1, from + count - 1, window, hd, PatternAttentionTest.scale(), tol);
             r = r + 1L;
         }
+    }
+
+    /** One table for `n` sequences: sequence r's 5 pages, rotated by r, from entry `6 r + 1`; every other entry is page 1. */
+    static #int32[] sharedTable(int32 n) {
+        int32[] tab #= heap int32[(int64) (6 * n + 1)];
+        int32[] own #= PatternAttentionTest.pageTable(0);
+        int64 i = 0L;
+        while (i < tab.count()) { tab[i] = 1; i = i + 1L; }
+        int32 r = 0;
+        while (r < n) {
+            int32 j = 0;
+            while (j < 5) { tab[(int64) (6 * r + 1 + j)] = own[(int64) ((j + r) % 5)]; j = j + 1; }
+            r = r + 1;
+        }
+        return #tab;
+    }
+
+    /** A `PerRow` of one row a sequence, row r up to `lasts[r]`: each row is checked against softmax attention over its own pages and against a `Span` of that one row. */
+    static void perRowCase(AttentionPlan a, int64 hd, int32 group, int32[] lasts, int32 window, float64 tol) {
+        int32 n = (int32) lasts.count();
+        int64 per = (int64) (2 * group) * hd;
+        float32[] qh #= PatternAttentionTest.query((int64) n * per);
+        int32[] tab #= PatternAttentionTest.sharedTable(n);
+        int32[] bases #= heap int32[(int64) n];
+        int32 r = 0;
+        while (r < n) { bases[r] = 6 * r + 1; r = r + 1; }
+        AttendRange range #= PerRow.of(bases, lasts, n, window);
+        float32[] got #= PatternAttentionTest.runOver(a, hd, range, tab, qh);
+        float16[] kh #= PatternAttentionTest.plane(hd, 0L);
+        float16[] vh #= PatternAttentionTest.plane(hd, 999L);
+        float32[] q1 #= heap float32[per];
+        float32[] g1 #= heap float32[per];
+        int32[] own #= heap int32[5];
+        r = 0;
+        while (r < n) {
+            int64 i = 0L;
+            while (i < per) { q1[i] = qh[(int64) r * per + i]; g1[i] = got[(int64) r * per + i]; i = i + 1L; }
+            int32 j = 0;
+            while (j < 5) { own[j] = tab[(int64) (bases[r] + j)]; j = j + 1; }
+            AttnPrefillRowsTest.verify(g1, q1, kh, vh, own, group, 1, lasts[r], window, hd, PatternAttentionTest.scale(), tol);
+            int32 count = lasts[r] + 1;
+            if (window > 0 && count > window) { count = window; }
+            AttendRange one #= Span.of(1, bases[r], lasts[r] + 1 - count, count);
+            float32[] sp #= PatternAttentionTest.runOver(a, hd, one, tab, q1);
+            float64 worst = 0.0;
+            i = 0L;
+            while (i < per) {
+                float64 d = (float64) sp[i] - (float64) g1[i];
+                if (d < 0.0) { d = 0.0 - d; }
+                if (d > worst) { worst = d; }
+                i = i + 1L;
+            }
+            Assert.isTrue(worst <= 0.00001);
+            r = r + 1;
+        }
+    }
+
+    static #int32[] lastsOf(int32 a, int32 b, int32 c, int32 d, int32 e) {
+        int32[] l #= heap int32[5];
+        l[0] = a;
+        l[1] = b;
+        l[2] = c;
+        l[3] = d;
+        l[4] = e;
+        return #l;
+    }
+
+    /** kernel-patterns plan 9c.1.1: several sequences of different lengths and page-table bases in one `PerRow` equal one `Span` a row, windowed or not, at every route. */
+    @Test
+    public void perRowEqualsOneSpanARowAcrossSequences() {
+        int64[] m #= ValueCheck.mark();
+        int32[] lasts #= PatternAttentionTest.lastsOf(319, 40, 0, 200, 150);
+        int32[] near #= PatternAttentionTest.lastsOf(319, 100, 7, 64, 63);
+        AttentionPlan a4 #= PatternAttentionTest.plan(128L, 4, true);
+        PatternAttentionTest.perRowCase(a4, 128L, 4, lasts, 0, 0.0001);
+        PatternAttentionTest.perRowCase(a4, 128L, 4, near, 64, 0.0001);
+        AttentionPlan a8 #= PatternAttentionTest.plan(128L, 8, true);
+        PatternAttentionTest.perRowCase(a8, 128L, 8, lasts, 0, 0.0001);
+        AttentionPlan a3 #= PatternAttentionTest.plan(128L, 3, false);
+        PatternAttentionTest.perRowCase(a3, 128L, 3, lasts, 0, 0.0001);
+        PatternAttentionTest.perRowCase(a3, 128L, 3, near, 64, 0.0001);
+        AttentionPlan a1 #= PatternAttentionTest.plan(128L, 1, true);
+        PatternAttentionTest.perRowCase(a1, 128L, 1, near, 0, 0.0001);
+        AttentionPlan w2 #= PatternAttentionTest.plan(256L, 2, true);
+        PatternAttentionTest.perRowCase(w2, 256L, 2, lasts, 0, 0.0001);
+        PatternAttentionTest.perRowCase(w2, 256L, 2, near, 64, 0.0001);
+        AttentionPlan w3 #= PatternAttentionTest.plan(256L, 3, false);
+        PatternAttentionTest.perRowCase(w3, 256L, 3, near, 0, 0.0001);
+        AttentionPlan d2 #= PatternAttentionTest.plan(64L, 2, false);
+        PatternAttentionTest.perRowCase(d2, 64L, 2, lasts, 0, 0.0001);
+        PatternAttentionTest.perRowCase(d2, 64L, 2, near, 64, 0.0001);
+        ValueCheck.credit(m);
+    }
+
+    /** A `PerRow` runs the batched decode driver where one fits, on a GPU a one-head wave for any other ratio, else the definition. */
+    @Test
+    public void aPerRowRunsTheBatchedDriverWhereOneFits() {
+        int32[] lasts #= PatternAttentionTest.lastsOf(319, 40, 0, 200, 150);
+        int32[] bases #= PatternAttentionTest.lastsOf(1, 7, 13, 19, 25);
+        AttendRange pr #= PerRow.of(bases, lasts, 5, 0);
+        AttentionPlan a4 #= PatternAttentionTest.plan(128L, 4, true);
+        AttentionPlan a8 #= PatternAttentionTest.plan(128L, 8, true);
+        AttentionPlan a3 #= PatternAttentionTest.plan(128L, 3, true);
+        AttentionPlan w2 #= PatternAttentionTest.plan(256L, 2, true);
+        AttentionPlan w3 #= PatternAttentionTest.plan(256L, 3, true);
+        AttentionPlan d2 #= PatternAttentionTest.plan(64L, 2, true);
+        String k4 #= a4.kernelFor(pr);
+        String k8 #= a8.kernelFor(pr);
+        String k3 #= a3.kernelFor(pr);
+        String kw2 #= w2.kernelFor(pr);
+        String kw3 #= w3.kernelFor(pr);
+        String kd #= d2.kernelFor(pr);
+        if (Device.kernelUsable("AttnDecodeWave_4_4_16_4_16_decodeBatch")) {
+            Assert.isTrue(k4.equals("AttnDecodeWave_4_4_16_4_16_decodeBatch"));
+            Assert.isTrue(k8.equals("AttnDecodeWave_4_4_16_4_16_decodeBatch"));
+            Assert.isTrue(k3.equals("AttnDecodeWave_1_4_4_4_16_decodeBatch"));
+            Assert.isTrue(kw2.equals("AttnDecodeWave_2_8_16_1_8_decodeBatch"));
+            Assert.isTrue(kw3.equals("AttnDecodeWave_1_8_8_4_32_decodeBatch"));
+        } else if (Device.kernelUsable("AttnDecodeRows_128_decodeBatch")) {
+            Assert.isTrue(k4.equals("AttnDecodeRows_128_decodeBatch"));
+            Assert.isTrue(k3.equals("AttnDecodeRows_128_decodeBatch"));
+            Assert.isTrue(w2.definitionFor(pr));
+        }
+        Assert.isTrue(d2.definitionFor(pr));
+        Assert.isTrue(kd.startsWith("FoldBoundItems_") && kd.contains("PerRowRange"));
     }
 
     @Test
@@ -267,6 +398,24 @@ public class PatternAttentionTest {
             count = msg.contains("Span") && msg.contains("count of 0");
         }
         Assert.isTrue(count);
+        int32[] two2 #= heap int32[2];
+        boolean shortRows = false;
+        try {
+            AttendRange r #= PerRow.of(two2, two2, 3, 0);
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            shortRows = msg.contains("PerRow") && msg.contains("3 rows");
+        }
+        Assert.isTrue(shortRows);
+        two2[1] = 0 - 4;
+        boolean negative = false;
+        try {
+            AttendRange r #= PerRow.of(two2, two2, 2, 0);
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            negative = msg.contains("PerRow") && msg.contains("row 1");
+        }
+        Assert.isTrue(negative);
         boolean early = false;
         AttentionPlan a #= PatternAttentionTest.plan(128L, 4, true);
         KernelBuffer<float32> q = heap KernelBuffer<float32>((uint64) 1024L);
@@ -372,7 +521,7 @@ public class PatternAttentionTest {
         AttnPrefillRowsTest.verify(got, qh, kh, vh, tab, group, rows, startPos, window, hd, PatternAttentionTest.scale(), 0.0001);
     }
 
-    /** On a GPU a `Span` of several rows runs the decode wave a row; prefill under `Stable` runs the tiles' split members, under `Free` the float16 tiles, windowed or not. */
+    /** On a GPU a `Span` of several rows runs the decode wave a row, a one-head wave for a ratio the others do not take; prefill under `Stable` runs the tiles' split members, under `Free` the float16 tiles, windowed or not. */
     @Test
     public void onAGpuTheDecodeWaveServesTheOtherRanges() {
         if (!Device.kernelUsable("AttnDecodeWave_4_4_16_4_16_decodeRows")) { return; }
@@ -395,7 +544,7 @@ public class PatternAttentionTest {
         AttendRange odd #= Causal.of(9, 0, 280, 0);
         AttentionPlan st3 #= PatternAttentionTest.plan(128L, 3, false);
         String k5 #= st3.kernelFor(odd);
-        Assert.isTrue(k5.startsWith("FoldBoundItems_"));
+        Assert.isTrue(k5.startsWith("AttnDecodeWave_1_4_4_4_16_decodeRows"));
         Assert.isTrue(!fr.definitionFor(windowed));
         PatternAttentionTest.causalCase(fr, 128L, 4, 40, 250, 70, 2, 0.005);
         PatternAttentionTest.causalCase(st, 128L, 4, 40, 250, 70, 2, 0.0001);
@@ -404,6 +553,15 @@ public class PatternAttentionTest {
         PatternAttentionTest.spanCase(fr, 128L, 4, 3, 40, 200, 0.0001);
         PatternAttentionTest.causalCase(sw, 256L, 2, 37, 0, 0, 0, 0.0001);
         PatternAttentionTest.spanCase(sw, 256L, 2, 4, 33, 210, 0.0001);
+        PatternAttentionTest.causalCase(st3, 128L, 3, 9, 280, 0, 0, 0.0001);
+        PatternAttentionTest.causalCase(st3, 128L, 3, 40, 250, 70, 2, 0.0001);
+        AttentionPlan s2 #= PatternAttentionTest.plan(128L, 2, false);
+        Assert.isTrue(s2.kernelFor(several).startsWith("AttnDecodeWave_1_4_4_4_16_decode"));
+        PatternAttentionTest.spanCase(s2, 128L, 2, 1, 0, 150, 0.0001);
+        PatternAttentionTest.spanCase(s2, 128L, 2, 3, 40, 200, 0.0001);
+        AttentionPlan w3 #= PatternAttentionTest.plan(256L, 3, false);
+        PatternAttentionTest.causalCase(w3, 256L, 3, 9, 280, 0, 0, 0.0001);
+        PatternAttentionTest.spanCase(w3, 256L, 3, 1, 0, 97, 0.0001);
         PatternAttentionTest.rowsMember(0);
         PatternAttentionTest.rowsMember(1);
         ValueCheck.credit(m);
