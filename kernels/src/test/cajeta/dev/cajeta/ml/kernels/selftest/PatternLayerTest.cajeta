@@ -378,6 +378,32 @@ public class PatternLayerTest {
         ValueCheck.credit(m);
     }
 
+    /** kernel-patterns plan 9g.2.5.7: under Free the layer equals a host layer that rounds its activations through the q8_K packs, all Q4_K and with Q6_K v and down, at prefill and decode. */
+    @Test
+    public void underFreeTheLayerEqualsAHostThatPacksAsItDoes() {
+        int64[] m #= ValueCheck.mark();
+        float32[] inv #= PatternLayerTest.inverse(10000.0);
+        KernelBuffer<float32> ib #= LayerFixture.on(inv);
+        Rotary rot #= Rotary.of(ib);
+        int32[] tab #= PatternAttentionTest.pageTable(2);
+        At prefill #= At.from(2, 100, 37);
+        At decode #= At.from(2, 250, 1);
+        Decoder d #= PatternLayerTest.llama(2, rot);
+        LayerFixture fast #= heap LayerFixture(2);
+        fast.blocks<Free>();
+        LayerPlan pf #= Patterns.decoderLayer<Free>(d);
+        fast.freeHost = 7;
+        PatternLayerTest.check(d, pf, fast, prefill, tab, inv, 0.005);
+        PatternLayerTest.check(d, pf, fast, decode, tab, inv, 0.005);
+        LayerFixture mix #= heap LayerFixture(2);
+        mix.mixed<Free>();
+        mix.freeHost = 7;
+        LayerPlan pm #= Patterns.decoderLayer<Free>(d);
+        PatternLayerTest.check(d, pm, mix, prefill, tab, inv, 0.005);
+        PatternLayerTest.check(d, pm, mix, decode, tab, inv, 0.005);
+        ValueCheck.credit(m);
+    }
+
     /** kernel-patterns plan 9g.1.4: refusals name the setting. */
     @Test
     public void refusalsNameTheSetting() {

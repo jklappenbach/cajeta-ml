@@ -67,6 +67,7 @@ public class LayerFixture {
     Weight up;
     Weight down;
     Layer layer;
+    public int32 freeHost;
 
     /** Q4_K bytes for `rows` by `cols` with small scales, and the matrix they decode to in `into`. */
     static #int8[] q4k(int64 rows, int64 cols, int64 seed, float64[] into) {
@@ -179,6 +180,7 @@ public class LayerFixture {
         this.dAttnSub #= LayerFixture.on(this.attnSub);
         this.dFfnSub #= LayerFixture.on(this.ffnSub);
         this.layer = null;
+        this.freeHost = 0;
     }
 
     /** The weights as Q4_K blocks loaded for order `O`. */
@@ -296,6 +298,32 @@ public class LayerFixture {
         return 0.5 * g * (2.0 - 2.0 / (Math.exp(2.0 * t) + 1.0));
     }
 
+    /** `v[o .. o + n)` rounded through a q8_K pack as `PackQ8K` packs it, block by block of 256, when bit `bit` of `freeHost` (1 the norms, 2 the attention, 4 the GLU) stands in for `Free`. */
+    void packed(float64[] v, int64 o, int64 n, int32 bit) {
+        if ((this.freeHost & bit) == 0) { return; }
+        int64 b = 0L;
+        while (b < n) {
+            float32 amax = 0.0f;
+            int64 i = 0L;
+            while (i < 256L) {
+                float32 a = (float32) v[o + b + i];
+                if (a < 0.0f) { a = 0.0f - a; }
+                if (a > amax) { amax = a; }
+                i = i + 1L;
+            }
+            float32 inv = 0.0f;
+            if (amax > 0.0f) { inv = 127.0f / amax; }
+            float32 dq = amax / 127.0f;
+            i = 0L;
+            while (i < 256L) {
+                int32 qv = (int32) Math.round((float32) v[o + b + i] * inv);
+                v[o + b + i] = (float64) qv * (float64) dq;
+                i = i + 1L;
+            }
+            b = b + 256L;
+        }
+    }
+
     /** The layer `d` on the host over `x` (`at.rows` rows of `H`) in place; the rows' keys and values written to `kc` and `vc` through `tab`. */
     public void host(Decoder d, float64[] x, float16[] kc, float16[] vc, int32[] tab, At at, float32[] inv) {
         int64 rows = (int64) at.rows;
@@ -311,6 +339,7 @@ public class LayerFixture {
             int64 i = 0L;
             while (i < h) { xn[i] = x[r * h + i]; i = i + 1L; }
             LayerFixture.norm(xn, 0L, h, this.attnNorm, d.eps, d.form);
+            this.packed(xn, 0L, h, 1);
             LayerFixture.product(qs, r * this.qd, this.wq, this.qd, h, xn, 0L);
             LayerFixture.product(kr, 0L, this.wk, this.kvd, h, xn, 0L);
             LayerFixture.product(vr, 0L, this.wv, this.kvd, h, xn, 0L);
@@ -381,16 +410,19 @@ public class LayerFixture {
                 hh = hh + 1L;
             }
             if (d.sub) { LayerFixture.norm(ao, 0L, this.qd, this.attnSub, d.eps, d.form); }
+            this.packed(ao, 0L, this.qd, 2);
             LayerFixture.product(ob, 0L, this.wo, h, this.qd, ao, 0L);
             if (d.four) { LayerFixture.norm(ob, 0L, h, this.postAttn, d.eps, d.form); }
             int64 i = 0L;
             while (i < h) { x[r * h + i] = x[r * h + i] + ob[i]; xn[i] = x[r * h + i]; i = i + 1L; }
             LayerFixture.norm(xn, 0L, h, this.ffnNorm, d.eps, d.form);
+            this.packed(xn, 0L, h, 1);
             LayerFixture.product(g, 0L, this.wg, LayerFixture.F, h, xn, 0L);
             LayerFixture.product(u, 0L, this.wu, LayerFixture.F, h, xn, 0L);
             i = 0L;
             while (i < LayerFixture.F) { g[i] = LayerFixture.act(d.glu, g[i]) * u[i]; i = i + 1L; }
             if (d.sub) { LayerFixture.norm(g, 0L, LayerFixture.F, this.ffnSub, d.eps, d.form); }
+            this.packed(g, 0L, LayerFixture.F, 4);
             LayerFixture.product(ob, 0L, this.wd, h, LayerFixture.F, g, 0L);
             if (d.four) { LayerFixture.norm(ob, 0L, h, this.postFfn, d.eps, d.form); }
             i = 0L;
