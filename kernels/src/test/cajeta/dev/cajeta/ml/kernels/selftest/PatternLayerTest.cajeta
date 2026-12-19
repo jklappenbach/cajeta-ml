@@ -342,7 +342,7 @@ public class PatternLayerTest {
         ValueCheck.credit(m);
     }
 
-    /** kernel-patterns plan 9g.2.5.4: on the cpu one decode row runs q, k and v in one launch and gate and up in one, q and k as a pair when v is Q6_K; the values hold. */
+    /** kernel-patterns plan 9g.2.5.4 and 9g.2.5.5: on the cpu one decode row runs q, k and v in one launch and gate and up in one (q and k as a pair when v is Q6_K), and the norms and the GLU write their q8_K pack; the values hold. */
     @Test
     public void oneCpuDecodeRowRunsTheProjectionsTogether() {
         String name = "BlockGemmRows8_dev_cajeta_ml_kernels_quant_Q4kBlock_vec3";
@@ -364,6 +364,9 @@ public class PatternLayerTest {
         String sf #= pf.steps();
         Assert.isTrue(sf.contains("\nq+k+v\t" + name + "\n"));
         Assert.isTrue(sf.contains("\ngate+up\t" + name + "\n"));
+        Assert.isTrue(sf.startsWith("attn_norm\tnormPackRowsCpu\n"));
+        Assert.isTrue(sf.contains("\nffn_norm\tnormPackRowsCpu\n"));
+        Assert.isTrue(sf.contains("\nglu+pack\tgluPack\n"));
         LayerFixture mix #= heap LayerFixture(2);
         mix.mixed<Free>();
         LayerPlan pm #= Patterns.decoderLayer<Free>(d);

@@ -46,6 +46,7 @@ public final class LayerPlan {
     KernelBuffer<int8> xq;
     int64 cap;
     boolean fuse;
+    boolean fuseGlu;
     String last;
 
     /** Refuses `Exact`, a layer with experts, and a layer with no rotation. */
@@ -76,7 +77,8 @@ public final class LayerPlan {
         this.silu #= heap Map2Plan<SiluGate, float32>();
         this.gelu #= heap Map2Plan<GeluGate, float32>();
         this.cap = 0L;
-        this.fuse = Device.kernelUsable("normPackRows");
+        this.fuse = FusedPack.normUsable();
+        this.fuseGlu = Device.kernelUsable("gluPack");
         this.last #= "";
     }
 
@@ -168,11 +170,12 @@ public final class LayerPlan {
         return c != null && c.packs();
     }
 
-    /** The norm of `x` into the plan's float32 buffer, and its q8_K pack where any of `a`, `b`, `c` reads one: one launch on a GPU. */
+    /** The norm of `x` into the plan's float32 buffer, and its q8_K pack where any of `a`, `b`, `c` reads one: one launch where the device has the fused form. */
     void normFor(KernelStream s, String step, KernelBuffer<float32> x, KernelBuffer<float32> w, int64 rows, int64 cols, Weight a, Weight b, Weight c) {
         if (this.fuse && LayerPlan.anyPacks(a, b, c)) {
             FusedPack.normPackOn(s, this.xn, this.xq, x, w, rows, cols, this.eps, this.form);
-            this.note(step, "normPackRows", false);
+            String nk #= FusedPack.normKernel();
+            this.note(step, nk, false);
             return;
         }
         this.norm.run(s, this.xn, x, w, rows, cols, this.eps);
@@ -261,7 +264,7 @@ public final class LayerPlan {
             l.up.run(s, this.ub, this.xn, this.xq, rows);
             this.note("up", l.up.kernel(), l.up.definition());
         }
-        if (this.fuse && l.down.packs() && !this.sub && f % 256L == 0L) {
+        if (this.fuseGlu && l.down.packs() && !this.sub && f % 256L == 0L) {
             FusedPack.gluPackOn(s, this.gb, this.xq, this.gb, this.ub, rows * f, this.glu == Glu.GELU_TANH);
             this.note("glu+pack", "gluPack", false);
         } else {
