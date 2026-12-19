@@ -68,6 +68,30 @@ public final class Weight {
         this.packed.runAdd(s, y, this.bytes, xq, tokens, this.rows, this.cols);
     }
 
+    /** The kernel that runs `a`, `b` and `c` (or the pair when `c` is null) against `tokens` in one launch: all packed alike over the same inputs; "" where none does. */
+    public static #String together(Weight a, Weight b, Weight c, int64 tokens) {
+        if (a.packed == null || b.packed == null || a.cols != b.cols) { return "".clone(); }
+        String k #= a.packed.kernel3(tokens);
+        String kb #= b.packed.kernel3(tokens);
+        if (k.isEmpty() || !k.equals(kb)) { return "".clone(); }
+        if (c != null) {
+            if (c.packed == null || c.cols != a.cols) { return "".clone(); }
+            String kc #= c.packed.kernel3(tokens);
+            if (!k.equals(kc)) { return "".clone(); }
+        }
+        return #k;
+    }
+
+    /** `a`, `b` and (when `c` is not null) `c` from `xq` in one launch into `ya`, `yb`, `yc`; only where {@link #together} is not "". */
+    public static void runTogether(KernelStream s, Weight a, KernelBuffer<float32> ya, Weight b, KernelBuffer<float32> yb,
+            Weight c, KernelBuffer<float32> yc, KernelBuffer<int8> xq, int64 tokens) {
+        if (c == null) {
+            a.packed.run3(s, ya, yb, yb, a.bytes, b.bytes, null, xq, tokens, a.rows, b.rows, 0L, a.cols);
+            return;
+        }
+        a.packed.run3(s, ya, yb, yc, a.bytes, b.bytes, c.bytes, xq, tokens, a.rows, b.rows, c.rows, a.cols);
+    }
+
     /** Whether the route is the exact form. */
     public boolean definition() { return this.packed == null; }
 

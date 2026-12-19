@@ -34,26 +34,31 @@ public class PatternContractBlocksTest {
 
     /** Runs `fast` and `exact` on one weight and `tokens` activation rows and returns the largest error over the reference's magnitude scale; `rms` gets the reference's root mean square. */
     static float32 worst(ContractPlan<int8, int8> fast, ContractPlan<int8, int8> exact, int8[] file, int64 tokens, float32[] rms) {
+        return PatternContractBlocksTest.worstAt(fast, exact, file, PatternContractBlocksTest.OUT, PatternContractBlocksTest.COLS, tokens, rms);
+    }
+
+    /** {@link #worst} at `out` rows by `cols`. */
+    static float32 worstAt(ContractPlan<int8, int8> fast, ContractPlan<int8, int8> exact, int8[] file, int64 out, int64 cols, int64 tokens, float32[] rms) {
         int64 tp = fast.tokensFor(tokens);
-        int8[] hx #= BlockGemmRefTest.acts(tp * (PatternContractBlocksTest.COLS / 256L));
-        KernelBuffer<int8> wf #= fast.load(file, 0L, PatternContractBlocksTest.OUT, PatternContractBlocksTest.COLS);
-        KernelBuffer<int8> we #= exact.load(file, 0L, PatternContractBlocksTest.OUT, PatternContractBlocksTest.COLS);
-        KernelBuffer<int8> xp = heap KernelBuffer<int8>((uint64) (tp * (PatternContractBlocksTest.COLS / 256L) * 320L));
-        KernelBuffer<float32> ya = heap KernelBuffer<float32>((uint64) (tp * PatternContractBlocksTest.OUT));
-        KernelBuffer<float32> yb = heap KernelBuffer<float32>((uint64) (tokens * PatternContractBlocksTest.OUT));
+        int8[] hx #= BlockGemmRefTest.acts(tp * (cols / 256L));
+        KernelBuffer<int8> wf #= fast.load(file, 0L, out, cols);
+        KernelBuffer<int8> we #= exact.load(file, 0L, out, cols);
+        KernelBuffer<int8> xp = heap KernelBuffer<int8>((uint64) (tp * (cols / 256L) * 320L));
+        KernelBuffer<float32> ya = heap KernelBuffer<float32>((uint64) (tp * out));
+        KernelBuffer<float32> yb = heap KernelBuffer<float32>((uint64) (tokens * out));
         xp.upload(hx);
         KernelStream s #= KernelStream.current();
-        fast.run(s, ya, wf, xp, tokens, PatternContractBlocksTest.OUT, PatternContractBlocksTest.COLS);
-        exact.run(s, yb, we, xp, tokens, PatternContractBlocksTest.OUT, PatternContractBlocksTest.COLS);
+        fast.run(s, ya, wf, xp, tokens, out, cols);
+        exact.run(s, yb, we, xp, tokens, out, cols);
         s.sync();
-        float32[] ha = heap float32[tp * PatternContractBlocksTest.OUT];
-        float32[] hb = heap float32[tokens * PatternContractBlocksTest.OUT];
+        float32[] ha = heap float32[tp * out];
+        float32[] hb = heap float32[tokens * out];
         ya.download(ha);
         yb.download(hb);
         float32 bad = 0.0f;
         float64 sq = 0.0;
         int64 i = 0L;
-        while (i < tokens * PatternContractBlocksTest.OUT) {
+        while (i < tokens * out) {
             float32 d = ha[(int32) i] - hb[(int32) i];
             if (d < 0.0f) { d = 0.0f - d; }
             float32 mag = hb[(int32) i] < 0.0f ? 0.0f - hb[(int32) i] : hb[(int32) i];
@@ -62,7 +67,7 @@ public class PatternContractBlocksTest {
             sq = sq + (float64) hb[(int32) i] * (float64) hb[(int32) i];
             i = i + 1L;
         }
-        rms[0] = (float32) Math.sqrt(sq / (float64) (tokens * PatternContractBlocksTest.OUT));
+        rms[0] = (float32) Math.sqrt(sq / (float64) (tokens * out));
         return bad;
     }
 
@@ -73,6 +78,43 @@ public class PatternContractBlocksTest {
         if (bad > 0.001f) { System.stdout.println(fmt + " at " + tokens + " tokens: worst " + bad + " over 1 + |value|, rms " + rms[0] + ", kernel " + fast.kernel()); }
         Assert.isTrue(rms[0] > 0.0f);
         Assert.isTrue(bad <= 0.001f);
+    }
+
+    /** Asserts that where `p` adds at `tokens`, adding into a filled output gives the plain run plus what was there, within one rounding. */
+    static void addsInto(String fmt, ContractPlan<int8, int8> p, int8[] file, int64 tokens) {
+        if (!p.adds(tokens)) { return; }
+        int64 n = tokens * PatternContractBlocksTest.OUT;
+        int8[] hx #= BlockGemmRefTest.acts(tokens * (PatternContractBlocksTest.COLS / 256L));
+        KernelBuffer<int8> w #= p.load(file, 0L, PatternContractBlocksTest.OUT, PatternContractBlocksTest.COLS);
+        KernelBuffer<int8> xp = heap KernelBuffer<int8>((uint64) (tokens * (PatternContractBlocksTest.COLS / 256L) * 320L));
+        xp.upload(hx);
+        float32[] pre #= heap float32[n];
+        int64 i = 0L;
+        while (i < n) { pre[i] = (float32) ((i * 37L) % 101L - 50L) * 0.25f; i = i + 1L; }
+        KernelBuffer<float32> ya = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> yb = heap KernelBuffer<float32>((uint64) n);
+        yb.upload(pre);
+        KernelStream s #= KernelStream.current();
+        p.run(s, ya, w, xp, tokens, PatternContractBlocksTest.OUT, PatternContractBlocksTest.COLS);
+        p.runAdd(s, yb, w, xp, tokens, PatternContractBlocksTest.OUT, PatternContractBlocksTest.COLS);
+        s.sync();
+        float32[] ha #= heap float32[n];
+        float32[] hb #= heap float32[n];
+        ya.download(ha);
+        yb.download(hb);
+        float32 bad = 0.0f;
+        i = 0L;
+        while (i < n) {
+            float32 want = pre[i] + ha[i];
+            float32 d = hb[i] - want;
+            if (d < 0.0f) { d = 0.0f - d; }
+            float32 mag = want < 0.0f ? 0.0f - want : want;
+            float32 rel = d / (1.0f + mag);
+            if (rel > bad) { bad = rel; }
+            i = i + 1L;
+        }
+        if (bad > 0.000001f) { System.stdout.println(fmt + " adding at " + tokens + " tokens: worst " + bad + ", kernel " + p.kernel()); }
+        Assert.isTrue(bad <= 0.000001f);
     }
 
     /** Asserts the exact form at two wave widths gives the same bits on 37 tokens. */
@@ -173,6 +215,77 @@ public class PatternContractBlocksTest {
         PatternContractBlocksTest.cross("Q40Block", psq40, peq40, fq40, 128L);
         ContractPlan<int8, int8> pxq40 #= eq40.prepareFor(64);
         PatternContractBlocksTest.sameBits("Q40Block", peq40, pxq40, fq40);
+        ValueCheck.credit(m);
+    }
+
+    /** kernel-patterns plan 9g.2.5.4: a K format of one block a row at 37 tokens agrees with the exact form under Stable and Free. */
+    @Test
+    public void oneBlockARowAgreesWithTheExactForm() {
+        int64[] m #= ValueCheck.mark();
+        int8[] fq6k #= Q6kBlockTest.weight(128L);
+        int8[] fq4k #= BlockGemmRefTest.weight(128L);
+        Contract<Blocks<Q6kBlock>, Q8k, AddMul, Free, int8, int8> f6 = heap Contract<Blocks<Q6kBlock>, Q8k, AddMul, Free, int8, int8>();
+        Contract<Blocks<Q6kBlock>, Q8k, AddMul, Exact, int8, int8> e6 = heap Contract<Blocks<Q6kBlock>, Q8k, AddMul, Exact, int8, int8>();
+        Contract<Blocks<Q4kBlock>, Q8k, AddMul, Free, int8, int8> f4 = heap Contract<Blocks<Q4kBlock>, Q8k, AddMul, Free, int8, int8>();
+        Contract<Blocks<Q4kBlock>, Q8k, AddMul, Exact, int8, int8> e4 = heap Contract<Blocks<Q4kBlock>, Q8k, AddMul, Exact, int8, int8>();
+        ContractPlan<int8, int8> pf6 #= f6.prepare();
+        ContractPlan<int8, int8> pe6 #= e6.prepare();
+        ContractPlan<int8, int8> pf4 #= f4.prepare();
+        ContractPlan<int8, int8> pe4 #= e4.prepare();
+        int64[] ts #= heap int64[4];
+        ts[0] = 1L;
+        ts[1] = 5L;
+        ts[2] = 32L;
+        ts[3] = 37L;
+        int32 k = 0;
+        while (k < 4) {
+            float32[] rms = heap float32[1];
+            float32 b6 = PatternContractBlocksTest.worstAt(pf6, pe6, fq6k, 128L, 256L, ts[k], rms);
+            float32 b4 = PatternContractBlocksTest.worstAt(pf4, pe4, fq4k, 128L, 256L, ts[k], rms);
+            if (b6 > 0.001f || b4 > 0.001f) { System.stdout.println("one block a row at " + ts[k] + " tokens: Q6_K " + b6 + ", Q4_K " + b4); }
+            Assert.isTrue(b6 <= 0.001f);
+            Assert.isTrue(b4 <= 0.001f);
+            k = k + 1;
+        }
+        ValueCheck.credit(m);
+    }
+
+    /** kernel-patterns plan 9g.2.5.4: each format's drivers under Free add into a filled output as a plain run plus what was there, at 1, 5 and 37 tokens. */
+    @Test
+    public void underFreeEachFormatAddsIntoItsOutput() {
+        int64[] m #= ValueCheck.mark();
+        int64[] ts #= heap int64[3];
+        ts[0] = 1L;
+        ts[1] = 5L;
+        ts[2] = 37L;
+        int8[] fq4k #= BlockGemmRefTest.weight(256L * 2L);
+        int8[] fq5k #= Q5kBlockTest.weight(256L * 2L);
+        int8[] fq6k #= Q6kBlockTest.weight(256L * 2L);
+        int8[] fq3k #= Q3kBlockTest.weight(256L * 2L);
+        int8[] fq2k #= Q2kBlockTest.weight(256L * 2L);
+        int8[] fq80 #= heap Block32Check<Q80Block>().weight(256L * 16L);
+        Contract<Blocks<Q4kBlock>, Q8k, AddMul, Free, int8, int8> c4 = heap Contract<Blocks<Q4kBlock>, Q8k, AddMul, Free, int8, int8>();
+        Contract<Blocks<Q5kBlock>, Q8k, AddMul, Free, int8, int8> c5 = heap Contract<Blocks<Q5kBlock>, Q8k, AddMul, Free, int8, int8>();
+        Contract<Blocks<Q6kBlock>, Q8k, AddMul, Free, int8, int8> c6 = heap Contract<Blocks<Q6kBlock>, Q8k, AddMul, Free, int8, int8>();
+        Contract<Blocks<Q3kBlock>, Q8k, AddMul, Free, int8, int8> c3 = heap Contract<Blocks<Q3kBlock>, Q8k, AddMul, Free, int8, int8>();
+        Contract<Blocks<Q2kBlock>, Q8k, AddMul, Free, int8, int8> c2 = heap Contract<Blocks<Q2kBlock>, Q8k, AddMul, Free, int8, int8>();
+        Contract<Blocks32<Q80Block>, Q8k, AddMul, Free, int8, int8> c8 = heap Contract<Blocks32<Q80Block>, Q8k, AddMul, Free, int8, int8>();
+        ContractPlan<int8, int8> p4 #= c4.prepare();
+        ContractPlan<int8, int8> p5 #= c5.prepare();
+        ContractPlan<int8, int8> p6 #= c6.prepare();
+        ContractPlan<int8, int8> p3 #= c3.prepare();
+        ContractPlan<int8, int8> p2 #= c2.prepare();
+        ContractPlan<int8, int8> p8 #= c8.prepare();
+        int32 k = 0;
+        while (k < 3) {
+            PatternContractBlocksTest.addsInto("Q4kBlock", p4, fq4k, ts[k]);
+            PatternContractBlocksTest.addsInto("Q5kBlock", p5, fq5k, ts[k]);
+            PatternContractBlocksTest.addsInto("Q6kBlock", p6, fq6k, ts[k]);
+            PatternContractBlocksTest.addsInto("Q3kBlock", p3, fq3k, ts[k]);
+            PatternContractBlocksTest.addsInto("Q2kBlock", p2, fq2k, ts[k]);
+            PatternContractBlocksTest.addsInto("Q80Block", p8, fq80, ts[k]);
+            k = k + 1;
+        }
         ValueCheck.credit(m);
     }
 

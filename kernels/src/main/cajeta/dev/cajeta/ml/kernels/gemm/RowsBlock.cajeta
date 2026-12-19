@@ -1,0 +1,22 @@
+package dev.cajeta.ml.kernels.gemm;
+
+import cajeta.xpu.Device;
+
+/** The cpu row drivers' workgroup sizes. */
+public final class RowsBlock {
+    /** The row driver's block for `items` work items of one token: at most `rows`, the last round over the workers as full as it can be (cajeta-llm's `cpuEvenBlock`). */
+    public static int64 even(int64 items, int64 rows) {
+        int64 w = (int64) Device.multiprocessorCount();
+        if (w < 2L || items <= 0L) { return rows; }
+        int64 best = rows;
+        int64 bestCost = -1L;
+        int64 b = rows;
+        while (b >= 1L && b * 4L >= rows) {
+            int64 nb = (items + b - 1L) / b;
+            int64 cost = (nb + w - 1L) / w * b;
+            if (bestCost < 0L || cost < bestCost) { bestCost = cost; best = b; }
+            b = b - 1L;
+        }
+        return best;
+    }
+}

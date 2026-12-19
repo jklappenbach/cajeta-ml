@@ -221,7 +221,7 @@ public class PatternAttentionTest {
         ValueCheck.credit(m);
     }
 
-    /** A `PerRow` runs the batched decode driver where one fits, on a GPU a one-head wave for any other ratio, else the definition. */
+    /** A `PerRow` runs the batched decode driver where one fits, on a GPU a one-head wave for any other ratio, else the definition; a one-row `Span` at 256 runs the cpu row driver. */
     @Test
     public void aPerRowRunsTheBatchedDriverWhereOneFits() {
         int32[] lasts #= PatternAttentionTest.lastsOf(319, 40, 0, 200, 150);
@@ -248,7 +248,11 @@ public class PatternAttentionTest {
         } else if (Device.kernelUsable("AttnDecodeRows_128_decodeBatch")) {
             Assert.isTrue(k4.equals("AttnDecodeRows_128_decodeBatch"));
             Assert.isTrue(k3.equals("AttnDecodeRows_128_decodeBatch"));
-            Assert.isTrue(w2.definitionFor(pr));
+            Assert.isTrue(kw2.equals("AttnDecodeRows_256_decodeBatch"));
+            Assert.isTrue(kw3.equals("AttnDecodeRows_256_decodeBatch"));
+            AttendRange one #= Span.of(1, 0, 0, 150);
+            String ks #= w2.kernelFor(one);
+            Assert.isTrue(ks.equals("AttnDecodeRows_256_decode"));
         }
         Assert.isTrue(d2.definitionFor(pr));
         Assert.isTrue(kd.startsWith("FoldBoundItems_") && kd.contains("PerRowRange"));

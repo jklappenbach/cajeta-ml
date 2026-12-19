@@ -145,13 +145,33 @@ public final class Block32Gemm<P> implements QuantGemm {
         if (idx < 0) { return; }
     }
 
+    public #String kernel3() {
+        if (!this.byRows()) { return "".clone(); }
+        return this.rows.kernel3();
+    }
+
+    public void run3(KernelStream s, KernelBuffer<float32> yA, KernelBuffer<float32> yB, KernelBuffer<float32> yC,
+            KernelBuffer<int8> wA, KernelBuffer<int8> wB, KernelBuffer<int8> wC, KernelBuffer<int8> xp,
+            int64 rowsA, int64 rowsB, int64 rowsC, int64 cols) {
+        int64 groups = (rowsA + 7L) / 8L + (rowsB + 7L) / 8L;
+        KernelBuffer<float16> hA #= wA.halfView();
+        KernelBuffer<float16> hB #= wB.halfView();
+        KernelBuffer<float16> hC #= wB.halfView();
+        if (wC != null) {
+            groups = groups + (rowsC + 7L) / 8L;
+            hC #= wC.halfView();
+        }
+        this.rows.run3(s, yA, yB, yC, wA, wB, wC, hA, hB, hC, xp, rowsA, rowsB, rowsC, cols / 32L, this.per32 ? 4L : 0L,
+            RowsBlock.even(groups, Block32Gemm.rowsBlock()));
+    }
+
     public void run(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp,
             int64 tokens, int64 outDim, int64 cols, boolean accum) {
         int64 nb = cols / 32L;
         if (this.byRows()) {
             KernelBuffer<float16> wh #= w.halfView();
             this.rows.runOn(s, y, w, wh, xp, outDim, nb, tokens, ((nb + 7L) / 8L) * 320L, outDim, accum,
-                this.per32 ? 4L : 0L, Block32Gemm.rowsBlock(), 32L);
+                this.per32 ? 4L : 0L, tokens == 1L ? RowsBlock.even((outDim + 7L) / 8L, Block32Gemm.rowsBlock()) : Block32Gemm.rowsBlock(), 32L);
             return;
         }
         int64 t = this.tokensFor(tokens);

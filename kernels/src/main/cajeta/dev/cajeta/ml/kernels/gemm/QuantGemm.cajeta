@@ -37,6 +37,14 @@ public interface QuantGemm {
     /** Makes {@link #run}'s choice for `tokens` by `outDim` by `cols` ahead of it, writing no output. Queued on `s`. */
     void prewarm(KernelStream s, KernelBuffer<int8> w, KernelBuffer<int8> xp, int64 tokens, int64 outDim, int64 cols);
 
+    /** The kernel that runs three weights against one token in one launch here, "" where none does. */
+    #String kernel3();
+
+    /** `yA`, `yB` and (when `wC` is not null) `yC` set from one token `xp` in one launch; only where {@link #kernel3} is not "". Queued on `s`. */
+    void run3(KernelStream s, KernelBuffer<float32> yA, KernelBuffer<float32> yB, KernelBuffer<float32> yC,
+            KernelBuffer<int8> wA, KernelBuffer<int8> wB, KernelBuffer<int8> wC, KernelBuffer<int8> xp,
+            int64 rowsA, int64 rowsB, int64 rowsC, int64 cols);
+
     /** `y` set (or added to) for `tokens` q8_K rows in `xp`; queued on `s`. */
     void run(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp,
             int64 tokens, int64 outDim, int64 cols, boolean accum);

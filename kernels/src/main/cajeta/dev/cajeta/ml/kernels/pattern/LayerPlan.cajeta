@@ -214,12 +214,24 @@ public final class LayerPlan {
         int64 f = (int64) this.ffn;
         this.last #= "";
         this.normFor(s, "attn_norm", x, l.attnNorm, rows, h, l.q, l.k, l.v);
-        l.q.run(s, this.qb, this.xn, this.xq, rows);
-        this.note("q", l.q.kernel(), l.q.definition());
-        l.k.run(s, this.kb, this.xn, this.xq, rows);
-        this.note("k", l.k.kernel(), l.k.definition());
-        l.v.run(s, this.vb, this.xn, this.xq, rows);
-        this.note("v", l.v.kernel(), l.v.definition());
+        String three #= Weight.together(l.q, l.k, l.v, rows);
+        String pair #= Weight.together(l.q, l.k, null, rows);
+        if (three.size() > 0L) {
+            Weight.runTogether(s, l.q, this.qb, l.k, this.kb, l.v, this.vb, this.xq, rows);
+            this.note("q+k+v", three, false);
+        } else {
+            if (pair.size() > 0L) {
+                Weight.runTogether(s, l.q, this.qb, l.k, this.kb, null, null, this.xq, rows);
+                this.note("q+k", pair, false);
+            } else {
+                l.q.run(s, this.qb, this.xn, this.xq, rows);
+                this.note("q", l.q.kernel(), l.q.definition());
+                l.k.run(s, this.kb, this.xn, this.xq, rows);
+                this.note("k", l.k.kernel(), l.k.definition());
+            }
+            l.v.run(s, this.vb, this.xn, this.xq, rows);
+            this.note("v", l.v.kernel(), l.v.definition());
+        }
         if (this.qk) { this.prep.norm(l.qNorm, l.kNorm, this.eps, this.form); } else { this.prep.noNorm(); }
         this.prep.run(s, this.qb, this.kb, this.vb, c.keys, c.values, c.pages, at);
         this.note("prep", this.prep.kernelFor(at), this.prep.definitionFor(at));
@@ -239,10 +251,16 @@ public final class LayerPlan {
         }
         this.project(s, "o", l.o, this.ao, x, l.postAttnNorm, rows);
         this.normFor(s, "ffn_norm", x, l.ffnNorm, rows, h, l.gate, l.up, null);
-        l.gate.run(s, this.gb, this.xn, this.xq, rows);
-        this.note("gate", l.gate.kernel(), l.gate.definition());
-        l.up.run(s, this.ub, this.xn, this.xq, rows);
-        this.note("up", l.up.kernel(), l.up.definition());
+        String gu #= Weight.together(l.gate, l.up, null, rows);
+        if (gu.size() > 0L) {
+            Weight.runTogether(s, l.gate, this.gb, l.up, this.ub, null, null, this.xq, rows);
+            this.note("gate+up", gu, false);
+        } else {
+            l.gate.run(s, this.gb, this.xn, this.xq, rows);
+            this.note("gate", l.gate.kernel(), l.gate.definition());
+            l.up.run(s, this.ub, this.xn, this.xq, rows);
+            this.note("up", l.up.kernel(), l.up.definition());
+        }
         if (this.fuse && l.down.packs() && !this.sub && f % 256L == 0L) {
             FusedPack.gluPackOn(s, this.gb, this.xq, this.gb, this.ub, rows * f, this.glu == Glu.GELU_TANH);
             this.note("glu+pack", "gluPack", false);

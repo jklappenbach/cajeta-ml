@@ -10,6 +10,7 @@ import dev.cajeta.ml.kernels.pattern.Layer;
 import dev.cajeta.ml.kernels.pattern.Norm;
 import dev.cajeta.ml.kernels.pattern.Weight;
 import dev.cajeta.ml.kernels.quant.Q4kBlock;
+import dev.cajeta.ml.kernels.quant.Q6kBlock;
 
 /** One decoder layer's weights on the host (float64) and the device (float16 or Q4_K), a 5-page cache behind a 2-entry lead, and the layer on the host. */
 public class LayerFixture {
@@ -97,6 +98,40 @@ public class LayerFixture {
         return #raw;
     }
 
+    /** Q6_K bytes for `rows` by `cols` with small scales and sub-block scales of 8 to 31, and the matrix they decode to in `into`. */
+    static #int8[] q6k(int64 rows, int64 cols, int64 seed, float64[] into) {
+        int64 bpr = cols / 256L;
+        int64 blocks = rows * bpr;
+        int8[] raw #= heap int8[blocks * 210L];
+        int64 s = seed;
+        int64 i = 0L;
+        while (i < blocks * 210L) {
+            s = (s * 1103515245L + 12345L) % 2147483648L;
+            raw[i] = (int8) ((s >> 16) % 256L);
+            i = i + 1L;
+        }
+        int64 b = 0L;
+        while (b < blocks) {
+            raw[b * 210L + 209L] = (int8) (18 + (int32) (b % 2L));
+            int64 j = 0L;
+            while (j < 16L) {
+                raw[b * 210L + 192L + j] = (int8) (8 + ((int32) raw[b * 210L + 192L + j] & 255) % 24);
+                j = j + 1L;
+            }
+            b = b + 1L;
+        }
+        int64 r = 0L;
+        while (r < rows) {
+            int64 c = 0L;
+            while (c < cols) {
+                into[r * cols + c] = Q6kBlockTest.element(raw, (r * bpr + c / 256L) * 210L, c % 256L);
+                c = c + 1L;
+            }
+            r = r + 1L;
+        }
+        return #raw;
+    }
+
     /** float16 values for `rows` by `cols`, and the matrix they are in `into`. */
     static #float16[] halves(int64 rows, int64 cols, int64 salt, float64[] into) {
         int64 n = rows * cols;
@@ -162,6 +197,28 @@ public class LayerFixture {
         this.gate #= Weight.blocks<Q4kBlock, O>(this.fg, 0L, LayerFixture.F, LayerFixture.H);
         this.up #= Weight.blocks<Q4kBlock, O>(this.fu, 0L, LayerFixture.F, LayerFixture.H);
         this.down #= Weight.blocks<Q4kBlock, O>(this.fd, 0L, LayerFixture.H, LayerFixture.F);
+        this.bind();
+    }
+
+    /** The weights as Q4_K blocks but v and down as Q6_K, Q4_K_M's other layer, loaded for order `O`. */
+    public final void mixed<O>() { this.sixes<O>(true, true); }
+
+    /** The weights as Q4_K blocks with v (`v6`) and down (`d6`) as Q6_K, loaded for order `O`. */
+    public final void sixes<O>(boolean v6, boolean d6) {
+        this.fq #= LayerFixture.q4k(this.qd, LayerFixture.H, 101L, this.wq);
+        this.fk #= LayerFixture.q4k(this.kvd, LayerFixture.H, 202L, this.wk);
+        if (v6) { this.fv #= LayerFixture.q6k(this.kvd, LayerFixture.H, 303L, this.wv); } else { this.fv #= LayerFixture.q4k(this.kvd, LayerFixture.H, 303L, this.wv); }
+        this.fo #= LayerFixture.q4k(LayerFixture.H, this.qd, 404L, this.wo);
+        this.fg #= LayerFixture.q4k(LayerFixture.F, LayerFixture.H, 505L, this.wg);
+        this.fu #= LayerFixture.q4k(LayerFixture.F, LayerFixture.H, 606L, this.wu);
+        if (d6) { this.fd #= LayerFixture.q6k(LayerFixture.H, LayerFixture.F, 707L, this.wd); } else { this.fd #= LayerFixture.q4k(LayerFixture.H, LayerFixture.F, 707L, this.wd); }
+        this.q #= Weight.blocks<Q4kBlock, O>(this.fq, 0L, this.qd, LayerFixture.H);
+        this.k #= Weight.blocks<Q4kBlock, O>(this.fk, 0L, this.kvd, LayerFixture.H);
+        if (v6) { this.v #= Weight.blocks<Q6kBlock, O>(this.fv, 0L, this.kvd, LayerFixture.H); } else { this.v #= Weight.blocks<Q4kBlock, O>(this.fv, 0L, this.kvd, LayerFixture.H); }
+        this.o #= Weight.blocks<Q4kBlock, O>(this.fo, 0L, LayerFixture.H, this.qd);
+        this.gate #= Weight.blocks<Q4kBlock, O>(this.fg, 0L, LayerFixture.F, LayerFixture.H);
+        this.up #= Weight.blocks<Q4kBlock, O>(this.fu, 0L, LayerFixture.F, LayerFixture.H);
+        if (d6) { this.down #= Weight.blocks<Q6kBlock, O>(this.fd, 0L, LayerFixture.H, LayerFixture.F); } else { this.down #= Weight.blocks<Q4kBlock, O>(this.fd, 0L, LayerFixture.H, LayerFixture.F); }
         this.bind();
     }
 

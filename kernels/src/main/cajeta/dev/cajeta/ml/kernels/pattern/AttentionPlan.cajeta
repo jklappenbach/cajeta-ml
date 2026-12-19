@@ -51,6 +51,7 @@ public final class AttentionPlan {
     float32 scale;
     boolean rounding;
     boolean hasRows128;
+    boolean hasRows256;
     boolean hasSeg128;
     boolean hasWave128;
     boolean hasWave256;
@@ -68,6 +69,7 @@ public final class AttentionPlan {
     boolean hasPackCpu;
     boolean hasSlots;
     AttnDecodeRows<128> rows128;
+    AttnDecodeRows<256> rows256;
     AttnDecodeWave<4, 4, 16, 4, 16> wave128;
     AttnDecodeWave<2, 8, 16, 1, 8> wave256;
     AttnDecodeWave<1, 4, 4, 4, 16> one128;
@@ -98,6 +100,7 @@ public final class AttentionPlan {
         this.scale = h.scale;
         this.rounding = order == 2;
         this.rows128 #= heap AttnDecodeRows<128>();
+        this.rows256 #= heap AttnDecodeRows<256>();
         this.wave128 #= heap AttnDecodeWave<4, 4, 16, 4, 16>();
         this.wave256 #= heap AttnDecodeWave<2, 8, 16, 1, 8>();
         this.one128 #= heap AttnDecodeWave<1, 4, 4, 4, 16>();
@@ -116,6 +119,8 @@ public final class AttentionPlan {
         String k6 #= this.one128.kernel();
         String k7 #= this.one256.kernel();
         this.hasRows128 = Raw.serves(k1);
+        String k8 #= this.rows256.kernel();
+        this.hasRows256 = Raw.serves(k8);
         this.hasSeg128 = Raw.serves("decodeSeg128");
         this.hasWave128 = Raw.serves(k2);
         this.hasWave256 = Raw.serves(k3);
@@ -153,7 +158,7 @@ public final class AttentionPlan {
     /** The form `range` runs on this device. */
     public int32 formFor(AttendRange range) {
         if (range.kind == AttendRange.PER_ROW) {
-            if (this.hd == 128 && this.hasRows128) { return AttentionPlan.BATCH_ROWS; }
+            if (this.rowsDriver()) { return AttentionPlan.BATCH_ROWS; }
             if (this.wave() != 0) { return AttentionPlan.BATCH_WAVE; }
             return AttentionPlan.ITEMS;
         }
@@ -171,14 +176,15 @@ public final class AttentionPlan {
             return this.rowsForm();
         }
         if (range.rows != 1) { return this.rowsForm(); }
-        if (this.hd == 128) {
-            if (this.hasRows128) { return AttentionPlan.DECODE_ROWS; }
-            if (this.group == 1 && this.hasSeg128) { return AttentionPlan.DECODE_SEG; }
-        }
+        if (this.rowsDriver()) { return AttentionPlan.DECODE_ROWS; }
+        if (this.hd == 128 && this.group == 1 && this.hasSeg128) { return AttentionPlan.DECODE_SEG; }
         if (this.hd == 256 && this.hasPre256) { return AttentionPlan.PREFILL_CHUNKS; }
         if (this.wave() != 0) { return AttentionPlan.DECODE_WAVE; }
         return AttentionPlan.ITEMS;
     }
+
+    /** Whether the cpu row decode driver serves this head size. */
+    boolean rowsDriver() { return (this.hd == 128 && this.hasRows128) || (this.hd == 256 && this.hasRows256); }
 
     /** The decode wave this device and head ratio take: 1 four heads at 128, 2 two heads at 256, 3 and 4 one head at 128 and 256, 0 none. */
     int32 wave() {
@@ -201,8 +207,10 @@ public final class AttentionPlan {
     /** The kernel `range` runs. */
     public #String kernelFor(AttendRange range) {
         int32 form = this.formFor(range);
+        if (form == AttentionPlan.DECODE_ROWS && this.hd == 256) { return this.rows256.kernel(); }
         if (form == AttentionPlan.DECODE_ROWS) { return this.rows128.kernel(); }
         if (form == AttentionPlan.DECODE_SEG) { return "decodeSeg128".clone(); }
+        if (form == AttentionPlan.BATCH_ROWS && this.hd == 256) { return this.rows256.batchKernel(); }
         if (form == AttentionPlan.BATCH_ROWS) { return this.rows128.batchKernel(); }
         int32 w = this.wave();
         if (form == AttentionPlan.DECODE_WAVE) {
@@ -305,7 +313,9 @@ public final class AttentionPlan {
         int32 qs = this.nH * this.hd;
         int32 ps = this.nH * splits * (this.hd + 2);
         int32 w = this.wave();
-        if (form == AttentionPlan.BATCH_ROWS) {
+        if (form == AttentionPlan.BATCH_ROWS && this.hd == 256) {
+            this.rows256.runBatchOn(s, part, q, this.keys, this.values, this.pages, this.nKv, this.group, range.table, range.rows, splits, qs, ps, this.scale);
+        } else if (form == AttentionPlan.BATCH_ROWS) {
             this.rows128.runBatchOn(s, part, q, this.keys, this.values, this.pages, this.nKv, this.group, range.table, range.rows, splits, qs, ps, this.scale);
         } else if (form == AttentionPlan.BATCH_WAVE && w == 1) {
             this.wave128.runBatchOn(s, part, q, this.keys, this.values, this.pages, this.nKv, this.group, range.table, range.rows, splits, qs, ps, this.scale);
@@ -334,7 +344,9 @@ public final class AttentionPlan {
             return;
         }
         int32 w = this.wave();
-        if (form == AttentionPlan.DECODE_ROWS) {
+        if (form == AttentionPlan.DECODE_ROWS && this.hd == 256) {
+            this.rows256.runOn(s, part, q, this.keys, this.values, this.pages, range.pgBase, this.nKv, this.group, range.b, range.a, splits, this.scale);
+        } else if (form == AttentionPlan.DECODE_ROWS) {
             this.rows128.runOn(s, part, q, this.keys, this.values, this.pages, range.pgBase, this.nKv, this.group, range.b, range.a, splits, this.scale);
         } else if (form == AttentionPlan.DECODE_SEG) {
             AttnDecodeSeg.runOn(s, part, q, this.keys, this.values, this.pages, range.pgBase, this.nH, range.b, range.a, splits / 4, this.scale);

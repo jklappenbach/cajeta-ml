@@ -64,6 +64,19 @@ public final class BlockGemm<P> implements QuantGemm {
         return b;
     }
 
+    public #String kernel3() {
+        if (!this.byRows()) { return "".clone(); }
+        return this.rows.kernel3();
+    }
+
+    public void run3(KernelStream s, KernelBuffer<float32> yA, KernelBuffer<float32> yB, KernelBuffer<float32> yC,
+            KernelBuffer<int8> wA, KernelBuffer<int8> wB, KernelBuffer<int8> wC, KernelBuffer<int8> xp,
+            int64 rowsA, int64 rowsB, int64 rowsC, int64 cols) {
+        int64 groups = (rowsA + 7L) / 8L + (rowsB + 7L) / 8L;
+        if (wC != null) { groups = groups + (rowsC + 7L) / 8L; }
+        this.rows.run3(s, yA, yB, yC, wA, wB, wC, xp, rowsA, rowsB, rowsC, cols / 256L, RowsBlock.even(groups, BlockGemm.rowsBlock()));
+    }
+
     /** True where the row driver runs, which is the cpu. */
     boolean byRows() {
         String k #= this.rows.kernel();
@@ -192,7 +205,8 @@ public final class BlockGemm<P> implements QuantGemm {
             int64 tokens, int64 outDim, int64 cols, boolean accum) {
         int64 bpr = cols / 256L;
         if (this.byRows()) {
-            this.rows.runOn(s, y, w, xp, outDim, bpr, tokens, bpr * 320L, outDim, accum, BlockGemm.rowsBlock(), 32L);
+            int64 blk = tokens == 1L ? RowsBlock.even((outDim + 7L) / 8L, BlockGemm.rowsBlock()) : BlockGemm.rowsBlock();
+            this.rows.runOn(s, y, w, xp, outDim, bpr, tokens, bpr * 320L, outDim, accum, blk, 32L);
             return;
         }
         int64 t = this.tokensFor(tokens);

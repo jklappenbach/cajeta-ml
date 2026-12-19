@@ -3,6 +3,7 @@ package dev.cajeta.ml.kernels.selftest;
 import cajeta.lang.Math;
 import cajeta.lang.String;
 import cajeta.lang.System;
+import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.XpuLaunchException;
@@ -27,6 +28,8 @@ import dev.cajeta.ml.kernels.pattern.Rotary;
 import dev.cajeta.ml.kernels.pattern.Stable;
 import dev.cajeta.ml.kernels.pattern.Weight;
 import dev.cajeta.ml.kernels.quant.Q4kBlock;
+import dev.cajeta.ml.kernels.quant.Q6kBlock;
+import dev.cajeta.ml.kernels.testing.DeviceSkip;
 import dev.cajeta.ml.kernels.testing.ValueCheck;
 
 /** kernel-patterns spec 15.3, plan 9g: one decoder layer through `decoderLayer` against the layer on the host. */
@@ -111,7 +114,9 @@ public class PatternLayerTest {
             if (vr > krel) { krel = vr; }
             r = r + 1;
         }
-        if (rel > tol || krel > tol) { System.stdout.println("layer: rows " + rel + ", cache " + krel + " over " + tol + "\n" + p.steps()); }
+        if (rel > tol || krel > tol) {
+            System.stdout.println("layer: rows " + rel + ", cache " + krel + " over " + tol + "\n" + p.steps());
+        }
         Assert.isTrue(rel <= tol);
         Assert.isTrue(krel <= tol);
     }
@@ -160,7 +165,7 @@ public class PatternLayerTest {
         return #d;
     }
 
-    /** kernel-patterns plan 9g.1.1: with Llama's settings a layer over a prefill chunk equals the host's, float16 and Q4_K, and the cache holds the rows' keys and values. */
+    /** kernel-patterns plan 9g.1.1: with Llama's settings a layer over a prefill chunk equals the host's, float16, Q4_K and Q4_K with Q6_K v and down, and the cache holds the rows' keys and values. */
     @Test
     public void aLlamaLayerEqualsTheHostForFloat16AndQ4k() {
         int64[] m #= ValueCheck.mark();
@@ -179,6 +184,10 @@ public class PatternLayerTest {
         LayerFixture exact #= heap LayerFixture(2);
         exact.blocks<Stable>();
         PatternLayerTest.check(d, ps, exact, prefill, tab, inv, 0.002);
+        LayerFixture mixS #= heap LayerFixture(2);
+        mixS.mixed<Stable>();
+        PatternLayerTest.check(d, ps, mixS, prefill, tab, inv, 0.002);
+        PatternLayerTest.check(d, ps, mixS, decode, tab, inv, 0.002);
         LayerFixture fast #= heap LayerFixture(2);
         fast.blocks<Free>();
         LayerPlan pf #= Patterns.decoderLayer<Free>(d);
@@ -333,6 +342,39 @@ public class PatternLayerTest {
         ValueCheck.credit(m);
     }
 
+    /** kernel-patterns plan 9g.2.5.4: on the cpu one decode row runs q, k and v in one launch and gate and up in one, q and k as a pair when v is Q6_K; the values hold. */
+    @Test
+    public void oneCpuDecodeRowRunsTheProjectionsTogether() {
+        String name = "BlockGemmRows8_dev_cajeta_ml_kernels_quant_Q4kBlock_vec3";
+        if (!Device.kernelAvailable(name)) {
+            DeviceSkip.cannot("the row drivers' three-in-one mat-vec is the cpu's (kernel-patterns 9g.2.5.4)");
+            return;
+        }
+        int64[] m #= ValueCheck.mark();
+        float32[] inv #= PatternLayerTest.inverse(10000.0);
+        KernelBuffer<float32> ib #= LayerFixture.on(inv);
+        Rotary rot #= Rotary.of(ib);
+        int32[] tab #= PatternAttentionTest.pageTable(2);
+        At decode #= At.from(2, 250, 1);
+        Decoder d #= PatternLayerTest.llama(2, rot);
+        LayerFixture fast #= heap LayerFixture(2);
+        fast.blocks<Free>();
+        LayerPlan pf #= Patterns.decoderLayer<Free>(d);
+        PatternLayerTest.check(d, pf, fast, decode, tab, inv, 0.05);
+        String sf #= pf.steps();
+        Assert.isTrue(sf.contains("\nq+k+v\t" + name + "\n"));
+        Assert.isTrue(sf.contains("\ngate+up\t" + name + "\n"));
+        LayerFixture mix #= heap LayerFixture(2);
+        mix.mixed<Free>();
+        LayerPlan pm #= Patterns.decoderLayer<Free>(d);
+        PatternLayerTest.check(d, pm, mix, decode, tab, inv, 0.05);
+        String sm #= pm.steps();
+        Assert.isTrue(sm.contains("\nq+k\t" + name + "\n"));
+        Assert.isTrue(sm.contains("\nv\tBlockGemmRows8_dev_cajeta_ml_kernels_quant_Q6kBlock"));
+        PatternLayerTest.steps(pm, mix, 36, 0.01);
+        ValueCheck.credit(m);
+    }
+
     /** kernel-patterns plan 9g.1.4: refusals name the setting. */
     @Test
     public void refusalsNameTheSetting() {
@@ -472,6 +514,13 @@ public class PatternLayerTest {
         KernelBuffer<int8> w32 #= b32.load(fq, 0L, 256L, 512L);
         KernelBuffer<int8> w64 #= b64.load(fq, 0L, 256L, 512L);
         PatternLayerTest.sameBits<int8>(b32, b64, w32, w64, 256L, 512L);
+        int8[] f6 #= LayerFixture.q6k(256L, 512L, 9L, into);
+        Contract<Blocks<Q6kBlock>, Rows, AddMul, Exact, int8, float32> c6 = heap Contract<Blocks<Q6kBlock>, Rows, AddMul, Exact, int8, float32>();
+        ContractPlan<int8, float32> s32 #= c6.prepareFor(32);
+        ContractPlan<int8, float32> s64 #= c6.prepareFor(64);
+        KernelBuffer<int8> x32 #= s32.load(f6, 0L, 256L, 512L);
+        KernelBuffer<int8> x64 #= s64.load(f6, 0L, 256L, 512L);
+        PatternLayerTest.sameBits<int8>(s32, s64, x32, x64, 256L, 512L);
         float16[] fh #= LayerFixture.halves(256L, 512L, 9L, into);
         Contract<Rows, Rows, AddMul, Exact, float16, float32> ch = heap Contract<Rows, Rows, AddMul, Exact, float16, float32>();
         ContractPlan<float16, float32> h32 #= ch.prepareFor(32);

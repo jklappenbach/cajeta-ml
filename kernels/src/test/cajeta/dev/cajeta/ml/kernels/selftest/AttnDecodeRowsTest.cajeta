@@ -83,7 +83,7 @@ public class AttnDecodeRowsTest {
         }
     }
 
-    /** Driver `kind`'s partials (0 the cpu rows, 1 to 4 the wave members `<4,4,16,4,16>`, `<2,8,16,1,8>`, `<4,4,16,1,4>`, `<2,8,16,4,32>`, 5 the one-head segments, four partials a split) for 2 kv heads of `group` query heads in 4 splits: one row of 150 positions, or with `batch` a batch of 150 and 97. */
+    /** Driver `kind`'s partials (0 and 6 the cpu rows at 128 and 256, 1 to 4 the wave members `<4,4,16,4,16>`, `<2,8,16,1,8>`, `<4,4,16,1,4>`, `<2,8,16,4,32>`, 5 the one-head segments, four partials a split) for 2 kv heads of `group` query heads in 4 splits: one row of 150 positions, or with `batch` a batch of 150 and 97. */
     static void runAndVerify(int32 group, int64 hd, int32 kind, boolean batch) {
         int32 nKv = 2;
         int32 splits = 4;
@@ -131,7 +131,11 @@ public class AttnDecodeRowsTest {
         int32 qs = (int32) (nH * hd);
         int32 ps = (int32) pn;
         KernelStream s #= KernelStream.current();
-        if (kind == 0) {
+        if (kind == 6) {
+            AttnDecodeRows<256> drv = heap AttnDecodeRows<256>();
+            if (batch) { drv.runBatchOn(s, part, q, k, v, pt, nKv, group, rowTab, n, splits, qs, ps, scale); }
+            else { drv.runOn(s, part, q, k, v, pt, 0, nKv, group, counts[0], 0, splits, scale); }
+        } else if (kind == 0) {
             AttnDecodeRows<128> drv = heap AttnDecodeRows<128>();
             if (batch) { drv.runBatchOn(s, part, q, k, v, pt, nKv, group, rowTab, n, splits, qs, ps, scale); }
             else { drv.runOn(s, part, q, k, v, pt, 0, nKv, group, counts[0], 0, splits, scale); }
@@ -180,6 +184,21 @@ public class AttnDecodeRowsTest {
         int64[] m #= ValueCheck.mark();
         AttnDecodeRowsTest.runAndVerify(3, 128L, 0, false);
         AttnDecodeRowsTest.runAndVerify(3, 128L, 0, true);
+        ValueCheck.credit(m);
+    }
+
+    /** kernel-patterns plan 9g.2.5.2: the cpu row driver at head size 256, one row and a batch. */
+    @Test
+    public void thePartialsCombineToSoftmaxAttentionAt256() {
+        String name = "AttnDecodeRows_256_decode";
+        if (!Device.kernelAvailable(name)) {
+            DeviceSkip.cannot("the row decode-attention driver is the cpu's (kernel-drivers 9.3)");
+            return;
+        }
+        int64[] m #= ValueCheck.mark();
+        AttnDecodeRowsTest.runAndVerify(2, 256L, 6, false);
+        AttnDecodeRowsTest.runAndVerify(2, 256L, 6, true);
+        AttnDecodeRowsTest.runAndVerify(3, 256L, 6, true);
         ValueCheck.credit(m);
     }
 
