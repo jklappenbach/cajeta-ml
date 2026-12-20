@@ -10,6 +10,7 @@ import dev.cajeta.ml.kernels.pattern.Blocks;
 import dev.cajeta.ml.kernels.pattern.Blocks32;
 import dev.cajeta.ml.kernels.pattern.Contract;
 import dev.cajeta.ml.kernels.pattern.ContractPlan;
+import dev.cajeta.ml.kernels.pattern.DecodeChoice;
 import dev.cajeta.ml.kernels.pattern.Exact;
 import dev.cajeta.ml.kernels.pattern.Free;
 import dev.cajeta.ml.kernels.pattern.Q8k;
@@ -23,6 +24,7 @@ import dev.cajeta.ml.kernels.quant.Q50Block;
 import dev.cajeta.ml.kernels.quant.Q5kBlock;
 import dev.cajeta.ml.kernels.quant.Q6kBlock;
 import dev.cajeta.ml.kernels.quant.Q80Block;
+import dev.cajeta.ml.kernels.testing.DeviceSkip;
 import dev.cajeta.ml.kernels.testing.ValueCheck;
 
 /** kernel-patterns 7.1.1: Contract over the blocks of each of the eight formats: the drivers under Stable against decode on read under Exact; the K formats' decode mat-vec at 1 and 5 tokens (9g.2.3). */
@@ -303,5 +305,44 @@ public class PatternContractBlocksTest {
         if (bad > 0.02f) { System.stdout.println("Q6kBlock under Free: worst " + bad + ", kernel " + pf.kernel()); }
         Assert.isTrue(bad <= 0.02f);
         ValueCheck.credit(m);
+    }
+
+    /** Runs `p` once on its own load of `file`, `rows` by `cols`, against `tokens` rows of activations. */
+    static void runOnce(ContractPlan<int8, int8> p, int8[] file, int64 rows, int64 cols, int64 tokens) {
+        int64 tp = p.tokensFor(tokens);
+        int8[] hx #= BlockGemmRefTest.acts(tp * (cols / 256L));
+        KernelBuffer<int8> w #= p.load(file, 0L, rows, cols);
+        KernelBuffer<int8> xp = heap KernelBuffer<int8>((uint64) (tp * (cols / 256L) * 320L));
+        KernelBuffer<float32> y = heap KernelBuffer<float32>((uint64) (tp * rows));
+        xp.upload(hx);
+        KernelStream s #= KernelStream.current();
+        p.run(s, y, w, xp, tokens, rows, cols);
+        s.sync();
+    }
+
+    /** kernel-patterns plan 9g.2.4.1: the decode mat-vec's member is timed once for a format and shape, and every weight of that shape takes it. */
+    @Test
+    public void everyWeightOfAShapeTakesOneDecodeMember() {
+        if (!Device.kernelUsable("BlockGemvWave_dev_cajeta_ml_kernels_quant_Q4kBlock_1_0_wave")) {
+            DeviceSkip.cannot("the decode mat-vec members are the GPU's (kernel-patterns 9g.2.4)");
+            return;
+        }
+        int64 rows = 640L;
+        int64 cols = 2304L;
+        int8[] fa #= BlockGemmRefTest.weight(rows * (cols / 256L));
+        Contract<Blocks<Q4kBlock>, Q8k, AddMul, Free, int8, int8> c = heap Contract<Blocks<Q4kBlock>, Q8k, AddMul, Free, int8, int8>();
+        ContractPlan<int8, int8> pa #= c.prepare();
+        ContractPlan<int8, int8> pb #= c.prepare();
+        int64 before = DecodeChoice.shapesTimed();
+        PatternContractBlocksTest.runOnce(pa, fa, rows, cols, 1L);
+        PatternContractBlocksTest.runOnce(pb, fa, rows, cols, 1L);
+        int64 one = DecodeChoice.shapesTimed();
+        String ka #= pa.kernel();
+        String kb #= pb.kernel();
+        PatternContractBlocksTest.runOnce(pa, fa, rows, cols, 5L);
+        int64 five = DecodeChoice.shapesTimed();
+        Assert.isTrue(one - before == 1L);
+        Assert.isTrue(ka.equals(kb));
+        Assert.isTrue(five - one == 1L);
     }
 }

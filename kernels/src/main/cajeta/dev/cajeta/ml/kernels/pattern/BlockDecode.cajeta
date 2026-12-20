@@ -17,9 +17,6 @@ public final class BlockDecode<P> implements QuantGemv {
     BlockGemvWave<P, 1, 1> p1;
     BlockGemvWave<P, 2, 1> p2;
     BlockGemvWave<P, 4, 1> p4;
-    int64[] keys;
-    int32[] picks;
-    int32 known;
     int32 last;
     boolean lastCols;
     KernelBuffer<float32> scratch;
@@ -35,9 +32,6 @@ public final class BlockDecode<P> implements QuantGemv {
         this.p1 #= heap BlockGemvWave<P, 1, 1>();
         this.p2 #= heap BlockGemvWave<P, 2, 1>();
         this.p4 #= heap BlockGemvWave<P, 4, 1>();
-        this.keys #= heap int64[64];
-        this.picks #= heap int32[64];
-        this.known = 0;
         this.last = 0;
         this.lastCols = false;
         this.scratch #= heap KernelBuffer<float32>((uint64) 16L);
@@ -88,14 +82,26 @@ public final class BlockDecode<P> implements QuantGemv {
         else { this.p4.runColsOn(s, y, w, xp, rows, cols, 0L, tokens, rows, xs, accum, wpb, wv); }
     }
 
-    /** The member for `tokens` by `rows` by `cols`: remembered, else each timed three times on `w` and `xp` into scratch. */
-    int32 choose(KernelStream s, KernelBuffer<int8> w, KernelBuffer<int8> xp, int64 tokens, int64 rows, int64 cols) {
-        int64 key = (rows * 65536L + cols / 256L) * 16L + tokens;
-        int32 i = 0;
-        while (i < this.known) {
-            if (this.keys[(int64) i] == key) { return this.picks[(int64) i]; }
-            i = i + 1;
+    /** Reads {@link DecodeChoice#EVICT} bytes through this format's one-token mat-vec, so the next run finds its weight in memory, not in the caches. */
+    public void evict(KernelStream s, KernelBuffer<int8> xp, int64 cols) {
+        int64 wv = (int64) Device.waveSize();
+        int64 rows = DecodeChoice.EVICT / ((cols / 256L) * (int64) P.blockBytes() + 4L);
+        KernelBuffer<float32> out = DecodeChoice.evictOut(rows);
+        KernelBuffer<int8> w = DecodeChoice.evict();
+        if (BlockDecode.sixSplit()) {
+            Q6SplitGemv.runOn(s, false, out, w, xp, rows, cols, 0L, false, 1L, wv);
+            return;
         }
+        this.m1.runOn(s, out, w, xp, rows, cols, 0L, false, 1L, wv);
+    }
+
+    /** The member for this format at `tokens` by `rows` by `cols`, shared by every weight: remembered, else each timed from a cold cache, best of three. */
+    int32 choose(KernelStream s, KernelBuffer<int8> w, KernelBuffer<int8> xp, int64 tokens, int64 rows, int64 cols) {
+        int32 split = 0;
+        if (P.splitRows() != 0) { split = 1; }
+        int64 key = ((rows * 4096L + cols / 256L) * 16L + tokens) * 512L + (int64) (P.blockBytes() * 2 + split);
+        int32 known = DecodeChoice.find(key);
+        if (known >= 0) { return known; }
         if (this.scratchCap < tokens * rows) {
             s.sync();
             this.scratch #= heap KernelBuffer<float32>((uint64) (tokens * rows));
@@ -107,21 +113,23 @@ public final class BlockDecode<P> implements QuantGemv {
         while (m < 18) {
             if (!BlockDecode.sixSplit() || m % 3 == 0) {
                 this.launch(m, s, this.scratch, w, xp, tokens, rows, cols, false);
-                s.sync();
-                int64 t0 = Clock.nanoTime();
+                int64 mNs = 0L;
                 int32 k = 0;
-                while (k < 3) { this.launch(m, s, this.scratch, w, xp, tokens, rows, cols, false); k = k + 1; }
-                s.sync();
-                int64 ns = Clock.nanoTime() - t0;
-                if (bestNs == 0L || ns < bestNs) { best = m; bestNs = ns; }
+                while (k < 3) {
+                    this.evict(s, xp, cols);
+                    s.sync();
+                    int64 t0 = Clock.nanoTime();
+                    this.launch(m, s, this.scratch, w, xp, tokens, rows, cols, false);
+                    s.sync();
+                    int64 ns = Clock.nanoTime() - t0;
+                    if (k == 0 || ns < mNs) { mNs = ns; }
+                    k = k + 1;
+                }
+                if (bestNs == 0L || mNs < bestNs) { best = m; bestNs = mNs; }
             }
             m = m + 1;
         }
-        if (this.known < 64) {
-            this.keys[(int64) this.known] = key;
-            this.picks[(int64) this.known] = best;
-            this.known = this.known + 1;
-        }
+        DecodeChoice.remember(key, best);
         return best;
     }
 
@@ -145,7 +153,7 @@ public final class BlockDecode<P> implements QuantGemv {
         return "qkvWave".clone();
     }
 
-    /** {@link #kernelQkv}'s launch at 1, 2 or 4 waves a workgroup, timed three times each at first use of a shape. */
+    /** {@link #kernelQkv}'s launch at 1, 2 or 4 waves a workgroup, each timed from a cold cache, best of three, at first use of a shape. */
     public void runQkv(KernelStream s, KernelBuffer<float32> yA, KernelBuffer<float32> yB, KernelBuffer<float32> yC, KernelBuffer<int8> wA,
             KernelBuffer<int8> wB, KernelBuffer<int8> wC, KernelBuffer<int8> xp, int64 rowsA, int64 rowsKv, int64 cols, int32 formC) {
         int64 wv = (int64) Device.waveSize();
@@ -161,13 +169,19 @@ public final class BlockDecode<P> implements QuantGemv {
             int32 w = 1;
             while (w <= 4) {
                 QkvWave.runOn(s, yA, yB, yC, wA, wB, wC, xp, rowsA, rowsKv, cols, formC == 2, (int64) w, wv);
-                s.sync();
-                int64 t0 = Clock.nanoTime();
+                int64 wNs = 0L;
                 int32 k = 0;
-                while (k < 3) { QkvWave.runOn(s, yA, yB, yC, wA, wB, wC, xp, rowsA, rowsKv, cols, formC == 2, (int64) w, wv); k = k + 1; }
-                s.sync();
-                int64 ns = Clock.nanoTime() - t0;
-                if (bestNs == 0L || ns < bestNs) { pick = w; bestNs = ns; }
+                while (k < 3) {
+                    this.evict(s, xp, cols);
+                    s.sync();
+                    int64 t0 = Clock.nanoTime();
+                    QkvWave.runOn(s, yA, yB, yC, wA, wB, wC, xp, rowsA, rowsKv, cols, formC == 2, (int64) w, wv);
+                    s.sync();
+                    int64 ns = Clock.nanoTime() - t0;
+                    if (k == 0 || ns < wNs) { wNs = ns; }
+                    k = k + 1;
+                }
+                if (bestNs == 0L || wNs < bestNs) { pick = w; bestNs = wNs; }
                 w = w * 2;
             }
             if (this.qkvKnown < 64) {

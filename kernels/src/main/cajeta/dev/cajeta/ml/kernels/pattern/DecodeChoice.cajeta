@@ -1,0 +1,75 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.KernelBuffer;
+
+/** The decode mat-vec members chosen for each format and shape, shared by every weight, and the scratch a timed run reads first to push the weight out of the device's caches (kernel-patterns 9g.2.4). */
+public final class DecodeChoice {
+    public static final int64 EVICT = 67108864L;
+
+    static int64[] keys;
+    static int32[] picks;
+    static int32 known;
+    static int64 timed;
+    static KernelBuffer<int8> evictBytes;
+    static KernelBuffer<float32> evictOut;
+    static int64 evictOutCap;
+
+    public DecodeChoice() { return; }
+
+    static void ready() {
+        if (DecodeChoice.keys == null) {
+            DecodeChoice.keys #= heap int64[256];
+            DecodeChoice.picks #= heap int32[256];
+            DecodeChoice.known = 0;
+            DecodeChoice.timed = 0L;
+        }
+    }
+
+    /** The member remembered for `key`, or -1. */
+    public static int32 find(int64 key) {
+        DecodeChoice.ready();
+        int32 i = 0;
+        while (i < DecodeChoice.known) {
+            if (DecodeChoice.keys[(int64) i] == key) { return DecodeChoice.picks[(int64) i]; }
+            i = i + 1;
+        }
+        return 0 - 1;
+    }
+
+    /** Records `pick` for `key` and counts one shape timed. */
+    public static void remember(int64 key, int32 pick) {
+        DecodeChoice.ready();
+        DecodeChoice.timed = DecodeChoice.timed + 1L;
+        if (DecodeChoice.known < 256) {
+            DecodeChoice.keys[(int64) DecodeChoice.known] = key;
+            DecodeChoice.picks[(int64) DecodeChoice.known] = pick;
+            DecodeChoice.known = DecodeChoice.known + 1;
+        }
+    }
+
+    /** How many shapes this process has timed. */
+    public static int64 shapesTimed() {
+        DecodeChoice.ready();
+        return DecodeChoice.timed;
+    }
+
+    /** {@link #EVICT} zero bytes on the device, made at first use. */
+    public static KernelBuffer<int8> evict() {
+        if (DecodeChoice.evictBytes == null) {
+            int8[] z #= heap int8[DecodeChoice.EVICT];
+            KernelBuffer<int8> b = heap KernelBuffer<int8>((uint64) DecodeChoice.EVICT);
+            b.upload(z);
+            DecodeChoice.evictBytes #= b;
+        }
+        return DecodeChoice.evictBytes;
+    }
+
+    /** A scratch output of at least `n` floats. */
+    public static KernelBuffer<float32> evictOut(int64 n) {
+        if (DecodeChoice.evictOut == null || DecodeChoice.evictOutCap < n) {
+            DecodeChoice.evictOut #= heap KernelBuffer<float32>((uint64) n);
+            DecodeChoice.evictOutCap = n;
+        }
+        return DecodeChoice.evictOut;
+    }
+}

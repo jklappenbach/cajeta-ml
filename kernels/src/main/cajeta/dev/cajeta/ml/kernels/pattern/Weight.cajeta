@@ -89,7 +89,7 @@ public final class Weight {
         a.packed.runQkv(s, ya, yb, yc, a.bytes, b.bytes, c.bytes, xq, tokens, a.rows, b.rows, a.cols, c.packed.operandForm(tokens));
     }
 
-    /** Whether the one q, k and v launch beat the three runs at this shape: the best of three alternating rounds of ten each, on scratch at first use. */
+    /** Whether the one q, k and v launch beat the three runs at this shape, each timed from a cold cache, best of three alternating rounds, at first use. */
     static boolean qkvFaster(Weight a, Weight b, Weight c) {
         int64 key = ((a.rows * 65536L + b.rows) * 4096L + a.cols / 256L) * 4L + (int64) c.packed.operandForm(1L);
         if (Weight.qkvKeys == null) {
@@ -119,22 +119,22 @@ public final class Weight {
         int64 three = 0L;
         int32 round = 0;
         while (round < 3) {
+            a.packed.evict(s, xq, a.cols);
+            s.sync();
             int64 t0 = Clock.nanoTime();
-            int32 k = 0;
-            while (k < 10) { Weight.runQkv(s, a, ya, b, yb, c, yc, xq, 1L); k = k + 1; }
+            Weight.runQkv(s, a, ya, b, yb, c, yc, xq, 1L);
             s.sync();
             int64 t1 = Clock.nanoTime();
-            k = 0;
-            while (k < 10) {
-                a.packed.run(s, ya, a.bytes, xq, 1L, a.rows, a.cols);
-                b.packed.run(s, yb, b.bytes, xq, 1L, b.rows, b.cols);
-                c.packed.run(s, yc, c.bytes, xq, 1L, c.rows, c.cols);
-                k = k + 1;
-            }
+            a.packed.evict(s, xq, a.cols);
             s.sync();
             int64 t2 = Clock.nanoTime();
+            a.packed.run(s, ya, a.bytes, xq, 1L, a.rows, a.cols);
+            b.packed.run(s, yb, b.bytes, xq, 1L, b.rows, b.cols);
+            c.packed.run(s, yc, c.bytes, xq, 1L, c.rows, c.cols);
+            s.sync();
+            int64 t3 = Clock.nanoTime();
             if (round == 0 || t1 - t0 < one) { one = t1 - t0; }
-            if (round == 0 || t2 - t1 < three) { three = t2 - t1; }
+            if (round == 0 || t3 - t2 < three) { three = t3 - t2; }
             round = round + 1;
         }
         boolean wins = one < three;
