@@ -265,6 +265,8 @@ public class PatternPrepTest {
         PatternPrepTest.prepCase(256L, 2, decode, own, true, Norm.ZERO_CENTERED);
         PatternPrepTest.prepCase(256L, 2, several, shared, true, Norm.PLAIN);
         PatternPrepTest.prepCase(64L, 2, decode, own, true, Norm.PLAIN);
+        PatternPrepTest.prepCase(96L, 3, decode, own, true, Norm.ZERO_CENTERED);
+        PatternPrepTest.prepCase(80L, 2, decode, own, true, Norm.PLAIN);
         PatternPrepTest.prepCase(288L, 2, prefill, own, true, Norm.ZERO_CENTERED);
         PatternPrepTest.prepCase(288L, 2, decode, own, true, Norm.PLAIN);
         ValueCheck.credit(m);
@@ -386,7 +388,7 @@ public class PatternPrepTest {
         return #p;
     }
 
-    /** Decode and batched decode run llm's fused prep kernels; prefill runs the general rows kernel, with norms on a GPU the fused norm rows kernel, else after the norm row chain. */
+    /** Decode and batched decode run llm's fused prep kernels, the cpu's one-item decode at head sizes that are multiples of 32 up to 256; prefill runs the general rows kernel, with norms on a GPU the fused norm rows kernel, else after the norm row chain. */
     @Test
     public void decodeAndBatchRunLlmsPrepKernels() {
         KernelBuffer<float32> i128 #= PatternPrepTest.inverseOn(128L);
@@ -394,17 +396,39 @@ public class PatternPrepTest {
         PrepPlan p128 #= PatternPrepTest.plan(128L, 4, true, i128);
         PrepPlan p64 #= PatternPrepTest.plan(64L, 2, false, i64);
         PrepPlan plain #= PatternPrepTest.plan(128L, 4, false, i128);
+        KernelBuffer<float32> i256 #= PatternPrepTest.inverseOn(256L);
+        PrepPlan p256 #= PatternPrepTest.plan(256L, 2, true, i256);
+        KernelBuffer<float32> i96 #= PatternPrepTest.inverseOn(96L);
+        PrepPlan p96 #= PatternPrepTest.plan(96L, 3, false, i96);
+        KernelBuffer<float32> i80 #= PatternPrepTest.inverseOn(80L);
+        PrepPlan p80 #= PatternPrepTest.plan(80L, 2, true, i80);
+        KernelBuffer<float32> i288 #= PatternPrepTest.inverseOn(288L);
+        PrepPlan p288 #= PatternPrepTest.plan(288L, 2, true, i288);
         At decode #= At.from(2, 250, 1);
         At prefill #= At.from(2, 100, 37);
         At several #= PatternPrepTest.batch();
         String d128 #= p128.kernelFor(decode);
         String d64 #= p64.kernelFor(decode);
+        String d256 #= p256.kernelFor(decode);
+        String d96 #= p96.kernelFor(decode);
+        String d288 #= p288.kernelFor(decode);
+        String d80 #= p80.kernelFor(decode);
         String b128 #= p128.kernelFor(several);
         String f128 #= p128.kernelFor(prefill);
         String fPlain #= plain.kernelFor(prefill);
-        if (Device.kernelUsable("prepDecodeCpu")) { Assert.isTrue(d128.equals("prepDecodeCpu")); }
-        else { Assert.isTrue(d128.equals("prepDecode")); }
-        Assert.isTrue(d64.equals("prepDecode"));
+        if (Device.kernelUsable("prepDecodeCpu")) {
+            Assert.isTrue(d128.equals("prepDecodeCpu"));
+            Assert.isTrue(d64.equals("prepDecodeCpu"));
+            Assert.isTrue(d256.equals("prepDecodeCpu"));
+            Assert.isTrue(d96.equals("prepDecodeCpu"));
+        } else {
+            Assert.isTrue(d128.equals("prepDecode"));
+            Assert.isTrue(d64.equals("prepDecode"));
+            Assert.isTrue(d256.equals("prepDecode"));
+            Assert.isTrue(d96.equals("prepDecode"));
+        }
+        Assert.isTrue(!d288.equals("prepDecodeCpu"));
+        Assert.isTrue(d80.equals("prepDecode"));
         Assert.isTrue(b128.equals("prepBatch"));
         if (Device.kernelUsable("prepNormRows")) { Assert.isTrue(f128.equals("prepNormRows")); Assert.isTrue(!p128.definitionFor(prefill)); }
         else { Assert.isTrue(f128.startsWith("RowChain") && f128.endsWith("+prepRows")); Assert.isTrue(p128.definitionFor(prefill)); }

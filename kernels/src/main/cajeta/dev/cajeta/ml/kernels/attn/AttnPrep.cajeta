@@ -163,101 +163,73 @@ public final class AttnPrep {
         return e0 + e1;
     }
 
-    /** One head's norm in place at `b` (head size 128), the sum of squares in `prepDecode`'s order. */
+    /** One head's norm in place at `b`, `hd` a multiple of 32; at 128 the sum of squares in `prepDecode`'s order. */
     @Device
-    static void headNorm(KernelBuffer<float32> x, KernelBuffer<float32> w, int64 b, float32 eps, int32 form) {
-        float32 w0 = AttnPrep.sq16(x, b + 0L) + AttnPrep.sq16(x, b + 16L);
-        float32 w1 = AttnPrep.sq16(x, b + 32L) + AttnPrep.sq16(x, b + 48L);
-        float32 w2 = AttnPrep.sq16(x, b + 64L) + AttnPrep.sq16(x, b + 80L);
-        float32 w3 = AttnPrep.sq16(x, b + 96L) + AttnPrep.sq16(x, b + 112L);
-        float32 tot = ((w0 + w1) + w2) + w3;
-        float32 scale = 1.0f / Math.sqrt(tot / 128.0f + eps);
-        uint32 j = 0;
-        while (j < 128) {
-            float32 wi = w[(int64) j];
+    static void headNorm(KernelBuffer<float32> x, KernelBuffer<float32> w, int64 b, int64 hd, float32 eps, int32 form) {
+        float32 tot = AttnPrep.sq16(x, b) + AttnPrep.sq16(x, b + 16L);
+        int64 c = 32L;
+        while (c < hd) {
+            tot = tot + (AttnPrep.sq16(x, b + c) + AttnPrep.sq16(x, b + c + 16L));
+            c = c + 32L;
+        }
+        float32 scale = 1.0f / Math.sqrt(tot / (float32) hd + eps);
+        int64 j = 0;
+        while (j < hd) {
+            float32 wi = w[j];
             if (form == 1) { wi = 1.0f + wi; }
-            x[b + (int64) j] = x[b + (int64) j] * scale * wi;
-            j = j + 1;
+            x[b + j] = x[b + j] * scale * wi;
+            j = j + 1L;
         }
     }
 
-    /** llm's `qkPrepCpuKernel` at head size 128, one work item: each angle's cos and sin once into `cs`, every head rotated on 16-lane vectors. */
+    /** One head at `b` rotated on 16-lane vectors by the cosines at `cs[0, half)` and sines at `cs[half, 2 half)`. */
+    @Device
+    static void rotateHead(KernelBuffer<float32> x, KernelBuffer<float32> cs, int64 b, int64 half) {
+        int64 c = 0;
+        while (c < half) {
+            Vector<float32,16> co = cs.vload<16>(c);
+            Vector<float32,16> si = cs.vload<16>(half + c);
+            Vector<float32,16> a = x.vload<16>(b + c);
+            Vector<float32,16> r = x.vload<16>(b + half + c);
+            x.vstore(b + c, a * co - r * si);
+            x.vstore(b + half + c, a * si + r * co);
+            c = c + 16L;
+        }
+    }
+
+    /** llm's `qkPrepCpuKernel`, one work item, `hd` a multiple of 32 up to 256: each angle's cos and sin once into `cs`, every head rotated on 16-lane vectors. */
     @Kernel(targets = {"cpu"})
     public static void prepDecodeCpu(KernelBuffer<float32> q,
             KernelBuffer<float32> k, KernelBuffer<float32> v,
             KernelBuffer<float16> kPool, KernelBuffer<float16> vPool, KernelBuffer<int32> pgTab,
             KernelBuffer<float32> qw, KernelBuffer<float32> kw,
-            KernelBuffer<float32> invFreq, KernelBuffer<float32> cs, uint32 nH, uint32 nKv,
+            KernelBuffer<float32> invFreq, KernelBuffer<float32> cs, uint32 nH, uint32 nKv, uint32 hd,
             uint32 norm, float32 eps, int32 form, uint32 pgBase, uint32 p) {
         if (KernelThread.globalIdX() == 0) {
             int64 nq = (int64) nH;
             int64 nk = (int64) nKv;
+            int64 w = (int64) hd;
+            int64 half = w / 2L;
             float32 pos = (float32) p;
             if (norm != 0) {
                 int64 hn = 0;
-                while (hn < nq) { AttnPrep.headNorm(q, qw, hn * 128L, eps, form); hn = hn + 1L; }
+                while (hn < nq) { AttnPrep.headNorm(q, qw, hn * w, w, eps, form); hn = hn + 1L; }
                 hn = 0;
-                while (hn < nk) { AttnPrep.headNorm(k, kw, hn * 128L, eps, form); hn = hn + 1L; }
+                while (hn < nk) { AttnPrep.headNorm(k, kw, hn * w, w, eps, form); hn = hn + 1L; }
             }
             int64 d = 0;
-            while (d < 64L) {
+            while (d < half) {
                 float32 ang = pos * invFreq[d];
                 cs[d] = Math.cos(ang);
-                cs[64L + d] = Math.sin(ang);
+                cs[half + d] = Math.sin(ang);
                 d = d + 1L;
             }
-            Vector<float32,16> c0 = cs.vload<16>(0L);
-            Vector<float32,16> c1 = cs.vload<16>(16L);
-            Vector<float32,16> c2 = cs.vload<16>(32L);
-            Vector<float32,16> c3 = cs.vload<16>(48L);
-            Vector<float32,16> s0 = cs.vload<16>(64L);
-            Vector<float32,16> s1 = cs.vload<16>(80L);
-            Vector<float32,16> s2 = cs.vload<16>(96L);
-            Vector<float32,16> s3 = cs.vload<16>(112L);
             int64 h = 0;
-            while (h < nq) {
-                int64 b = h * 128L;
-                Vector<float32,16> a0 = q.vload<16>(b + 0L);
-                Vector<float32,16> r0 = q.vload<16>(b + 64L);
-                q.vstore(b + 0L, a0 * c0 - r0 * s0);
-                q.vstore(b + 64L, a0 * s0 + r0 * c0);
-                Vector<float32,16> a1 = q.vload<16>(b + 16L);
-                Vector<float32,16> r1 = q.vload<16>(b + 80L);
-                q.vstore(b + 16L, a1 * c1 - r1 * s1);
-                q.vstore(b + 80L, a1 * s1 + r1 * c1);
-                Vector<float32,16> a2 = q.vload<16>(b + 32L);
-                Vector<float32,16> r2 = q.vload<16>(b + 96L);
-                q.vstore(b + 32L, a2 * c2 - r2 * s2);
-                q.vstore(b + 96L, a2 * s2 + r2 * c2);
-                Vector<float32,16> a3 = q.vload<16>(b + 48L);
-                Vector<float32,16> r3 = q.vload<16>(b + 112L);
-                q.vstore(b + 48L, a3 * c3 - r3 * s3);
-                q.vstore(b + 112L, a3 * s3 + r3 * c3);
-                h = h + 1L;
-            }
+            while (h < nq) { AttnPrep.rotateHead(q, cs, h * w, half); h = h + 1L; }
             h = 0;
-            while (h < nk) {
-                int64 b = h * 128L;
-                Vector<float32,16> a0 = k.vload<16>(b + 0L);
-                Vector<float32,16> r0 = k.vload<16>(b + 64L);
-                k.vstore(b + 0L, a0 * c0 - r0 * s0);
-                k.vstore(b + 64L, a0 * s0 + r0 * c0);
-                Vector<float32,16> a1 = k.vload<16>(b + 16L);
-                Vector<float32,16> r1 = k.vload<16>(b + 80L);
-                k.vstore(b + 16L, a1 * c1 - r1 * s1);
-                k.vstore(b + 80L, a1 * s1 + r1 * c1);
-                Vector<float32,16> a2 = k.vload<16>(b + 32L);
-                Vector<float32,16> r2 = k.vload<16>(b + 96L);
-                k.vstore(b + 32L, a2 * c2 - r2 * s2);
-                k.vstore(b + 96L, a2 * s2 + r2 * c2);
-                Vector<float32,16> a3 = k.vload<16>(b + 48L);
-                Vector<float32,16> r3 = k.vload<16>(b + 112L);
-                k.vstore(b + 48L, a3 * c3 - r3 * s3);
-                k.vstore(b + 112L, a3 * s3 + r3 * c3);
-                h = h + 1L;
-            }
-            int64 o = (int64) PagedRows.row(pgTab, pgBase, p) * nk * 128L;
-            int64 n = nk * 128L;
+            while (h < nk) { AttnPrep.rotateHead(k, cs, h * w, half); h = h + 1L; }
+            int64 o = (int64) PagedRows.row(pgTab, pgBase, p) * nk * w;
+            int64 n = nk * w;
             int64 i = 0;
             while (i < n) {
                 kPool[o + i] = (float16) k[i];
@@ -465,15 +437,15 @@ public final class AttnPrep {
         return;
     }
 
-    /** `prepDecodeCpu` for the row at position `p`; `cs` holds 128 floats. */
+    /** `prepDecodeCpu` for the row at position `p`, `hd` a multiple of 32 up to 256; `cs` holds `hd` floats. */
     public static void runDecodeCpuOn(KernelStream s, KernelBuffer<float32> q, KernelBuffer<float32> k, KernelBuffer<float32> v,
             KernelBuffer<float16> kPool, KernelBuffer<float16> vPool, KernelBuffer<int32> pgTab, KernelBuffer<float32> qw,
-            KernelBuffer<float32> kw, KernelBuffer<float32> invFreq, KernelBuffer<float32> cs, int32 nH, int32 nKv, boolean norm,
-            float32 eps, int32 form, int32 pgBase, int32 p) {
+            KernelBuffer<float32> kw, KernelBuffer<float32> invFreq, KernelBuffer<float32> cs, int32 nH, int32 nKv, int32 hd,
+            boolean norm, float32 eps, int32 form, int32 pgBase, int32 p) {
         uint32 nn = 0;
         if (norm) { nn = 1; }
         prepDecodeCpu.launch(s, grid: [1], block: [1])
-            (q, k, v, kPool, vPool, pgTab, qw, kw, invFreq, cs, (uint32) nH, (uint32) nKv, nn, eps, form,
+            (q, k, v, kPool, vPool, pgTab, qw, kw, invFreq, cs, (uint32) nH, (uint32) nKv, (uint32) hd, nn, eps, form,
              (uint32) pgBase, (uint32) p);
         return;
     }

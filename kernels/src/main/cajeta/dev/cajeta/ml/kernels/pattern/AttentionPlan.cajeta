@@ -67,6 +67,7 @@ public final class AttentionPlan {
     boolean hasReduce256;
     boolean hasPack;
     boolean hasPackCpu;
+    boolean hasPackCpu256;
     boolean hasSlots;
     AttnDecodeRows<128> rows128;
     AttnDecodeRows<256> rows256;
@@ -136,6 +137,7 @@ public final class AttentionPlan {
         this.hasReduce256 = Raw.serves("reduce256");
         this.hasPack = Raw.serves("reducePackQ8");
         this.hasPackCpu = Raw.serves("reducePackQ8Cpu");
+        this.hasPackCpu256 = Raw.serves("reducePackQ8Cpu256");
         this.hasSlots = Raw.serves("reduceF16Slots");
         this.part = null;
         this.partLen = 0L;
@@ -528,14 +530,42 @@ public final class AttentionPlan {
         KernelBuffer<int32> tab = this.none;
         int32 tabbed = 0;
         if (perRow) { tab = range.table; tabbed = 1; }
-        boolean cpu = this.join.heads;
-        if (this.hd == 128 && this.nH % 2 == 0 && ((cpu && this.hasPackCpu) || (!cpu && this.hasPack))) {
-            AttnReduce.runPackOn(s, out, this.part, range.rows, this.nH, splits, tab, tabbed, stride, row / 256 * 320, cpu);
+        int32 pk = this.packForm();
+        if (pk == AttentionPlan.PACK_128) {
+            AttnReduce.runPackOn(s, out, this.part, range.rows, this.nH, splits, tab, tabbed, stride, row / 256 * 320, this.join.heads);
+        } else if (pk == AttentionPlan.PACK_CPU_256) {
+            AttnReduce.runPack256CpuOn(s, out, this.part, range.rows, this.nH, splits, tab, tabbed, stride, row / 256 * 320);
         } else if (perRow) {
             this.join.runQ8kOn(s, out, this.part, range.rows, this.nH, splits, tab, stride, this.hd);
         } else {
             this.join.runQ8kOn(s, out, this.part, range.rows, this.nH, splits, tab, 0, this.hd);
         }
+    }
+
+    static final int32 PACK_JOIN = 0;
+    static final int32 PACK_128 = 1;
+    static final int32 PACK_CPU_256 = 2;
+
+    /** How decode partials become q8_K rows: llm's reduce and pack at head size 128, the cpu's at 256, else the join's. */
+    int32 packForm() {
+        boolean cpu = this.join.heads;
+        if (this.hd == 128 && this.nH % 2 == 0 && ((cpu && this.hasPackCpu) || (!cpu && this.hasPack))) { return AttentionPlan.PACK_128; }
+        if (this.hd == 256 && cpu && this.hasPackCpu256) { return AttentionPlan.PACK_CPU_256; }
+        return AttentionPlan.PACK_JOIN;
+    }
+
+    /** The kernel that writes `range`'s q8_K rows after its decode, or "" where the rows are packed from float32. */
+    public #String packFor(AttendRange range) {
+        this.wide(range, "Q8k");
+        if (AttentionPlan.prefill(this.formFor(range))) { return ""; }
+        int32 pk = this.packForm();
+        if (pk == AttentionPlan.PACK_CPU_256) { return "reducePackQ8Cpu256"; }
+        if (pk == AttentionPlan.PACK_128) {
+            if (this.join.heads) { return "reducePackQ8Cpu"; }
+            return "reducePackQ8";
+        }
+        if (this.join.heads) { return "attendJoinQ8k"; }
+        return "attendJoinQ8kBlocks";
     }
 
     /** One row's partials unjoined, `splitsFor(range)` a head at `(head * splits + split) * (headSize + 2)`: the accumulator, the maximum, the weight sum. A `Span` of one row only. */
