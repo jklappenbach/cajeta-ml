@@ -1,61 +1,87 @@
 package dev.cajeta.ml.kernels.pattern;
 
 import cajeta.lang.Math;
+import cajeta.xpu.Barrier;
+import cajeta.xpu.GroupOp;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.KernelThread;
+import cajeta.xpu.Shared;
+import cajeta.xpu.Workgroup;
 
 /** A mixture of experts' router and weighted sum (kernel-patterns spec 15.3.9). */
 public final class Moe {
     public Moe() { return; }
 
-    /** Row `r`'s top `k` of `count` logits by value, ties to the lower index, into `idx[r * k + j]`; their gated weights (`gating` 0 softmax over all, 1 sigmoid), renormalized when `norm`, times `scale`, into `wt`. */
+    /** Row `Workgroup.x()`'s top `k` of `count` logits by value, ties to the lower index, into `idx[r * k + j]`; their gated weights (`gating` 0 softmax over all, 1 sigmoid), renormalized when `norm`, times `scale`, into `wt`. Each round reduces (value, index) pairs over a tree in shared memory. */
     @Kernel
     public static void moeRoute(KernelBuffer<int32> idx, KernelBuffer<float32> wt, KernelBuffer<float32> logits, uint32 rows,
             uint32 count, uint32 k, int32 gating, uint32 norm, float32 scale) {
-        uint32 r = KernelThread.globalIdX();
-        if (r < rows) {
-            int64 o = (int64) r * (int64) count;
-            int64 ko = (int64) r * (int64) k;
-            float32 mx = logits[o];
-            uint32 i = 1;
+        Shared<float32> sv = shared float32[256];
+        Shared<int32> si = shared int32[256];
+        uint32 tid = KernelThread.x();
+        uint32 r = Workgroup.x();
+        int64 o = (int64) r * (int64) count;
+        int64 ko = (int64) r * (int64) k;
+        float32 lm = 0.0f - 3.0e38f;
+        uint32 i = tid;
+        while (i < count) {
+            float32 v = logits[o + (int64) i];
+            if (v > lm) { lm = v; }
+            i = i + 256;
+        }
+        float32 mx = Workgroup.reduce(GroupOp.Max, lm);
+        float32 ls = 0.0f;
+        if (gating == 0) {
+            i = tid;
+            while (i < count) { ls = ls + Math.exp(logits[o + (int64) i] - mx); i = i + 256; }
+        }
+        float32 den = Workgroup.reduce(GroupOp.Add, ls);
+        float32 pv = 0.0f;
+        int32 pi = 0 - 1;
+        float32 tot = 0.0f;
+        uint32 j = 0;
+        while (j < k) {
+            float32 cv = 0.0f - 3.0e38f;
+            int32 ci = 2147483647;
+            i = tid;
             while (i < count) {
                 float32 v = logits[o + (int64) i];
-                if (v > mx) { mx = v; }
-                i = i + 1;
+                boolean below = pi < 0 || v < pv || (v == pv && (int32) i > pi);
+                if (below && (ci == 2147483647 || v > cv)) { cv = v; ci = (int32) i; }
+                i = i + 256;
             }
-            float32 den = 0.0f;
-            if (gating == 0) {
-                i = 0;
-                while (i < count) {
-                    den = den + Math.exp(logits[o + (int64) i] - mx);
-                    i = i + 1;
-                }
-            }
-            float32 tot = 0.0f;
-            uint32 j = 0;
-            while (j < k) {
-                int32 best = 0 - 1;
-                float32 bv = 0.0f;
-                i = 0;
-                while (i < count) {
-                    boolean taken = false;
-                    uint32 q = 0;
-                    while (q < j) {
-                        if (idx[ko + (int64) q] == (int32) i) { taken = true; }
-                        q = q + 1;
+            sv[tid] = cv;
+            si[tid] = ci;
+            uint32 stride = 128;
+            while (stride > 0) {
+                Barrier.workgroup();
+                if (tid < stride) {
+                    float32 ov = sv[tid + stride];
+                    int32 oi = si[tid + stride];
+                    if (oi != 2147483647 && (si[tid] == 2147483647 || ov > sv[tid] || (ov == sv[tid] && oi < si[tid]))) {
+                        sv[tid] = ov;
+                        si[tid] = oi;
                     }
-                    float32 v = logits[o + (int64) i];
-                    if (!taken && (best < 0 || v > bv)) { best = (int32) i; bv = v; }
-                    i = i + 1;
                 }
-                idx[ko + (int64) j] = best;
-                float32 p = 0.0f;
-                if (gating == 0) { p = Math.exp(bv - mx) / den; } else { p = 1.0f / (1.0f + Math.exp(0.0f - bv)); }
-                wt[ko + (int64) j] = p;
-                tot = tot + p;
-                j = j + 1;
+                stride = stride / 2;
             }
+            Barrier.workgroup();
+            float32 m = sv[0];
+            int32 best = si[0];
+            Barrier.workgroup();
+            pv = m;
+            pi = best;
+            float32 p = 0.0f;
+            if (gating == 0) { p = Math.exp(m - mx) / den; } else { p = 1.0f / (1.0f + Math.exp(0.0f - m)); }
+            tot = tot + p;
+            if (tid == 0) {
+                idx[ko + (int64) j] = best;
+                wt[ko + (int64) j] = p;
+            }
+            j = j + 1;
+        }
+        if (tid == 0) {
             j = 0;
             while (j < k) {
                 float32 p = wt[ko + (int64) j];
@@ -64,6 +90,25 @@ public final class Moe {
                 j = j + 1;
             }
         }
+    }
+
+    /** `lg[g]` for workgroup `g` = row `g / count`'s dot with float16 router row `g % count`, a workgroup sum of 64 lanes. */
+    @Kernel
+    public static void moeLogitsHalf(KernelBuffer<float32> lg, KernelBuffer<float32> x, KernelBuffer<float16> w, uint32 count, uint32 hidden) {
+        uint32 tid = KernelThread.x();
+        uint32 g = Workgroup.x();
+        uint32 r = g / count;
+        uint32 e = g - r * count;
+        int64 xo = (int64) r * (int64) hidden;
+        int64 wo = (int64) e * (int64) hidden;
+        float32 acc = 0.0f;
+        uint32 c = tid;
+        while (c < hidden) {
+            acc = acc + x[xo + (int64) c] * (float32) w[wo + (int64) c];
+            c = c + 64;
+        }
+        float32 tot = Workgroup.reduce(GroupOp.Add, acc);
+        if (tid == 0) { lg[(int64) g] = tot; }
     }
 
     /** `out[r * h + d]` = the sum over `j < k`, in order, of `wt[r * k + j]` times `y[(r * k + j) * h + d]`. */
@@ -88,8 +133,15 @@ public final class Moe {
             int64 count, int64 k, int32 gating, boolean norm, float32 scale) {
         uint32 nn = 0;
         if (norm) { nn = 1; }
-        moeRoute.launch(s, grid: [(uint32) ((rows + 63L) / 64L)], block: [64])
+        moeRoute.launch(s, grid: [(uint32) rows], block: [256])
             (idx, wt, logits, (uint32) rows, (uint32) count, (uint32) k, gating, nn, scale);
+    }
+
+    /** The logits of `rows` rows of `hidden` against `count` float16 router rows into `lg`, then {@link #moeRoute}; queued on `s`. */
+    public static void routeHalfOn(KernelStream s, KernelBuffer<int32> idx, KernelBuffer<float32> wt, KernelBuffer<float32> lg, KernelBuffer<float32> x,
+            KernelBuffer<float16> w, int64 rows, int64 count, int64 hidden, int64 k, int32 gating, boolean norm, float32 scale) {
+        moeLogitsHalf.launch(s, grid: [(uint32) (rows * count)], block: [64])(lg, x, w, (uint32) count, (uint32) hidden);
+        Moe.routeOn(s, idx, wt, lg, rows, count, k, gating, norm, scale);
     }
 
     /** {@link #moeCombine} over `rows` rows of `h`; queued on `s`. */

@@ -411,6 +411,21 @@ public final class LayerPlan {
         d.run(s, out, this.ge, this.xq, n);
     }
 
+    /** Each row's chosen experts and weights into the plan's buffers: a float16 router's logits in their own kernel, else the router's projection then the top k. */
+    void route(KernelStream s, Layer l, int64 rows) {
+        int64 k = (int64) this.eused;
+        if (l.router.halves != null) {
+            Moe.routeHalfOn(s, this.eidx, this.ewt, this.lg, this.xn, l.router.halves, rows, (int64) this.ecount, (int64) this.hidden, k,
+                this.egating, this.enorm, this.escale);
+            this.note("router+route", "moeLogitsHalf+moeRoute", false);
+            return;
+        }
+        l.router.run(s, this.lg, this.xn, this.xq, rows);
+        this.note("router", l.router.kernel(), l.router.definition());
+        Moe.routeOn(s, this.eidx, this.ewt, this.lg, rows, (int64) this.ecount, k, this.egating, this.enorm, this.escale);
+        this.note("route", "moeRoute", false);
+    }
+
     /** Whether one row of `l` takes llm's id kernels: banks of Q4_K gate and up and Q4_K or Q6_K down on the device's decode route, widths of whole q8_K blocks. */
     boolean viaId(Layer l, int64 rows) {
         if (rows != 1L || l.gateBank == null || l.upBank == null || l.downBank == null) { return false; }
@@ -463,11 +478,8 @@ public final class LayerPlan {
         Weight packer = null;
         if (byId) { packer = l.gateBank; }
         this.normFor(s, "ffn_norm", x, l.ffnNorm, rows, h, l.router, l.sharedGate, packer);
-        l.router.run(s, this.lg, this.xn, this.xq, rows);
-        this.note("router", l.router.kernel(), l.router.definition());
+        this.route(s, l, rows);
         if (byId) {
-            Moe.routeOn(s, this.eidx, this.ewt, this.lg, rows, (int64) this.ecount, k, this.egating, this.enorm, this.escale);
-            this.note("route", "moeRoute", false);
             this.expertsById(s, l, x);
             return;
         }
@@ -475,8 +487,6 @@ public final class LayerPlan {
             this.glu3(s, l.sharedGate, l.sharedUp, l.sharedDown, this.xn, this.sb, rows, (int64) this.eshared);
             this.note("shared", l.sharedGate.kernel(), l.sharedGate.definition());
         }
-        Moe.routeOn(s, this.eidx, this.ewt, this.lg, rows, (int64) this.ecount, k, this.egating, this.enorm, this.escale);
-        this.note("route", "moeRoute", false);
         s.sync();
         int32[] chosen #= heap int32[slots];
         this.eidx.downloadTo(chosen, 0L, slots);

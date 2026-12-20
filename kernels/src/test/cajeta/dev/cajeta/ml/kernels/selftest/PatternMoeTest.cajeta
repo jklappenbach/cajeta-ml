@@ -3,11 +3,13 @@ package dev.cajeta.ml.kernels.selftest;
 import cajeta.lang.Math;
 import cajeta.lang.String;
 import cajeta.lang.System;
+import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import dev.cajeta.unit.Assert;
 import dev.cajeta.ml.kernels.pattern.Experts;
 import dev.cajeta.ml.kernels.pattern.Moe;
+import dev.cajeta.ml.kernels.testing.DeviceSkip;
 import dev.cajeta.ml.kernels.testing.ValueCheck;
 
 /** kernel-patterns plan 9h.1.1: the mixture of experts' router against the host. */
@@ -124,6 +126,75 @@ public class PatternMoeTest {
         PatternMoeTest.routeCase(37L, 60L, 4L, Experts.SOFTMAX, false, 1.0f);
         PatternMoeTest.routeCase(37L, 60L, 4L, Experts.SIGMOID, true, 2.5f);
         PatternMoeTest.routeCase(5L, 8L, 8L, Experts.SIGMOID, false, 1.0f);
+        PatternMoeTest.routeCase(37L, 128L, 8L, Experts.SOFTMAX, true, 1.0f);
+        ValueCheck.credit(m);
+    }
+
+    /** `rows` normalized rows of `hidden` against a float16 router of `count` experts through the fused router, against the host's logits and {@link #route}; the host's top-k margins must clear float32 rounding. */
+    static void routeHalfCase(int64 rows, int64 count, int64 hidden, int64 k, int32 gating, boolean norm, float32 scale) {
+        float32[] xh #= PatternPrepTest.rows(rows * hidden, 91L + count, 1.0f);
+        float16[] wh #= heap float16[count * hidden];
+        int64 i = 0L;
+        while (i < count * hidden) { wh[i] = (float16) (AttnDecodeRowsTest.rnd(i + 7L * count) * 0.15f); i = i + 1L; }
+        KernelBuffer<float32> xb = heap KernelBuffer<float32>((uint64) (rows * hidden));
+        KernelBuffer<float16> wb = heap KernelBuffer<float16>((uint64) (count * hidden));
+        KernelBuffer<int32> idx = heap KernelBuffer<int32>((uint64) (rows * k));
+        KernelBuffer<float32> wt = heap KernelBuffer<float32>((uint64) (rows * k));
+        KernelBuffer<float32> lgb = heap KernelBuffer<float32>((uint64) (rows * count));
+        xb.upload(xh);
+        wb.upload(wh);
+        KernelStream s #= KernelStream.current();
+        Moe.routeHalfOn(s, idx, wt, lgb, xb, wb, rows, count, hidden, k, gating, norm, scale);
+        s.sync();
+        int32[] gi #= heap int32[rows * k];
+        float32[] gw #= heap float32[rows * k];
+        idx.download(gi);
+        wt.download(gw);
+        float64[] lg #= heap float64[rows * count];
+        int64 r = 0L;
+        while (r < rows) {
+            int64 e = 0L;
+            while (e < count) {
+                float64 acc = 0.0;
+                int64 c = 0L;
+                while (c < hidden) { acc = acc + (float64) xh[r * hidden + c] * (float64) (float32) wh[e * hidden + c]; c = c + 1L; }
+                lg[r * count + e] = acc;
+                e = e + 1L;
+            }
+            r = r + 1L;
+        }
+        int32[] hi #= heap int32[rows * k];
+        float64[] hw #= heap float64[rows * k];
+        float64 margin = 1.0e300;
+        r = 0L;
+        while (r < rows) {
+            float64 gap = PatternMoeTest.route(lg, r * count, count, k, gating, norm, (float64) scale, hi, hw, r * k);
+            if (gap < margin) { margin = gap; }
+            r = r + 1L;
+        }
+        int64 wrong = 0L;
+        float64 bad = 0.0;
+        i = 0L;
+        while (i < rows * k) {
+            if (gi[i] != hi[i]) { wrong = wrong + 1L; }
+            float64 d = Math.abs((float64) gw[i] - hw[i]) / (1.0e-6 + Math.abs(hw[i]));
+            if (d > bad) { bad = d; }
+            i = i + 1L;
+        }
+        if (wrong > 0L || bad > 0.0001 || margin < 0.001) { System.stdout.println("routeHalf " + count + " top " + k + ": " + wrong + " wrong, worst weight " + bad + ", margin " + margin); }
+        Assert.isTrue(margin >= 0.001);
+        Assert.isTrue(wrong == 0L);
+        Assert.isTrue(bad <= 0.0001);
+    }
+
+    /** kernel-patterns plan 9h.2.2.5: the float16 router's logits in their own kernel, then the top k, equal the host, at Qwen3's 128 experts top 8 and Mixtral's 8 top 2, one row and 37. */
+    @Test
+    public void theFusedRouterEqualsTheHost() {
+        int64[] m #= ValueCheck.mark();
+        PatternMoeTest.routeHalfCase(1L, 128L, 2048L, 8L, Experts.SOFTMAX, true, 1.0f);
+        PatternMoeTest.routeHalfCase(37L, 128L, 2048L, 8L, Experts.SOFTMAX, true, 1.0f);
+        PatternMoeTest.routeHalfCase(1L, 8L, 4096L, 2L, Experts.SOFTMAX, true, 1.0f);
+        PatternMoeTest.routeHalfCase(5L, 60L, 256L, 4L, Experts.SIGMOID, false, 2.5f);
         ValueCheck.credit(m);
     }
 }
