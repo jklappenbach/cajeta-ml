@@ -2,11 +2,14 @@ package dev.cajeta.ml.kernels.pattern;
 
 import cajeta.lang.Math;
 import cajeta.xpu.Barrier;
+import cajeta.xpu.Device;
+import cajeta.xpu.Group;
 import cajeta.xpu.GroupOp;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.KernelThread;
 import cajeta.xpu.Shared;
+import cajeta.xpu.Wave;
 import cajeta.xpu.Workgroup;
 
 /** A mixture of experts' router and weighted sum (kernel-patterns spec 15.3.9). */
@@ -92,7 +95,71 @@ public final class Moe {
         }
     }
 
-    /** `lg[g]` for workgroup `g` = row `g / count`'s dot with float16 router row `g % count`, a workgroup sum of 64 lanes. */
+    /** {@link #moeRoute} with one wave a row: each pick a wave maximum and a minimum index among the lanes holding it. */
+    @Kernel(targets = {"gpu"})
+    @Occupancy(maxThreads = 64)
+    public static void moeRouteWave(KernelBuffer<int32> idx, KernelBuffer<float32> wt, KernelBuffer<float32> logits, uint32 rows,
+            uint32 count, uint32 k, int32 gating, uint32 norm, float32 scale) {
+        uint32 ww = (uint32) Group.width();
+        uint32 lane = KernelThread.x() % ww;
+        uint32 r = Workgroup.x();
+        int64 o = (int64) r * (int64) count;
+        int64 ko = (int64) r * (int64) k;
+        float32 lm = 0.0f - 3.0e38f;
+        uint32 i = lane;
+        while (i < count) {
+            float32 v = logits[o + (int64) i];
+            if (v > lm) { lm = v; }
+            i = i + ww;
+        }
+        float32 mx = Wave.reduceMaxF32(lm);
+        float32 ls = 0.0f;
+        if (gating == 0) {
+            i = lane;
+            while (i < count) { ls = ls + Math.exp(logits[o + (int64) i] - mx); i = i + ww; }
+        }
+        float32 den = Wave.reduceSumF32(ls);
+        float32 pv = 0.0f;
+        int32 pi = 0 - 1;
+        float32 tot = 0.0f;
+        uint32 j = 0;
+        while (j < k) {
+            float32 cv = 0.0f - 3.0e38f;
+            int32 ci = 2147483647;
+            i = lane;
+            while (i < count) {
+                float32 v = logits[o + (int64) i];
+                boolean below = pi < 0 || v < pv || (v == pv && (int32) i > pi);
+                if (below && (ci == 2147483647 || v > cv)) { cv = v; ci = (int32) i; }
+                i = i + ww;
+            }
+            float32 m = Wave.reduceMaxF32(cv);
+            uint32 mine = 4294967295;
+            if (ci != 2147483647 && cv == m) { mine = (uint32) ci; }
+            int32 best = (int32) Wave.reduceMin(mine);
+            pv = m;
+            pi = best;
+            float32 p = 0.0f;
+            if (gating == 0) { p = Math.exp(m - mx) / den; } else { p = 1.0f / (1.0f + Math.exp(0.0f - m)); }
+            tot = tot + p;
+            if (lane == 0) {
+                idx[ko + (int64) j] = best;
+                wt[ko + (int64) j] = p;
+            }
+            j = j + 1;
+        }
+        if (lane == 0) {
+            j = 0;
+            while (j < k) {
+                float32 p = wt[ko + (int64) j];
+                if (norm != 0) { p = p / tot; }
+                wt[ko + (int64) j] = p * scale;
+                j = j + 1;
+            }
+        }
+    }
+
+    /** `lg[g]` for workgroup `g` = row `g / count`'s dot with float16 router row `g % count`: 256 lanes, four loads in flight each, a workgroup sum. */
     @Kernel
     public static void moeLogitsHalf(KernelBuffer<float32> lg, KernelBuffer<float32> x, KernelBuffer<float16> w, uint32 count, uint32 hidden) {
         uint32 tid = KernelThread.x();
@@ -101,13 +168,19 @@ public final class Moe {
         uint32 e = g - r * count;
         int64 xo = (int64) r * (int64) hidden;
         int64 wo = (int64) e * (int64) hidden;
-        float32 acc = 0.0f;
+        float32 a0 = 0.0f;
+        float32 a1 = 0.0f;
+        float32 a2 = 0.0f;
+        float32 a3 = 0.0f;
         uint32 c = tid;
         while (c < hidden) {
-            acc = acc + x[xo + (int64) c] * (float32) w[wo + (int64) c];
-            c = c + 64;
+            a0 = a0 + x[xo + (int64) c] * (float32) w[wo + (int64) c];
+            if (c + 256 < hidden) { a1 = a1 + x[xo + (int64) (c + 256)] * (float32) w[wo + (int64) (c + 256)]; }
+            if (c + 512 < hidden) { a2 = a2 + x[xo + (int64) (c + 512)] * (float32) w[wo + (int64) (c + 512)]; }
+            if (c + 768 < hidden) { a3 = a3 + x[xo + (int64) (c + 768)] * (float32) w[wo + (int64) (c + 768)]; }
+            c = c + 1024;
         }
-        float32 tot = Workgroup.reduce(GroupOp.Add, acc);
+        float32 tot = Workgroup.reduce(GroupOp.Add, (a0 + a1) + (a2 + a3));
         if (tid == 0) { lg[(int64) g] = tot; }
     }
 
@@ -128,8 +201,21 @@ public final class Moe {
         }
     }
 
-    /** {@link #moeRoute} over `rows` rows; queued on `s`. */
+    /** {@link #moeRouteWave} over `rows` rows where the device has it, else {@link #moeRoute}; queued on `s`. */
     public static void routeOn(KernelStream s, KernelBuffer<int32> idx, KernelBuffer<float32> wt, KernelBuffer<float32> logits, int64 rows,
+            int64 count, int64 k, int32 gating, boolean norm, float32 scale) {
+        if (Device.kernelUsable("moeRouteWave")) {
+            uint32 nw = 0;
+            if (norm) { nw = 1; }
+            moeRouteWave.launch(s, grid: [(uint32) rows], block: [(uint32) Device.waveSize()])
+                (idx, wt, logits, (uint32) rows, (uint32) count, (uint32) k, gating, nw, scale);
+            return;
+        }
+        Moe.routeGroupOn(s, idx, wt, logits, rows, count, k, gating, norm, scale);
+    }
+
+    /** {@link #moeRoute}, the workgroup form, over `rows` rows; queued on `s`. */
+    public static void routeGroupOn(KernelStream s, KernelBuffer<int32> idx, KernelBuffer<float32> wt, KernelBuffer<float32> logits, int64 rows,
             int64 count, int64 k, int32 gating, boolean norm, float32 scale) {
         uint32 nn = 0;
         if (norm) { nn = 1; }
@@ -140,7 +226,7 @@ public final class Moe {
     /** The logits of `rows` rows of `hidden` against `count` float16 router rows into `lg`, then {@link #moeRoute}; queued on `s`. */
     public static void routeHalfOn(KernelStream s, KernelBuffer<int32> idx, KernelBuffer<float32> wt, KernelBuffer<float32> lg, KernelBuffer<float32> x,
             KernelBuffer<float16> w, int64 rows, int64 count, int64 hidden, int64 k, int32 gating, boolean norm, float32 scale) {
-        moeLogitsHalf.launch(s, grid: [(uint32) (rows * count)], block: [64])(lg, x, w, (uint32) count, (uint32) hidden);
+        moeLogitsHalf.launch(s, grid: [(uint32) (rows * count)], block: [256])(lg, x, w, (uint32) count, (uint32) hidden);
         Moe.routeOn(s, idx, wt, lg, rows, count, k, gating, norm, scale);
     }
 

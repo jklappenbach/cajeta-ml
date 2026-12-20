@@ -66,6 +66,12 @@ public class PatternMoeTest {
 
     /** `rows` rows of `count` logits with a row of equal values and a tie at the k-th place, through the device router against {@link #route}. */
     static void routeCase(int64 rows, int64 count, int64 k, int32 gating, boolean norm, float32 scale) {
+        PatternMoeTest.routeForm(rows, count, k, gating, norm, scale, false);
+        PatternMoeTest.routeForm(rows, count, k, gating, norm, scale, true);
+    }
+
+    /** {@link #routeCase} through the device's form, or the workgroup form when `group`. */
+    static void routeForm(int64 rows, int64 count, int64 k, int32 gating, boolean norm, float32 scale, boolean group) {
         float32[] hl #= PatternPrepTest.rows(rows * count, 271L + count, 3.0f);
         int64 i = 0L;
         while (i < count) { hl[i] = 0.5f; i = i + 1L; }
@@ -81,7 +87,8 @@ public class PatternMoeTest {
         KernelBuffer<float32> wt = heap KernelBuffer<float32>((uint64) (rows * k));
         lg.upload(hl);
         KernelStream s #= KernelStream.current();
-        Moe.routeOn(s, idx, wt, lg, rows, count, k, gating, norm, scale);
+        if (group) { Moe.routeGroupOn(s, idx, wt, lg, rows, count, k, gating, norm, scale); }
+        else { Moe.routeOn(s, idx, wt, lg, rows, count, k, gating, norm, scale); }
         s.sync();
         int32[] gi #= heap int32[rows * k];
         float32[] gw #= heap float32[rows * k];
