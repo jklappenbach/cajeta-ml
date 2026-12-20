@@ -1,0 +1,129 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.Math;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.Experts;
+import dev.cajeta.ml.kernels.pattern.Moe;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns plan 9h.1.1: the mixture of experts' router against the host. */
+public class PatternMoeTest {
+    public PatternMoeTest() { return; }
+
+    /** Row `r`'s top `k` of `count` logits at `o` by value, ties to the lower index, into `idx[r * k ..]`, with their gated, renormalized, scaled weights in `w`; returns the gap between the k-th logit and the next. */
+    static float64 route(float64[] logits, int64 o, int64 count, int64 k, int32 gating, boolean norm, float64 scale, int32[] idx, float64[] w, int64 ko) {
+        float64 mx = logits[o];
+        int64 i = 1L;
+        while (i < count) { if (logits[o + i] > mx) { mx = logits[o + i]; } i = i + 1L; }
+        float64 den = 0.0;
+        i = 0L;
+        while (i < count) { den = den + Math.exp(logits[o + i] - mx); i = i + 1L; }
+        float64 tot = 0.0;
+        float64 kth = 0.0;
+        int64 j = 0L;
+        while (j < k) {
+            int64 best = 0L - 1L;
+            i = 0L;
+            while (i < count) {
+                boolean taken = false;
+                int64 q = 0L;
+                while (q < j) { if ((int64) idx[ko + q] == i) { taken = true; } q = q + 1L; }
+                if (!taken && (best < 0L || logits[o + i] > logits[o + best])) { best = i; }
+                i = i + 1L;
+            }
+            idx[ko + j] = (int32) best;
+            float64 p = 0.0;
+            if (gating == Experts.SOFTMAX) { p = Math.exp(logits[o + best] - mx) / den; } else { p = 1.0 / (1.0 + Math.exp(0.0 - logits[o + best])); }
+            w[ko + j] = p;
+            tot = tot + p;
+            kth = logits[o + best];
+            j = j + 1L;
+        }
+        j = 0L;
+        while (j < k) {
+            if (norm) { w[ko + j] = w[ko + j] / tot; }
+            w[ko + j] = w[ko + j] * scale;
+            j = j + 1L;
+        }
+        float64 next = -1.0e300;
+        i = 0L;
+        while (i < count) {
+            boolean taken = false;
+            int64 q = 0L;
+            while (q < k) { if ((int64) idx[ko + q] == i) { taken = true; } q = q + 1L; }
+            if (!taken && logits[o + i] > next) { next = logits[o + i]; }
+            i = i + 1L;
+        }
+        if (k == count) { return 1.0e300; }
+        return kth - next;
+    }
+
+    /** `rows` rows of `count` logits with a row of equal values and a tie at the k-th place, through the device router against {@link #route}. */
+    static void routeCase(int64 rows, int64 count, int64 k, int32 gating, boolean norm, float32 scale) {
+        float32[] hl #= PatternPrepTest.rows(rows * count, 271L + count, 3.0f);
+        int64 i = 0L;
+        while (i < count) { hl[i] = 0.5f; i = i + 1L; }
+        if (rows > 1L) {
+            i = 0L;
+            while (i < count) { hl[count + i] = -5.0f; i = i + 1L; }
+            hl[count + 0L] = 2.0f;
+            hl[count + 1L] = 1.0f;
+            hl[count + count - 1L] = 1.0f;
+        }
+        KernelBuffer<float32> lg = heap KernelBuffer<float32>((uint64) (rows * count));
+        KernelBuffer<int32> idx = heap KernelBuffer<int32>((uint64) (rows * k));
+        KernelBuffer<float32> wt = heap KernelBuffer<float32>((uint64) (rows * k));
+        lg.upload(hl);
+        KernelStream s #= KernelStream.current();
+        Moe.routeOn(s, idx, wt, lg, rows, count, k, gating, norm, scale);
+        s.sync();
+        int32[] gi #= heap int32[rows * k];
+        float32[] gw #= heap float32[rows * k];
+        idx.download(gi);
+        wt.download(gw);
+        float64[] dl #= heap float64[rows * count];
+        i = 0L;
+        while (i < rows * count) { dl[i] = (float64) hl[i]; i = i + 1L; }
+        int32[] hi #= heap int32[rows * k];
+        float64[] hw #= heap float64[rows * k];
+        int64 r = 0L;
+        while (r < rows) {
+            PatternMoeTest.route(dl, r * count, count, k, gating, norm, (float64) scale, hi, hw, r * k);
+            r = r + 1L;
+        }
+        float64 bad = 0.0;
+        int64 wrong = 0L;
+        i = 0L;
+        while (i < rows * k) {
+            if (gi[i] != hi[i]) { wrong = wrong + 1L; }
+            float64 d = Math.abs((float64) gw[i] - hw[i]) / (1.0e-6 + Math.abs(hw[i]));
+            if (d > bad) { bad = d; }
+            i = i + 1L;
+        }
+        if (wrong > 0L || bad > 0.00001) { System.stdout.println("route " + count + " top " + k + " gating " + gating + ": " + wrong + " wrong choices, worst weight " + bad); }
+        Assert.isTrue(wrong == 0L);
+        Assert.isTrue(bad <= 0.00001);
+        Assert.isTrue(gi[0] == 0 && gi[1] == 1);
+        if (rows > 1L) {
+            Assert.isTrue(gi[k] == 0);
+            Assert.isTrue(gi[k + 1L] == 1);
+        }
+    }
+
+    /** kernel-patterns plan 9h.1.1: softmax and sigmoid gating, the top k with ties to the lower index, renormalized and scaled, equal the host. */
+    @Test
+    public void theRouterEqualsTheHost() {
+        int64[] m #= ValueCheck.mark();
+        PatternMoeTest.routeCase(37L, 8L, 2L, Experts.SOFTMAX, false, 1.0f);
+        PatternMoeTest.routeCase(37L, 8L, 2L, Experts.SOFTMAX, true, 1.0f);
+        PatternMoeTest.routeCase(1L, 8L, 2L, Experts.SOFTMAX, true, 1.0f);
+        PatternMoeTest.routeCase(37L, 60L, 4L, Experts.SOFTMAX, false, 1.0f);
+        PatternMoeTest.routeCase(37L, 60L, 4L, Experts.SIGMOID, true, 2.5f);
+        PatternMoeTest.routeCase(5L, 8L, 8L, Experts.SIGMOID, false, 1.0f);
+        ValueCheck.credit(m);
+    }
+}

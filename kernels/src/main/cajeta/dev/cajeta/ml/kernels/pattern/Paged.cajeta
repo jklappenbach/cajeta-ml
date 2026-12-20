@@ -9,6 +9,19 @@ public final class Paged {
     /** The id `Plan.bind` checks a binding against. */
     public static int32 kind() { return ViewArgs.PAGED; }
 
+    /** As a position piece: item `i` goes to, or comes from, element `i % p0` of page `aux[i / p0]`. */
+    @Device
+    public static int64 at(KernelBuffer<int32> aux, uint32 p0, uint32 p1, int64 i) {
+        int64 page = i / (int64) p0;
+        return (int64) aux[page] * (int64) p0 + (i - page * (int64) p0);
+    }
+
+    @Device
+    public static uint32 seg(KernelBuffer<int32> aux, uint32 p0, uint32 p1, uint32 i) { return 0; }
+
+    @Device
+    public static int32 slot(KernelBuffer<int32> aux, uint32 p0, uint32 p1, uint32 i) { return (int32) Paged.at(aux, p0, p1, (int64) i); }
+
     /** Pages of `pageSize` elements through page table `table`; the binding borrows `table`. */
     public static #ViewArgs of(^KernelBuffer<int32> table, uint32 pageSize) { return heap ViewArgs(ViewArgs.PAGED, table, pageSize, 0); }
 

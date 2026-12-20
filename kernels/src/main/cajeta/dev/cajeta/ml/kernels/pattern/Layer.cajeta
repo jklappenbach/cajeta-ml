@@ -19,6 +19,13 @@ public final class Layer {
     public Weight gate;
     public Weight up;
     public Weight down;
+    public Weight router;
+    public Weight[] gates;
+    public Weight[] ups;
+    public Weight[] downs;
+    public Weight sharedGate;
+    public Weight sharedUp;
+    public Weight sharedDown;
 
     public Layer(^KernelBuffer<float32> attnNorm, ^KernelBuffer<float32> ffnNorm, ^Weight q, ^Weight k, ^Weight v, ^Weight o,
             ^Weight gate, ^Weight up, ^Weight down) {
@@ -37,6 +44,13 @@ public final class Layer {
         this.postFfnNorm = null;
         this.attnSubNorm = null;
         this.ffnSubNorm = null;
+        this.router = null;
+        this.gates = null;
+        this.ups = null;
+        this.downs = null;
+        this.sharedGate = null;
+        this.sharedUp = null;
+        this.sharedDown = null;
     }
 
     public static #Layer of(^KernelBuffer<float32> attnNorm, ^KernelBuffer<float32> ffnNorm, ^Weight q, ^Weight k, ^Weight v,
@@ -49,6 +63,17 @@ public final class Layer {
 
     /** The norms after attention and after the feed-forward, `hidden` each. */
     public void fourNorm(^KernelBuffer<float32> postAttn, ^KernelBuffer<float32> postFfn) { this.postAttnNorm = postAttn; this.postFfnNorm = postFfn; }
+
+    /** The router (`count` by `hidden`) and each expert's gate and up (`width` by `hidden`) and down (`hidden` by `width`). */
+    public void moe(^Weight router, ^Weight[] gates, ^Weight[] ups, ^Weight[] downs) {
+        this.router = router;
+        this.gates = gates;
+        this.ups = ups;
+        this.downs = downs;
+    }
+
+    /** The expert every row runs. */
+    public void shared(^Weight g, ^Weight u, ^Weight d) { this.sharedGate = g; this.sharedUp = u; this.sharedDown = d; }
 
     /** The norms before the output projection (`nH * headSize`) and the down projection (`ffn`). */
     public void subNorm(^KernelBuffer<float32> attnSub, ^KernelBuffer<float32> ffnSub) { this.attnSubNorm = attnSub; this.ffnSubNorm = ffnSub; }

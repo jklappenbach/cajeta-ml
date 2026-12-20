@@ -424,11 +424,30 @@ public class PatternLayerTest {
             Decoder d #= PatternLayerTest.llama(2, rot);
             Experts ex #= Experts.of(8, 2, 512);
             d.moe(ex);
+            d.subNorm();
             LayerPlan p #= Patterns.decoderLayer<Free>(d);
         } catch (XpuLaunchException e) {
-            moe = e.getMessage().contains("moe");
+            moe = e.getMessage().contains("moe with subNorm");
         }
         Assert.isTrue(moe);
+        boolean missing = false;
+        try {
+            Decoder d #= PatternLayerTest.llama(2, rot);
+            Experts ex #= Experts.of(8, 2, 256);
+            d.moe(ex);
+            LayerPlan p #= Patterns.decoderLayer<Free>(d);
+            LayerFixture fx #= heap LayerFixture(2);
+            fx.blocks<Free>();
+            int32[] tab #= PatternAttentionTest.pageTable(2);
+            At one #= At.from(2, 250, 1);
+            float32[] x0 #= PatternPrepTest.rows(LayerFixture.H, 4321L, 1.0f);
+            float16[] gk #= PatternAttentionTest.plane(LayerFixture.HD, 0L);
+            float16[] gv #= PatternAttentionTest.plane(LayerFixture.HD, 999L);
+            float32[] got #= PatternLayerTest.run(p, fx, one, tab, x0, gk, gv);
+        } catch (XpuLaunchException e) {
+            missing = e.getMessage().contains("router");
+        }
+        Assert.isTrue(missing);
         boolean exact = false;
         try {
             Decoder d #= PatternLayerTest.llama(2, rot);
@@ -639,5 +658,118 @@ public class PatternLayerTest {
         PatternLayerTest.qkvCase(false);
         PatternLayerTest.qkvCase(true);
         ValueCheck.credit(m);
+    }
+
+    /** A Llama layer of `group` query heads a kv head with `e` in place of its feed-forward. */
+    static #Decoder withExperts(int32 group, Rotary rot, Experts e) {
+        Decoder d #= PatternLayerTest.llama(group, rot);
+        d.moe(e);
+        return #d;
+    }
+
+    /** kernel-patterns plan 9h.1.2: a layer with experts equals the host at prefill and decode: 8 experts top 2 renormalized (Mixtral), 6 top 3 with a shared expert (Qwen MoE), and sigmoid gating scaled; under Stable and under Free against a host that packs as it does. */
+    @Test
+    public void aLayerWithExpertsEqualsTheHost() {
+        int64[] m #= ValueCheck.mark();
+        float32[] inv #= PatternLayerTest.inverse(10000.0);
+        KernelBuffer<float32> ib #= LayerFixture.on(inv);
+        Rotary rot #= Rotary.of(ib);
+        int32[] tab #= PatternAttentionTest.pageTable(2);
+        At prefill #= At.from(2, 100, 37);
+        At decode #= At.from(2, 250, 1);
+        Experts mix #= Experts.of(8, 2, 256);
+        mix.normTopk();
+        Decoder dm #= PatternLayerTest.withExperts(2, rot, mix);
+        LayerFixture fs #= heap LayerFixture(2);
+        fs.blocks<Stable>();
+        fs.experts<Stable>(mix);
+        LayerPlan ps #= Patterns.decoderLayer<Stable>(dm);
+        PatternLayerTest.check(dm, ps, fs, prefill, tab, inv, 0.002);
+        PatternLayerTest.check(dm, ps, fs, decode, tab, inv, 0.002);
+        LayerFixture ff #= heap LayerFixture(2);
+        ff.blocks<Free>();
+        ff.experts<Free>(mix);
+        ff.freeHost = 7;
+        LayerPlan pf #= Patterns.decoderLayer<Free>(dm);
+        PatternLayerTest.check(dm, pf, ff, prefill, tab, inv, 0.02);
+        PatternLayerTest.check(dm, pf, ff, decode, tab, inv, 0.005);
+        Experts qw #= Experts.of(6, 3, 256);
+        qw.shared(256);
+        Decoder dq #= PatternLayerTest.withExperts(2, rot, qw);
+        LayerFixture fq #= heap LayerFixture(2);
+        fq.blocks<Stable>();
+        fq.experts<Stable>(qw);
+        LayerPlan pq #= Patterns.decoderLayer<Stable>(dq);
+        PatternLayerTest.check(dq, pq, fq, prefill, tab, inv, 0.002);
+        PatternLayerTest.check(dq, pq, fq, decode, tab, inv, 0.002);
+        LayerFixture fqf #= heap LayerFixture(2);
+        fqf.blocks<Free>();
+        fqf.experts<Free>(qw);
+        fqf.freeHost = 7;
+        LayerPlan pqf #= Patterns.decoderLayer<Free>(dq);
+        PatternLayerTest.check(dq, pqf, fqf, prefill, tab, inv, 0.02);
+        Experts sg #= Experts.of(8, 4, 256);
+        sg.gating(Experts.SIGMOID);
+        sg.normTopk();
+        sg.scale(2.5f);
+        Decoder dg #= PatternLayerTest.withExperts(2, rot, sg);
+        LayerFixture fg #= heap LayerFixture(2);
+        fg.blocks<Stable>();
+        fg.experts<Stable>(sg);
+        LayerPlan pg #= Patterns.decoderLayer<Stable>(dg);
+        PatternLayerTest.check(dg, pg, fg, prefill, tab, inv, 0.002);
+        if (fs.routeMargin < 0.001 || ff.routeMargin < 0.001 || fq.routeMargin < 0.001 || fg.routeMargin < 0.001) {
+            System.stdout.println("route margins " + fs.routeMargin + " " + ff.routeMargin + " " + fq.routeMargin + " " + fg.routeMargin);
+        }
+        Assert.isTrue(fs.routeMargin >= 0.001 && ff.routeMargin >= 0.001 && fq.routeMargin >= 0.001 && fg.routeMargin >= 0.001);
+        ValueCheck.credit(m);
+    }
+
+    /** Whether `steps` lists `tag` exactly once. */
+    static boolean once(String steps, String tag) {
+        int64 at = steps.indexOf(tag);
+        if (at < 0L) { return false; }
+        String rest #= steps.substring((int32) (at + tag.count()), (int32) steps.count());
+        return !rest.contains(tag);
+    }
+
+    /** kernel-patterns plan 9h.1.3: each row's chosen experts run once, and an expert no row chose launches nothing, at decode and at prefill. */
+    @Test
+    public void eachChosenExpertRunsOnceAndNoOtherRuns() {
+        float32[] inv #= PatternLayerTest.inverse(10000.0);
+        KernelBuffer<float32> ib #= LayerFixture.on(inv);
+        Rotary rot #= Rotary.of(ib);
+        int32[] tab #= PatternAttentionTest.pageTable(2);
+        Experts mix #= Experts.of(8, 2, 256);
+        mix.normTopk();
+        Decoder dm #= PatternLayerTest.withExperts(2, rot, mix);
+        LayerFixture fs #= heap LayerFixture(2);
+        fs.blocks<Stable>();
+        fs.experts<Stable>(mix);
+        LayerPlan ps #= Patterns.decoderLayer<Stable>(dm);
+        At decode #= At.from(2, 250, 1);
+        At prefill #= At.from(2, 100, 5);
+        int32 pass = 0;
+        while (pass < 2) {
+            At at = decode;
+            if (pass == 1) { at = prefill; }
+            PatternLayerTest.check(dm, ps, fs, at, tab, inv, 0.002);
+            String st #= ps.steps();
+            int32 ran = 0;
+            int32 e = 0;
+            while (e < 8) {
+                String tag #= "\nexpert " + e + "\t";
+                if (fs.chosenExperts[(int64) e]) {
+                    Assert.isTrue(PatternLayerTest.once(st, tag));
+                    ran = ran + 1;
+                } else {
+                    Assert.isTrue(!st.contains(tag));
+                }
+                e = e + 1;
+            }
+            if (pass == 0) { Assert.isTrue(ran == 2); }
+            Assert.isTrue(st.contains("\nroute\tmoeRoute\n") && st.contains("\ncombine\tmoeCombine\n"));
+            pass = pass + 1;
+        }
     }
 }

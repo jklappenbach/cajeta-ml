@@ -48,11 +48,29 @@ public final class LayerPlan {
     boolean fuse;
     boolean fuseGlu;
     String last;
+    int32 ecount;
+    int32 eused;
+    int32 ewidth;
+    int32 eshared;
+    int32 egating;
+    boolean enorm;
+    float32 escale;
+    GatherPlan<Paged, float32> rowsIn;
+    ScatterPlan<Paged, OneWriter, float32> rowsOut;
+    KernelBuffer<float32> lg;
+    KernelBuffer<float32> ewt;
+    KernelBuffer<float32> ybig;
+    KernelBuffer<float32> xe;
+    KernelBuffer<float32> ge;
+    KernelBuffer<float32> ue;
+    KernelBuffer<float32> sb;
+    KernelBuffer<int32> eidx;
+    KernelBuffer<int32> etab;
 
-    /** Refuses `Exact`, a layer with experts, and a layer with no rotation. */
+    /** Refuses `Exact`, a layer with experts and sub-norms, and a layer with no rotation. */
     public LayerPlan(Decoder d, int32 order) {
         if (order == 0) { throw heap XpuLaunchException("decoderLayer: Exact is not offered, attention calls exp"); }
-        if (d.moeCount > 0) { throw heap XpuLaunchException("decoderLayer: moe is not supported yet (plan Unit 9h)"); }
+        if (d.moeCount > 0 && d.sub) { throw heap XpuLaunchException("decoderLayer: moe with subNorm is not supported"); }
         if (d.inv == null) { throw heap XpuLaunchException("decoderLayer: no rope; set rope(Rotary.of(invFreq))"); }
         this.nH = d.nH;
         this.nKv = d.nKv;
@@ -80,6 +98,17 @@ public final class LayerPlan {
         this.fuse = FusedPack.normUsable();
         this.fuseGlu = Device.kernelUsable("gluPack");
         this.last #= "";
+        this.ecount = d.moeCount;
+        this.eused = d.moeUsed;
+        this.ewidth = d.moeWidth;
+        this.eshared = d.moeShared;
+        this.egating = d.moeGating;
+        this.enorm = d.moeNorm;
+        this.escale = d.moeScale;
+        Gather<Paged, float32> gp = heap Gather<Paged, float32>();
+        Scatter<Paged, OneWriter, float32> sp = heap Scatter<Paged, OneWriter, float32>();
+        this.rowsIn #= gp.prepare();
+        this.rowsOut #= sp.prepare();
     }
 
     /** Refuses a weight whose shape is not `rows` by `cols`, naming it. */
@@ -102,9 +131,13 @@ public final class LayerPlan {
         LayerPlan.shape("k", l.k, kvd, (int64) this.hidden);
         LayerPlan.shape("v", l.v, kvd, (int64) this.hidden);
         LayerPlan.shape("o", l.o, (int64) this.hidden, qd);
-        LayerPlan.shape("gate", l.gate, (int64) this.ffn, (int64) this.hidden);
-        LayerPlan.shape("up", l.up, (int64) this.ffn, (int64) this.hidden);
-        LayerPlan.shape("down", l.down, (int64) this.hidden, (int64) this.ffn);
+        if (this.ecount > 0) {
+            this.checkExperts(l);
+        } else {
+            LayerPlan.shape("gate", l.gate, (int64) this.ffn, (int64) this.hidden);
+            LayerPlan.shape("up", l.up, (int64) this.ffn, (int64) this.hidden);
+            LayerPlan.shape("down", l.down, (int64) this.hidden, (int64) this.ffn);
+        }
         if (this.qk) { LayerPlan.needs("qkNorm", l.qNorm, l.kNorm); }
         if (this.four) { LayerPlan.needs("fourNorm", l.postAttnNorm, l.postFfnNorm); }
         if (this.sub) { LayerPlan.needs("subNorm", l.attnSubNorm, l.ffnSubNorm); }
@@ -121,6 +154,56 @@ public final class LayerPlan {
         }
     }
 
+    /** Refuses a missing or misshapen router, expert or shared expert weight, naming it. */
+    void checkExperts(Layer l) {
+        int64 h = (int64) this.hidden;
+        int64 w = (int64) this.ewidth;
+        LayerPlan.shape("router", l.router, (int64) this.ecount, h);
+        if (l.gates == null || l.ups == null || l.downs == null || l.gates.count() < (int64) this.ecount
+                || l.ups.count() < (int64) this.ecount || l.downs.count() < (int64) this.ecount) {
+            throw heap XpuLaunchException("decoderLayer: moe needs " + this.ecount + " experts' gate, up and down weights");
+        }
+        int32 e = 0;
+        while (e < this.ecount) {
+            LayerPlan.shape("expert " + e + " gate", l.gates[(int64) e], w, h);
+            LayerPlan.shape("expert " + e + " up", l.ups[(int64) e], w, h);
+            LayerPlan.shape("expert " + e + " down", l.downs[(int64) e], h, w);
+            e = e + 1;
+        }
+        if (this.eshared > 0) {
+            LayerPlan.shape("shared gate", l.sharedGate, (int64) this.eshared, h);
+            LayerPlan.shape("shared up", l.sharedUp, (int64) this.eshared, h);
+            LayerPlan.shape("shared down", l.sharedDown, h, (int64) this.eshared);
+        }
+    }
+
+    /** The most rows any of the layer's feed-forward weights needs for `rows`. */
+    int64 ffnTokens(Layer l, int64 rows) {
+        int64 tp = rows;
+        if (this.ecount == 0) {
+            int64 t = l.gate.tokensFor(rows);
+            if (t > tp) { tp = t; }
+            t = l.up.tokensFor(rows);
+            if (t > tp) { tp = t; }
+            t = l.down.tokensFor(rows);
+            if (t > tp) { tp = t; }
+            return tp;
+        }
+        int64 t = l.router.tokensFor(rows);
+        if (t > tp) { tp = t; }
+        t = l.gates[0L].tokensFor(rows);
+        if (t > tp) { tp = t; }
+        t = l.downs[0L].tokensFor(rows);
+        if (t > tp) { tp = t; }
+        if (this.eshared > 0) {
+            t = l.sharedGate.tokensFor(rows);
+            if (t > tp) { tp = t; }
+            t = l.sharedDown.tokensFor(rows);
+            if (t > tp) { tp = t; }
+        }
+        return tp;
+    }
+
     void ensure(Layer l, int64 rows) {
         int64 tp = rows;
         int64 t = l.q.tokensFor(rows);
@@ -131,11 +214,7 @@ public final class LayerPlan {
         if (t > tp) { tp = t; }
         t = l.o.tokensFor(rows);
         if (t > tp) { tp = t; }
-        t = l.gate.tokensFor(rows);
-        if (t > tp) { tp = t; }
-        t = l.up.tokensFor(rows);
-        if (t > tp) { tp = t; }
-        t = l.down.tokensFor(rows);
+        t = this.ffnTokens(l, rows);
         if (t > tp) { tp = t; }
         if (tp <= this.cap) { return; }
         int64 qd = (int64) this.nH * (int64) this.hd;
@@ -143,6 +222,8 @@ public final class LayerPlan {
         int64 widest = (int64) this.hidden;
         if (qd > widest) { widest = qd; }
         if ((int64) this.ffn > widest) { widest = (int64) this.ffn; }
+        if ((int64) this.ewidth > widest) { widest = (int64) this.ewidth; }
+        if ((int64) this.eshared > widest) { widest = (int64) this.eshared; }
         this.xn #= heap KernelBuffer<float32>((uint64) (tp * (int64) this.hidden));
         this.qb #= heap KernelBuffer<float32>((uint64) (tp * qd));
         this.kb #= heap KernelBuffer<float32>((uint64) (tp * kvd));
@@ -152,6 +233,20 @@ public final class LayerPlan {
         this.gb #= heap KernelBuffer<float32>((uint64) (tp * (int64) this.ffn));
         this.ub #= heap KernelBuffer<float32>((uint64) (tp * (int64) this.ffn));
         this.xq #= heap KernelBuffer<int8>((uint64) (tp * ((widest + 255L) / 256L) * 320L));
+        if (this.ecount > 0) {
+            int64 ew = (int64) this.ewidth;
+            if ((int64) this.eshared > ew) { ew = (int64) this.eshared; }
+            int64 slots = tp * (int64) this.eused;
+            this.lg #= heap KernelBuffer<float32>((uint64) (tp * (int64) this.ecount));
+            this.ewt #= heap KernelBuffer<float32>((uint64) slots);
+            this.eidx #= heap KernelBuffer<int32>((uint64) slots);
+            this.etab #= heap KernelBuffer<int32>((uint64) (2L * slots));
+            this.ybig #= heap KernelBuffer<float32>((uint64) (slots * (int64) this.hidden));
+            this.xe #= heap KernelBuffer<float32>((uint64) (tp * (int64) this.hidden));
+            this.ge #= heap KernelBuffer<float32>((uint64) (tp * ew));
+            this.ue #= heap KernelBuffer<float32>((uint64) (tp * ew));
+            this.sb #= heap KernelBuffer<float32>((uint64) (tp * (int64) this.hidden));
+        }
         this.cap = tp;
     }
 
@@ -256,6 +351,10 @@ public final class LayerPlan {
             this.pack(this.ao, rows, qd, l.o, null, null);
         }
         this.project(s, "o", l.o, this.ao, x, l.postAttnNorm, rows);
+        if (this.ecount > 0) {
+            this.experts(s, l, x, rows);
+            return;
+        }
         this.normFor(s, "ffn_norm", x, l.ffnNorm, rows, h, l.gate, l.up, null);
         String gu #= Weight.together(l.gate, l.up, null, rows);
         if (gu.size() > 0L) {
@@ -285,6 +384,88 @@ public final class LayerPlan {
             this.pack(this.gb, rows, f, l.down, null, null);
         }
         this.project(s, "down", l.down, this.gb, x, l.postFfnNorm, rows);
+    }
+
+    /** `n` rows of `in` (packed in the plan's q8_K buffer where `g` or `u` reads it) through `down(act(g) * u)` of `width` into `out`. */
+    void glu3(KernelStream s, Weight g, Weight u, Weight d, KernelBuffer<float32> in, KernelBuffer<float32> out, int64 n, int64 width) {
+        g.run(s, this.ge, in, this.xq, n);
+        u.run(s, this.ue, in, this.xq, n);
+        if (this.fuseGlu && d.packs() && width % 256L == 0L) {
+            FusedPack.gluPackOn(s, this.ge, this.xq, this.ge, this.ue, n * width, this.glu == Glu.GELU_TANH);
+        } else {
+            if (this.glu == Glu.SILU) { this.silu.run(s, this.ge, this.ge, this.ue, n * width, 0.0f); }
+            else { this.gelu.run(s, this.ge, this.ge, this.ue, n * width, 0.0f); }
+            this.pack(this.ge, n, width, d, null, null);
+        }
+        d.run(s, out, this.ge, this.xq, n);
+    }
+
+    /** The feed-forward as a mixture of experts: the router, the top experts' rows read back to the host, each chosen expert once over its rows, the weighted sum, the shared expert, the residual. */
+    void experts(KernelStream s, Layer l, KernelBuffer<float32> x, int64 rows) {
+        int64 h = (int64) this.hidden;
+        int64 k = (int64) this.eused;
+        int64 w = (int64) this.ewidth;
+        int64 slots = rows * k;
+        this.normFor(s, "ffn_norm", x, l.ffnNorm, rows, h, l.router, l.sharedGate, null);
+        l.router.run(s, this.lg, this.xn, this.xq, rows);
+        this.note("router", l.router.kernel(), l.router.definition());
+        if (this.eshared > 0) {
+            this.glu3(s, l.sharedGate, l.sharedUp, l.sharedDown, this.xn, this.sb, rows, (int64) this.eshared);
+            this.note("shared", l.sharedGate.kernel(), l.sharedGate.definition());
+        }
+        Moe.routeOn(s, this.eidx, this.ewt, this.lg, rows, (int64) this.ecount, k, this.egating, this.enorm, this.escale);
+        this.note("route", "moeRoute", false);
+        s.sync();
+        int32[] chosen #= heap int32[slots];
+        this.eidx.downloadTo(chosen, 0L, slots);
+        int64[] counts #= heap int64[(int64) this.ecount];
+        int64 i = 0L;
+        while (i < slots) { counts[(int64) chosen[i]] = counts[(int64) chosen[i]] + 1L; i = i + 1L; }
+        int64[] starts #= heap int64[(int64) this.ecount];
+        int64 sum = 0L;
+        int32 e = 0;
+        while (e < this.ecount) { starts[(int64) e] = sum; sum = sum + counts[(int64) e]; e = e + 1; }
+        int32[] tab #= heap int32[2L * slots];
+        int64[] fill #= heap int64[(int64) this.ecount];
+        i = 0L;
+        while (i < slots) {
+            int64 ex = (int64) chosen[i];
+            int64 at = starts[ex] + fill[ex];
+            tab[at] = (int32) (i / k);
+            tab[slots + at] = (int32) i;
+            fill[ex] = fill[ex] + 1L;
+            i = i + 1L;
+        }
+        this.etab.upload(tab, 2L * slots);
+        e = 0;
+        while (e < this.ecount) {
+            int64 n = counts[(int64) e];
+            if (n > 0L) {
+                KernelBuffer<int32> rt #= this.etab.slice((uint64) starts[(int64) e], (uint64) n);
+                KernelBuffer<int32> st #= this.etab.slice((uint64) (slots + starts[(int64) e]), (uint64) n);
+                this.rowsIn.bind(Paged.of(rt, (uint32) h));
+                this.rowsIn.run(s, this.xe, this.xn, n * h);
+                Weight g = l.gates[(int64) e];
+                this.pack(this.xe, n, h, g, l.ups[(int64) e], null);
+                this.glu3(s, g, l.ups[(int64) e], l.downs[(int64) e], this.xe, this.ob, n, w);
+                this.rowsOut.bind(Paged.of(st, (uint32) h));
+                this.rowsOut.run(s, this.ybig, this.ob, n * h);
+                this.note("expert " + e, g.kernel(), g.definition());
+            }
+            e = e + 1;
+        }
+        Moe.combineOn(s, this.ob, this.ybig, this.ewt, rows, k, h);
+        this.note("combine", "moeCombine", false);
+        if (this.eshared > 0) {
+            this.add.run(s, this.ob, this.ob, this.sb, rows * h, 0.0f);
+            this.note("shared_add", this.add.kernel(), true);
+        }
+        if (this.four) {
+            this.norm.run(s, this.ob, this.ob, l.postFfnNorm, rows, h, this.eps);
+            this.note("post_ffn_norm", this.norm.kernel(), false);
+        }
+        this.add.run(s, x, x, this.ob, rows * h, 0.0f);
+        this.note("residual", this.add.kernel(), true);
     }
 
     /** The last run's steps, a line each: the step, its kernel, and `definition` where it ran a definition form. */

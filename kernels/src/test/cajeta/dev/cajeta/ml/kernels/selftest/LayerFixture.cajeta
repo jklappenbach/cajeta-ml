@@ -4,6 +4,7 @@ import cajeta.lang.Math;
 import cajeta.xpu.KernelBuffer;
 import dev.cajeta.ml.kernels.pattern.At;
 import dev.cajeta.ml.kernels.pattern.Decoder;
+import dev.cajeta.ml.kernels.pattern.Experts;
 import dev.cajeta.ml.kernels.pattern.Glu;
 import dev.cajeta.ml.kernels.pattern.KvCache;
 import dev.cajeta.ml.kernels.pattern.Layer;
@@ -68,6 +69,36 @@ public class LayerFixture {
     Weight down;
     Layer layer;
     public int32 freeHost;
+    int64 ecount;
+    int64 eused;
+    int64 ewidth;
+    int64 eshared;
+    int32 egating;
+    boolean enorm;
+    float64 escale;
+    float64[] wr;
+    float16[] hr;
+    Weight router;
+    float64[] weg;
+    float64[] weu;
+    float64[] wed;
+    int8[] feg;
+    int8[] feu;
+    int8[] fed;
+    Weight[] eg;
+    Weight[] eu;
+    Weight[] ed;
+    float64[] wsg;
+    float64[] wsu;
+    float64[] wsd;
+    int8[] fsg;
+    int8[] fsu;
+    int8[] fsd;
+    Weight sg;
+    Weight su;
+    Weight sd;
+    public float64 routeMargin;
+    public boolean[] chosenExperts;
 
     /** Q4_K bytes for `rows` by `cols` with small scales, and the matrix they decode to in `into`. */
     static #int8[] q4k(int64 rows, int64 cols, int64 seed, float64[] into) {
@@ -181,6 +212,111 @@ public class LayerFixture {
         this.dFfnSub #= LayerFixture.on(this.ffnSub);
         this.layer = null;
         this.freeHost = 0;
+        this.ecount = 0L;
+        this.routeMargin = 1.0e300;
+    }
+
+    /** After {@link #blocks}: a float16 router over `e`'s experts, each a Q4_K GLU of its width loaded for order `O`, with `e`'s router settings, and its shared expert when set. */
+    public final void experts<O>(Experts e) {
+        int64 h = LayerFixture.H;
+        this.ecount = (int64) e.count;
+        this.eused = (int64) e.used;
+        this.ewidth = (int64) e.width;
+        this.eshared = (int64) e.sharedWidth;
+        this.egating = e.gatingForm;
+        this.enorm = e.renorm;
+        this.escale = (float64) e.routeScale;
+        this.chosenExperts #= heap boolean[this.ecount];
+        this.wr #= heap float64[this.ecount * h];
+        this.hr #= LayerFixture.halves(this.ecount, h, 909L, this.wr);
+        this.router #= Weight.halves<O>(this.hr, 0L, this.ecount, h);
+        int64 w = this.ewidth;
+        this.weg #= heap float64[this.ecount * w * h];
+        this.weu #= heap float64[this.ecount * w * h];
+        this.wed #= heap float64[this.ecount * h * w];
+        this.feg #= LayerFixture.q4k(this.ecount * w, h, 1101L, this.weg);
+        this.feu #= LayerFixture.q4k(this.ecount * w, h, 1202L, this.weu);
+        this.fed #= LayerFixture.q4k(this.ecount * h, w, 1303L, this.wed);
+        this.eg #= heap Weight[this.ecount];
+        this.eu #= heap Weight[this.ecount];
+        this.ed #= heap Weight[this.ecount];
+        int64 x = 0L;
+        while (x < this.ecount) {
+            this.eg[x] #= Weight.blocks<Q4kBlock, O>(this.feg, x * w * (h / 256L) * 144L, w, h);
+            this.eu[x] #= Weight.blocks<Q4kBlock, O>(this.feu, x * w * (h / 256L) * 144L, w, h);
+            this.ed[x] #= Weight.blocks<Q4kBlock, O>(this.fed, x * h * (w / 256L) * 144L, h, w);
+            x = x + 1L;
+        }
+        this.layer.moe(this.router, this.eg, this.eu, this.ed);
+        if (this.eshared > 0L) {
+            int64 sw = this.eshared;
+            this.wsg #= heap float64[sw * h];
+            this.wsu #= heap float64[sw * h];
+            this.wsd #= heap float64[h * sw];
+            this.fsg #= LayerFixture.q4k(sw, h, 1404L, this.wsg);
+            this.fsu #= LayerFixture.q4k(sw, h, 1505L, this.wsu);
+            this.fsd #= LayerFixture.q4k(h, sw, 1606L, this.wsd);
+            this.sg #= Weight.blocks<Q4kBlock, O>(this.fsg, 0L, sw, h);
+            this.su #= Weight.blocks<Q4kBlock, O>(this.fsu, 0L, sw, h);
+            this.sd #= Weight.blocks<Q4kBlock, O>(this.fsd, 0L, h, sw);
+            this.layer.shared(this.sg, this.su, this.sd);
+        }
+    }
+
+    /** `y[yo + r]` = row `r` of the `rows` by `cols` matrix at `w[wo ..]` against `x[xo ..]`. */
+    static void productAt(float64[] y, int64 yo, float64[] w, int64 wo, int64 rows, int64 cols, float64[] x, int64 xo) {
+        int64 r = 0L;
+        while (r < rows) {
+            float64 acc = 0.0;
+            int64 c = 0L;
+            while (c < cols) { acc = acc + w[wo + r * cols + c] * x[xo + c]; c = c + 1L; }
+            y[yo + r] = acc;
+            r = r + 1L;
+        }
+    }
+
+    /** One GLU of `width` on the host: gate at `wg[go ..]`, up at `wu[go ..]`, down at `wd[dw ..]`, over `xn` into `out`, the inner activation rounded as `Free` packs it when bit 4 is set. */
+    void glu(Decoder d, float64[] wg, float64[] wu, int64 go, float64[] wd, int64 dw, int64 width, float64[] xn, float64[] out) {
+        int64 h = LayerFixture.H;
+        float64[] gv #= heap float64[width];
+        float64[] uv #= heap float64[width];
+        LayerFixture.productAt(gv, 0L, wg, go, width, h, xn, 0L);
+        LayerFixture.productAt(uv, 0L, wu, go, width, h, xn, 0L);
+        int64 i = 0L;
+        while (i < width) { gv[i] = LayerFixture.act(d.glu, gv[i]) * uv[i]; i = i + 1L; }
+        this.packed(gv, 0L, width, 4);
+        LayerFixture.productAt(out, 0L, wd, dw, h, width, gv, 0L);
+    }
+
+    /** Row `r`'s feed-forward as the mixture of experts on the host, `xn` its normalized row, added into `x`. */
+    void hostExperts(Decoder d, float64[] x, int64 r, float64[] xn) {
+        int64 h = LayerFixture.H;
+        float64[] lgts #= heap float64[this.ecount];
+        LayerFixture.product(lgts, 0L, this.wr, this.ecount, h, xn, 0L);
+        this.packed(xn, 0L, h, 1);
+        int32[] pick #= heap int32[this.eused];
+        float64[] pw #= heap float64[this.eused];
+        float64 gap = PatternMoeTest.route(lgts, 0L, this.ecount, this.eused, this.egating, this.enorm, this.escale, pick, pw, 0L);
+        if (gap < this.routeMargin) { this.routeMargin = gap; }
+        float64[] acc #= heap float64[h];
+        float64[] ya #= heap float64[h];
+        int64 j = 0L;
+        while (j < this.eused) {
+            int64 ex = (int64) pick[j];
+            this.chosenExperts[ex] = true;
+            this.glu(d, this.weg, this.weu, ex * this.ewidth * h, this.wed, ex * h * this.ewidth, this.ewidth, xn, ya);
+            int64 i = 0L;
+            while (i < h) { acc[i] = acc[i] + pw[j] * ya[i]; i = i + 1L; }
+            j = j + 1L;
+        }
+        if (this.eshared > 0L) {
+            this.glu(d, this.wsg, this.wsu, 0L, this.wsd, 0L, this.eshared, xn, ya);
+            int64 i = 0L;
+            while (i < h) { acc[i] = acc[i] + ya[i]; i = i + 1L; }
+        }
+        if (d.four) { LayerFixture.norm(acc, 0L, h, this.postFfn, d.eps, d.form); }
+        int64 i = 0L;
+        while (i < h) { x[r * h + i] = x[r * h + i] + acc[i]; i = i + 1L; }
     }
 
     /** The weights as Q4_K blocks loaded for order `O`. */
@@ -327,6 +463,8 @@ public class LayerFixture {
     /** The layer `d` on the host over `x` (`at.rows` rows of `H`) in place; the rows' keys and values written to `kc` and `vc` through `tab`. */
     public void host(Decoder d, float64[] x, float16[] kc, float16[] vc, int32[] tab, At at, float32[] inv) {
         int64 rows = (int64) at.rows;
+        int64 c0 = 0L;
+        while (c0 < this.ecount) { this.chosenExperts[c0] = false; c0 = c0 + 1L; }
         int64 h = LayerFixture.H;
         int64 hd = LayerFixture.HD;
         int64 group = this.nH / LayerFixture.NKV;
@@ -416,17 +554,21 @@ public class LayerFixture {
             int64 i = 0L;
             while (i < h) { x[r * h + i] = x[r * h + i] + ob[i]; xn[i] = x[r * h + i]; i = i + 1L; }
             LayerFixture.norm(xn, 0L, h, this.ffnNorm, d.eps, d.form);
-            this.packed(xn, 0L, h, 1);
-            LayerFixture.product(g, 0L, this.wg, LayerFixture.F, h, xn, 0L);
-            LayerFixture.product(u, 0L, this.wu, LayerFixture.F, h, xn, 0L);
-            i = 0L;
-            while (i < LayerFixture.F) { g[i] = LayerFixture.act(d.glu, g[i]) * u[i]; i = i + 1L; }
-            if (d.sub) { LayerFixture.norm(g, 0L, LayerFixture.F, this.ffnSub, d.eps, d.form); }
-            this.packed(g, 0L, LayerFixture.F, 4);
-            LayerFixture.product(ob, 0L, this.wd, h, LayerFixture.F, g, 0L);
-            if (d.four) { LayerFixture.norm(ob, 0L, h, this.postFfn, d.eps, d.form); }
-            i = 0L;
-            while (i < h) { x[r * h + i] = x[r * h + i] + ob[i]; i = i + 1L; }
+            if (d.moeCount > 0) {
+                this.hostExperts(d, x, r, xn);
+            } else {
+                this.packed(xn, 0L, h, 1);
+                LayerFixture.product(g, 0L, this.wg, LayerFixture.F, h, xn, 0L);
+                LayerFixture.product(u, 0L, this.wu, LayerFixture.F, h, xn, 0L);
+                i = 0L;
+                while (i < LayerFixture.F) { g[i] = LayerFixture.act(d.glu, g[i]) * u[i]; i = i + 1L; }
+                if (d.sub) { LayerFixture.norm(g, 0L, LayerFixture.F, this.ffnSub, d.eps, d.form); }
+                this.packed(g, 0L, LayerFixture.F, 4);
+                LayerFixture.product(ob, 0L, this.wd, h, LayerFixture.F, g, 0L);
+                if (d.four) { LayerFixture.norm(ob, 0L, h, this.postFfn, d.eps, d.form); }
+                i = 0L;
+                while (i < h) { x[r * h + i] = x[r * h + i] + ob[i]; i = i + 1L; }
+            }
             r = r + 1L;
         }
     }

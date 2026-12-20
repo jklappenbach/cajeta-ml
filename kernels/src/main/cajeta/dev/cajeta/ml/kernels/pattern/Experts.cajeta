@@ -2,16 +2,27 @@ package dev.cajeta.ml.kernels.pattern;
 
 import cajeta.xpu.XpuLaunchException;
 
-/** A mixture of experts: `count` experts, the top `used` a row, each a GLU of `width` (kernel-patterns spec 15.3.9). */
+/** A mixture of experts: `count` experts, the top `used` a row, each a GLU of `width`, and the router's settings (kernel-patterns spec 15.3.9). */
 public final class Experts {
+    public static final int32 SOFTMAX = 0;
+    public static final int32 SIGMOID = 1;
+
     public int32 count;
     public int32 used;
     public int32 width;
+    public int32 gatingForm;
+    public boolean renorm;
+    public float32 routeScale;
+    public int32 sharedWidth;
 
     public Experts(int32 count, int32 used, int32 width) {
         this.count = count;
         this.used = used;
         this.width = width;
+        this.gatingForm = Experts.SOFTMAX;
+        this.renorm = false;
+        this.routeScale = 1.0f;
+        this.sharedWidth = 0;
     }
 
     /** Refuses `used` outside 1 to `count` and a width below 1. */
@@ -19,5 +30,25 @@ public final class Experts {
         if (used < 1 || used > count) { throw heap XpuLaunchException("Experts: " + used + " used of " + count); }
         if (width < 1) { throw heap XpuLaunchException("Experts: a width of " + width); }
         return heap Experts(count, used, width);
+    }
+
+    /** The router's scores: `SOFTMAX` over all experts or `SIGMOID` each. */
+    public Experts gating(int32 form) {
+        if (form != Experts.SOFTMAX && form != Experts.SIGMOID) { throw heap XpuLaunchException("Experts: a gating of " + form); }
+        this.gatingForm = form;
+        return this;
+    }
+
+    /** The chosen experts' weights renormalized to sum to one. */
+    public Experts normTopk() { this.renorm = true; return this; }
+
+    /** The chosen experts' weights multiplied by `s`. */
+    public Experts scale(float32 s) { this.routeScale = s; return this; }
+
+    /** An expert of `w` every row runs, added with weight one. */
+    public Experts shared(int32 w) {
+        if (w < 1) { throw heap XpuLaunchException("Experts: a shared width of " + w); }
+        this.sharedWidth = w;
+        return this;
     }
 }
