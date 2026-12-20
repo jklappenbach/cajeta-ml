@@ -447,6 +447,52 @@ public final class LayerPlan {
         this.note("route", "moeRoute", false);
     }
 
+    /** Whether one row's experts run as the row driver's selected-expert mat-vecs: banks whose formats all have it here, widths of whole q8_K blocks. */
+    boolean viaIdVec(Layer l, int64 rows) {
+        if (rows != 1L || l.gateBank == null || l.upBank == null || l.downBank == null) { return false; }
+        if (!l.gateBank.packs() || !l.upBank.packs() || !l.downBank.packs()) { return false; }
+        if (this.ewidth % 256 != 0 || this.hidden % 256 != 0) { return false; }
+        String a #= l.gateBank.packed.idVecKernel();
+        String b #= l.upBank.packed.idVecKernel();
+        String c #= l.downBank.packed.idVecKernel();
+        return !a.isEmpty() && !b.isEmpty() && !c.isEmpty();
+    }
+
+    /** One row's experts as selected-expert mat-vecs over the banks, the experts read on the device: gate and up against the row's pack, the GLU and its pack, the shared expert, down against each slot's pack, the weighted sum. */
+    void expertsByIdVec(KernelStream s, Layer l, KernelBuffer<float32> x) {
+        int64 h = (int64) this.hidden;
+        int64 k = (int64) this.eused;
+        int64 w = (int64) this.ewidth;
+        l.gateBank.packed.runIdVec(s, this.ge, l.gateBank.bytes, this.xq, this.eidx, w, h, k, 0L, w);
+        l.upBank.packed.runIdVec(s, this.ue, l.upBank.bytes, this.xq, this.eidx, w, h, k, 0L, w);
+        if (this.fuseGlu) {
+            FusedPack.gluPackOn(s, this.ge, this.xqm, this.ge, this.ue, k * w, this.glu == Glu.GELU_TANH);
+        } else {
+            if (this.glu == Glu.SILU) { this.silu.run(s, this.ge, this.ge, this.ue, k * w, 0.0f); }
+            else { this.gelu.run(s, this.ge, this.ge, this.ue, k * w, 0.0f); }
+            PackQ8K.rows(this.xqm, this.ge, k, w);
+        }
+        if (this.eshared > 0) {
+            this.glu3(s, l.sharedGate, l.sharedUp, l.sharedDown, this.xn, this.sb, 1L, (int64) this.eshared);
+            this.note("shared", l.sharedGate.kernel(), l.sharedGate.definition());
+        }
+        l.downBank.packed.runIdVec(s, this.yg, l.downBank.bytes, this.xqm, this.eidx, h, w, k, (w / 256L) * 320L, h);
+        String vk #= l.gateBank.packed.idVecKernel();
+        this.note("experts", vk, false);
+        Moe.combineOn(s, this.ob, this.yg, this.ewt, 1L, k, h);
+        this.note("combine", "moeCombine", false);
+        if (this.eshared > 0) {
+            this.add.run(s, this.ob, this.ob, this.sb, h, 0.0f);
+            this.note("shared_add", this.add.kernel(), true);
+        }
+        if (this.four) {
+            this.norm.run(s, this.ob, this.ob, l.postFfnNorm, 1L, h, this.eps);
+            this.note("post_ffn_norm", this.norm.kernel(), false);
+        }
+        this.add.run(s, x, x, this.ob, h, 0.0f);
+        this.note("residual", this.add.kernel(), true);
+    }
+
     /** Whether the rows' experts run as grouped tiles: banks whose formats all have the grouped-expert kernel here, widths of whole q8_K blocks. */
     boolean viaTiles(Layer l) {
         if (l.gateBank == null || l.upBank == null || l.downBank == null) { return false; }
@@ -568,12 +614,17 @@ public final class LayerPlan {
             this.expertsById(s, l, x);
             return;
         }
+        boolean byVec = !byId && this.viaIdVec(l, rows);
         Weight packer = null;
-        if (byId) { packer = l.gateBank; }
+        if (byId || byVec) { packer = l.gateBank; }
         this.normFor(s, "ffn_norm", x, l.ffnNorm, rows, h, l.router, l.sharedGate, packer);
         this.route(s, l, rows);
         if (byId) {
             this.expertsById(s, l, x);
+            return;
+        }
+        if (byVec) {
+            this.expertsByIdVec(s, l, x);
             return;
         }
         if (this.eshared > 0) {

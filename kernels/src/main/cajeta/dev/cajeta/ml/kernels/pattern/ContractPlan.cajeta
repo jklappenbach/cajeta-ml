@@ -36,6 +36,13 @@ public interface ContractPlan<A, B> extends Plan {
     /** Reads enough through this form against `x` (`cols` wide) that the next run finds its operand in memory, not in the caches; nothing where the form has no such read. Queued on `s`. */
     void evict(KernelStream s, KernelBuffer<B> x, int64 cols);
 
+    /** The selected-expert mat-vec {@link #runIdVec} launches here, "" where none serves. */
+    #String idVecKernel();
+
+    /** `used` selections `sel` of a bank of experts `rowsPerExpert` rows of `cols` apart in `w`, each against its row of `xp` (`xpStride` bytes apart, 0 for one shared row), into `y` rows `yStride` apart; only where {@link #idVecKernel} is not "". Queued on `s`. */
+    void runIdVec(KernelStream s, KernelBuffer<float32> y, KernelBuffer<A> w, KernelBuffer<B> xp, KernelBuffer<int32> sel,
+            int64 rowsPerExpert, int64 cols, int64 used, int64 xpStride, int64 yStride);
+
     /** The grouped-expert kernel {@link #runId} launches here, "" where none serves. */
     #String idKernel();
 

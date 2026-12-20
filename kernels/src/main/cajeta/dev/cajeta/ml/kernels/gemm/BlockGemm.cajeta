@@ -45,6 +45,19 @@ public final class BlockGemm<P> implements QuantGemm {
         this.idt #= heap BlockGemmTile<P, 64, 64, 32, 32, 128>();
     }
 
+    public #String idVecKernel() {
+        if (!this.byRows()) { return "".clone(); }
+        String k #= this.rows.idKernel();
+        if (!Device.kernelUsable(k)) { return "".clone(); }
+        return #k;
+    }
+
+    public void runIdVec(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp, KernelBuffer<int32> sel,
+            int64 rowsPerExpert, int64 cols, int64 used, int64 xpStride, int64 yStride) {
+        int64 nb = cols / 256L;
+        this.rows.runIdOn(s, y, w, xp, sel, rowsPerExpert, nb, used, this.rows.packedBytes(rowsPerExpert, nb), xpStride, yStride, BlockGemm.rowsBlock());
+    }
+
     public #String idKernel() {
         if (this.byRows()) { return "".clone(); }
         String k #= this.idt.idKernel();
