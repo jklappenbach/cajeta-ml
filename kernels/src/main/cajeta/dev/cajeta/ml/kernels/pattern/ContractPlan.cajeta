@@ -22,6 +22,17 @@ public interface ContractPlan<A, B> extends Plan {
             KernelBuffer<A> wA, KernelBuffer<A> wB, KernelBuffer<A> wC, KernelBuffer<B> x, int64 tokens,
             int64 rowsA, int64 rowsB, int64 rowsC, int64 cols);
 
+    /** This left operand's form in a one-token q, k and v launch at `tokens`: 0 where it joins none, 1 Q4_K, 2 Q6_K on the split layout. */
+    int32 operandForm(int64 tokens);
+
+    /** The kernel that runs this operand with two more of forms `formB` and `formC` (rows alike) against `tokens` rows of `cols` in one launch, "" where none does. */
+    #String kernelQkv(int64 tokens, int64 cols, int32 formB, int32 formC);
+
+    /** `yA`, `yB` and `yC` in one launch, `rowsKv` rows each for `wB` and `wC`, `formC` the third's form; only where {@link #kernelQkv} is not "". Queued on `s`. */
+    void runQkv(KernelStream s, KernelBuffer<float32> yA, KernelBuffer<float32> yB, KernelBuffer<float32> yC,
+            KernelBuffer<A> wA, KernelBuffer<A> wB, KernelBuffer<A> wC, KernelBuffer<B> x, int64 tokens,
+            int64 rowsA, int64 rowsKv, int64 cols, int32 formC);
+
     /** Whether {@link #runAdd} serves `tokens`: the form writes exactly `tokens` rows of `y` and can add into them. */
     boolean adds(int64 tokens);
 

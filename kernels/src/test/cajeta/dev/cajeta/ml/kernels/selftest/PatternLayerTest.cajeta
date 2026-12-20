@@ -379,7 +379,7 @@ public class PatternLayerTest {
         ValueCheck.credit(m);
     }
 
-    /** kernel-patterns plan 9g.2.5.7: under Free the layer equals a host layer that rounds its activations through the q8_K packs, all Q4_K and with Q6_K v and down, at prefill and decode. */
+    /** kernel-patterns plan 9g.2.5.7: under Free the layer equals a host layer that rounds its activations through the q8_K packs, all Q4_K and with Q6_K v and down; within 0.005 at decode, 0.02 at prefill where a float16 tile may win. */
     @Test
     public void underFreeTheLayerEqualsAHostThatPacksAsItDoes() {
         int64[] m #= ValueCheck.mark();
@@ -394,13 +394,13 @@ public class PatternLayerTest {
         fast.blocks<Free>();
         LayerPlan pf #= Patterns.decoderLayer<Free>(d);
         fast.freeHost = 7;
-        PatternLayerTest.check(d, pf, fast, prefill, tab, inv, 0.005);
+        PatternLayerTest.check(d, pf, fast, prefill, tab, inv, 0.02);
         PatternLayerTest.check(d, pf, fast, decode, tab, inv, 0.005);
         LayerFixture mix #= heap LayerFixture(2);
         mix.mixed<Free>();
         mix.freeHost = 7;
         LayerPlan pm #= Patterns.decoderLayer<Free>(d);
-        PatternLayerTest.check(d, pm, mix, prefill, tab, inv, 0.005);
+        PatternLayerTest.check(d, pm, mix, prefill, tab, inv, 0.02);
         PatternLayerTest.check(d, pm, mix, decode, tab, inv, 0.005);
         ValueCheck.credit(m);
     }
@@ -558,6 +558,86 @@ public class PatternLayerTest {
         KernelBuffer<float16> v32 #= h32.load(fh, 0L, 256L, 512L);
         KernelBuffer<float16> v64 #= h64.load(fh, 0L, 256L, 512L);
         PatternLayerTest.sameBits<float16>(h32, h64, v32, v64, 256L, 512L);
+        ValueCheck.credit(m);
+    }
+
+    /** Asserts `got` equals `want` within 1e-5 of 1 + |value| everywhere, naming `what`. */
+    static void agrees(String what, KernelBuffer<float32> got, KernelBuffer<float32> want, int64 n) {
+        float32[] hg #= heap float32[n];
+        float32[] hw #= heap float32[n];
+        got.download(hg);
+        want.download(hw);
+        float32 bad = 0.0f;
+        float64 sq = 0.0;
+        int64 i = 0L;
+        while (i < n) {
+            float32 d = hg[i] - hw[i];
+            if (d < 0.0f) { d = 0.0f - d; }
+            float32 mag = hw[i] < 0.0f ? 0.0f - hw[i] : hw[i];
+            float32 rel = d / (1.0f + mag);
+            if (rel > bad) { bad = rel; }
+            sq = sq + (float64) hw[i] * (float64) hw[i];
+            i = i + 1L;
+        }
+        if (bad > 0.00001f) { System.stdout.println(what + ": worst " + bad + " over 1 + |value|"); }
+        Assert.isTrue(sq > 0.0);
+        Assert.isTrue(bad <= 0.00001f);
+    }
+
+    /** q and k Q4_K and v Q4_K or Q6_K at 2048 inputs through one launch, against each weight's own run. */
+    static void qkvCase(boolean v6) {
+        int64 cols = 2048L;
+        int64 rq = 512L;
+        int64 rkv = 128L;
+        float64[] dq #= heap float64[rq * cols];
+        float64[] dk #= heap float64[rkv * cols];
+        float64[] dv #= heap float64[rkv * cols];
+        int8[] fq #= LayerFixture.q4k(rq, cols, 11L, dq);
+        int8[] fk #= LayerFixture.q4k(rkv, cols, 23L, dk);
+        int8[] fv #= LayerFixture.q4k(rkv, cols, 37L, dv);
+        if (v6) { fv #= LayerFixture.q6k(rkv, cols, 37L, dv); }
+        Weight q #= Weight.blocks<Q4kBlock, Free>(fq, 0L, rq, cols);
+        Weight k #= Weight.blocks<Q4kBlock, Free>(fk, 0L, rkv, cols);
+        Weight v #= Weight.blocks<Q4kBlock, Free>(fv, 0L, rkv, cols);
+        if (v6) { v #= Weight.blocks<Q6kBlock, Free>(fv, 0L, rkv, cols); }
+        String can #= Weight.qkvKernel(q, k, v, 1L);
+        String two #= Weight.qkvKernel(q, k, v, 2L);
+        String three #= Weight.together(q, k, v, 1L);
+        String pair #= Weight.together(q, k, null, 1L);
+        Assert.isTrue(can.equals("qkvWave"));
+        Assert.isTrue(two.isEmpty());
+        Assert.isTrue(three.equals("qkvWave") || three.isEmpty());
+        Assert.isTrue(pair.isEmpty());
+        int8[] hx #= BlockGemmRefTest.acts(cols / 256L);
+        KernelBuffer<int8> xp = heap KernelBuffer<int8>((uint64) (cols / 256L * 320L));
+        xp.upload(hx);
+        KernelBuffer<float32> yq = heap KernelBuffer<float32>((uint64) rq);
+        KernelBuffer<float32> yk = heap KernelBuffer<float32>((uint64) rkv);
+        KernelBuffer<float32> yv = heap KernelBuffer<float32>((uint64) rkv);
+        KernelBuffer<float32> oq = heap KernelBuffer<float32>((uint64) rq);
+        KernelBuffer<float32> ok = heap KernelBuffer<float32>((uint64) rkv);
+        KernelBuffer<float32> ov = heap KernelBuffer<float32>((uint64) rkv);
+        KernelStream s #= KernelStream.current();
+        Weight.runQkv(s, q, yq, k, yk, v, yv, xp, 1L);
+        q.run(s, oq, null, xp, 1L);
+        k.run(s, ok, null, xp, 1L);
+        v.run(s, ov, null, xp, 1L);
+        s.sync();
+        PatternLayerTest.agrees("q", yq, oq, rq);
+        PatternLayerTest.agrees("k", yk, ok, rkv);
+        PatternLayerTest.agrees("v", yv, ov, rkv);
+    }
+
+    /** kernel-patterns plan 9g.2.2.5: on a GPU one decode row can run q, k and v in one launch (llm's `qkvWaveMatVecKernel`), v Q4_K or Q6_K, each output as its own run gives it, and the layer takes it where it times faster; a pair and two rows do not. */
+    @Test
+    public void oneGpuDecodeRowRunsQKAndVInOneLaunch() {
+        if (!Device.kernelAvailable("qkvWave")) {
+            DeviceSkip.cannot("llm's q, k and v mat-vec is a GPU kernel (kernel-patterns 9g.2.2.5)");
+            return;
+        }
+        int64[] m #= ValueCheck.mark();
+        PatternLayerTest.qkvCase(false);
+        PatternLayerTest.qkvCase(true);
         ValueCheck.credit(m);
     }
 }

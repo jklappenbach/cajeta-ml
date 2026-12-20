@@ -1,8 +1,10 @@
 package dev.cajeta.ml.kernels.pattern;
 
 import cajeta.lang.String;
+import cajeta.time.Clock;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
 import dev.cajeta.ml.kernels.pattern.piece.AddMul;
 
 /** A projection's weight, `rows` outputs by `cols` inputs, loaded for the route its order contract takes (kernel-patterns spec 15.3.13). */
@@ -68,8 +70,93 @@ public final class Weight {
         this.packed.runAdd(s, y, this.bytes, xq, tokens, this.rows, this.cols);
     }
 
-    /** The kernel that runs `a`, `b` and `c` (or the pair when `c` is null) against `tokens` in one launch: all packed alike over the same inputs; "" where none does. */
+    static int64[] qkvKeys;
+    static boolean[] qkvWins;
+    static int32 qkvKnown;
+
+    /** The q, k and v kernel for `a`, `b` and `c`: all packed over the same inputs, `b` and `c` alike in rows; "" where none serves. */
+    public static #String qkvKernel(Weight a, Weight b, Weight c, int64 tokens) {
+        if (c == null || a.packed == null || b.packed == null || c.packed == null) { return "".clone(); }
+        if (b.cols != a.cols || c.cols != a.cols || b.rows != c.rows) { return "".clone(); }
+        return a.packed.kernelQkv(tokens, a.cols, b.packed.operandForm(tokens), c.packed.operandForm(tokens));
+    }
+
+    /** {@link #qkvKernel}'s launch into `ya`, `yb` and `yc`; refuses where it is "". Queued on `s`. */
+    public static void runQkv(KernelStream s, Weight a, KernelBuffer<float32> ya, Weight b, KernelBuffer<float32> yb,
+            Weight c, KernelBuffer<float32> yc, KernelBuffer<int8> xq, int64 tokens) {
+        String j #= Weight.qkvKernel(a, b, c, tokens);
+        if (j.isEmpty()) { throw heap XpuLaunchException("Weight: no kernel runs these three as q, k and v at " + tokens + " tokens"); }
+        a.packed.runQkv(s, ya, yb, yc, a.bytes, b.bytes, c.bytes, xq, tokens, a.rows, b.rows, a.cols, c.packed.operandForm(tokens));
+    }
+
+    /** Whether the one q, k and v launch beat the three runs at this shape: the best of three alternating rounds of ten each, on scratch at first use. */
+    static boolean qkvFaster(Weight a, Weight b, Weight c) {
+        int64 key = ((a.rows * 65536L + b.rows) * 4096L + a.cols / 256L) * 4L + (int64) c.packed.operandForm(1L);
+        if (Weight.qkvKeys == null) {
+            Weight.qkvKeys #= heap int64[64];
+            Weight.qkvWins #= heap boolean[64];
+            Weight.qkvKnown = 0;
+        }
+        int32 i = 0;
+        while (i < Weight.qkvKnown) {
+            if (Weight.qkvKeys[(int64) i] == key) { return Weight.qkvWins[(int64) i]; }
+            i = i + 1;
+        }
+        int64 xn = a.cols / 256L * 320L;
+        int8[] zx #= heap int8[xn];
+        KernelBuffer<int8> xq = heap KernelBuffer<int8>((uint64) xn);
+        xq.upload(zx);
+        KernelBuffer<float32> ya = heap KernelBuffer<float32>((uint64) a.rows);
+        KernelBuffer<float32> yb = heap KernelBuffer<float32>((uint64) b.rows);
+        KernelBuffer<float32> yc = heap KernelBuffer<float32>((uint64) c.rows);
+        KernelStream s #= KernelStream.current();
+        Weight.runQkv(s, a, ya, b, yb, c, yc, xq, 1L);
+        a.packed.run(s, ya, a.bytes, xq, 1L, a.rows, a.cols);
+        b.packed.run(s, yb, b.bytes, xq, 1L, b.rows, b.cols);
+        c.packed.run(s, yc, c.bytes, xq, 1L, c.rows, c.cols);
+        s.sync();
+        int64 one = 0L;
+        int64 three = 0L;
+        int32 round = 0;
+        while (round < 3) {
+            int64 t0 = Clock.nanoTime();
+            int32 k = 0;
+            while (k < 10) { Weight.runQkv(s, a, ya, b, yb, c, yc, xq, 1L); k = k + 1; }
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            k = 0;
+            while (k < 10) {
+                a.packed.run(s, ya, a.bytes, xq, 1L, a.rows, a.cols);
+                b.packed.run(s, yb, b.bytes, xq, 1L, b.rows, b.cols);
+                c.packed.run(s, yc, c.bytes, xq, 1L, c.rows, c.cols);
+                k = k + 1;
+            }
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (round == 0 || t1 - t0 < one) { one = t1 - t0; }
+            if (round == 0 || t2 - t1 < three) { three = t2 - t1; }
+            round = round + 1;
+        }
+        boolean wins = one < three;
+        if (Weight.qkvKnown < 64) {
+            Weight.qkvKeys[(int64) Weight.qkvKnown] = key;
+            Weight.qkvWins[(int64) Weight.qkvKnown] = wins;
+            Weight.qkvKnown = Weight.qkvKnown + 1;
+        }
+        return wins;
+    }
+
+    /** {@link #qkvKernel} where it serves and its launch beats the three runs here, else "". */
+    static #String qkv(Weight a, Weight b, Weight c, int64 tokens) {
+        String j #= Weight.qkvKernel(a, b, c, tokens);
+        if (j.isEmpty() || !Weight.qkvFaster(a, b, c)) { return "".clone(); }
+        return #j;
+    }
+
+    /** The kernel that runs `a`, `b` and `c` (or the pair when `c` is null) against `tokens` in one launch: the q, k and v kernel where one serves and is faster, else all packed alike over the same inputs; "" where none does. */
     public static #String together(Weight a, Weight b, Weight c, int64 tokens) {
+        String j #= Weight.qkv(a, b, c, tokens);
+        if (!j.isEmpty()) { return #j; }
         if (a.packed == null || b.packed == null || a.cols != b.cols) { return "".clone(); }
         String k #= a.packed.kernel3(tokens);
         String kb #= b.packed.kernel3(tokens);
@@ -87,6 +174,11 @@ public final class Weight {
             Weight c, KernelBuffer<float32> yc, KernelBuffer<int8> xq, int64 tokens) {
         if (c == null) {
             a.packed.run3(s, ya, yb, yb, a.bytes, b.bytes, null, xq, tokens, a.rows, b.rows, 0L, a.cols);
+            return;
+        }
+        String j #= Weight.qkv(a, b, c, tokens);
+        if (!j.isEmpty()) {
+            a.packed.runQkv(s, ya, yb, yc, a.bytes, b.bytes, c.bytes, xq, tokens, a.rows, b.rows, a.cols, c.packed.operandForm(tokens));
             return;
         }
         a.packed.run3(s, ya, yb, yc, a.bytes, b.bytes, c.bytes, xq, tokens, a.rows, b.rows, c.rows, a.cols);

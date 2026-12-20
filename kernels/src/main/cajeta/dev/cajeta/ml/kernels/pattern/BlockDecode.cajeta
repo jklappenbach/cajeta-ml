@@ -7,6 +7,7 @@ import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import dev.cajeta.ml.kernels.gemm.BlockGemvWave;
 import dev.cajeta.ml.kernels.gemm.Q6SplitGemv;
+import dev.cajeta.ml.kernels.gemm.QkvWave;
 
 /** llm's decode mat-vec members for K format `P` (rows a wave 1, 2 or 4, with or without the next block's loads issued early, 1, 2 or 4 waves a workgroup), one chosen by timing at first use of a shape. */
 public final class BlockDecode<P> implements QuantGemv {
@@ -23,6 +24,9 @@ public final class BlockDecode<P> implements QuantGemv {
     boolean lastCols;
     KernelBuffer<float32> scratch;
     int64 scratchCap;
+    int64[] qkvKeys;
+    int32[] qkvWaves;
+    int32 qkvKnown;
 
     public BlockDecode() {
         this.m1 #= heap BlockGemvWave<P, 1, 0>();
@@ -38,6 +42,9 @@ public final class BlockDecode<P> implements QuantGemv {
         this.lastCols = false;
         this.scratch #= heap KernelBuffer<float32>((uint64) 16L);
         this.scratchCap = 16L;
+        this.qkvKeys #= heap int64[64];
+        this.qkvWaves #= heap int32[64];
+        this.qkvKnown = 0;
     }
 
     public boolean usable() { return Device.kernelUsable(this.m1.kernel()); }
@@ -123,6 +130,53 @@ public final class BlockDecode<P> implements QuantGemv {
         this.last = m;
         this.lastCols = tokens > 1L;
         this.launch(m, s, y, w, xp, tokens, rows, cols, accum);
+    }
+
+    public int32 form() {
+        if (!this.usable()) { return 0; }
+        if (BlockDecode.sixSplit()) { return 2; }
+        if (P.splitRows() == 0 && P.blockBytes() == 144) { return 1; }
+        return 0;
+    }
+
+    public #String kernelQkv(int64 cols, int32 formB, int32 formC) {
+        if (this.form() != 1 || formB != 1 || (formC != 1 && formC != 2) || cols / 256L < 8L) { return "".clone(); }
+        if (!Device.kernelUsable("qkvWave")) { return "".clone(); }
+        return "qkvWave".clone();
+    }
+
+    /** {@link #kernelQkv}'s launch at 1, 2 or 4 waves a workgroup, timed three times each at first use of a shape. */
+    public void runQkv(KernelStream s, KernelBuffer<float32> yA, KernelBuffer<float32> yB, KernelBuffer<float32> yC, KernelBuffer<int8> wA,
+            KernelBuffer<int8> wB, KernelBuffer<int8> wC, KernelBuffer<int8> xp, int64 rowsA, int64 rowsKv, int64 cols, int32 formC) {
+        int64 wv = (int64) Device.waveSize();
+        int64 key = ((rowsA * 65536L + rowsKv) * 4096L + cols / 256L) * 4L + (int64) formC;
+        int32 pick = 0;
+        int32 i = 0;
+        while (i < this.qkvKnown) {
+            if (this.qkvKeys[(int64) i] == key) { pick = this.qkvWaves[(int64) i]; }
+            i = i + 1;
+        }
+        if (pick == 0) {
+            int64 bestNs = 0L;
+            int32 w = 1;
+            while (w <= 4) {
+                QkvWave.runOn(s, yA, yB, yC, wA, wB, wC, xp, rowsA, rowsKv, cols, formC == 2, (int64) w, wv);
+                s.sync();
+                int64 t0 = Clock.nanoTime();
+                int32 k = 0;
+                while (k < 3) { QkvWave.runOn(s, yA, yB, yC, wA, wB, wC, xp, rowsA, rowsKv, cols, formC == 2, (int64) w, wv); k = k + 1; }
+                s.sync();
+                int64 ns = Clock.nanoTime() - t0;
+                if (bestNs == 0L || ns < bestNs) { pick = w; bestNs = ns; }
+                w = w * 2;
+            }
+            if (this.qkvKnown < 64) {
+                this.qkvKeys[(int64) this.qkvKnown] = key;
+                this.qkvWaves[(int64) this.qkvKnown] = pick;
+                this.qkvKnown = this.qkvKnown + 1;
+            }
+        }
+        QkvWave.runOn(s, yA, yB, yC, wA, wB, wC, xp, rowsA, rowsKv, cols, formC == 2, (int64) pick, wv);
     }
 
     public #String kernel() {

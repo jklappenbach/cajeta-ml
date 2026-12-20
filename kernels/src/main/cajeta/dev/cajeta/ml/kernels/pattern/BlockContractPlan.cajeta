@@ -83,6 +83,24 @@ public final class BlockContractPlan implements ContractPlan<int8, int8> {
         this.drv.run3(s, yA, yB, yC, wA, wB, wC, x, rowsA, rowsB, rowsC, cols);
     }
 
+    public int32 operandForm(int64 tokens) {
+        if (tokens != 1L || !this.decodeFor(tokens)) { return 0; }
+        return this.dec.form();
+    }
+
+    public #String kernelQkv(int64 tokens, int64 cols, int32 formB, int32 formC) {
+        if (this.operandForm(tokens) == 0) { return "".clone(); }
+        return this.dec.kernelQkv(cols, formB, formC);
+    }
+
+    public void runQkv(KernelStream s, KernelBuffer<float32> yA, KernelBuffer<float32> yB, KernelBuffer<float32> yC,
+            KernelBuffer<int8> wA, KernelBuffer<int8> wB, KernelBuffer<int8> wC, KernelBuffer<int8> x, int64 tokens,
+            int64 rowsA, int64 rowsKv, int64 cols, int32 formC) {
+        String k #= this.kernelQkv(tokens, cols, 1, formC);
+        if (k.isEmpty()) { throw heap XpuLaunchException("Contract: q, k and v in one launch take one token on the decode mat-vec, not " + tokens); }
+        this.dec.runQkv(s, yA, yB, yC, wA, wB, wC, x, rowsA, rowsKv, cols, formC);
+    }
+
     public boolean adds(int64 tokens) { return this.decodeFor(tokens) || this.drv.tokensFor(tokens) == tokens; }
 
     public void runAdd(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> x, int64 tokens, int64 rows, int64 cols) {

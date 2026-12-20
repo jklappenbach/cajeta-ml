@@ -15,6 +15,16 @@ public interface QuantGemv {
     /** `y[t * rows + r]` set, or added to with `accum`, for `tokens` rows of `xp` against `w`; queued on `s`. */
     void run(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp, int64 tokens, int64 rows, int64 cols, boolean accum);
 
+    /** This weight's form in a one-token q, k and v launch: 0 none, 1 Q4_K, 2 Q6_K on the split layout. */
+    int32 form();
+
+    /** The kernel that runs this weight as q with k and v of forms `formB` and `formC` against one token of `cols`, "" where none does. */
+    #String kernelQkv(int64 cols, int32 formB, int32 formC);
+
+    /** The launch {@link #kernelQkv} names, `rowsKv` rows each for `wB` and `wC`, `formC` the third's form. Queued on `s`. */
+    void runQkv(KernelStream s, KernelBuffer<float32> yA, KernelBuffer<float32> yB, KernelBuffer<float32> yC, KernelBuffer<int8> wA,
+            KernelBuffer<int8> wB, KernelBuffer<int8> wC, KernelBuffer<int8> xp, int64 rowsA, int64 rowsKv, int64 cols, int32 formC);
+
     /** The kernel the last run took. */
     #String kernel();
 }
