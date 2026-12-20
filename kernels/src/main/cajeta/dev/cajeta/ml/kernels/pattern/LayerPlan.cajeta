@@ -68,6 +68,7 @@ public final class LayerPlan {
     KernelBuffer<int32> eidx;
     KernelBuffer<int32> etab;
     KernelBuffer<int8> xqm;
+    KernelBuffer<int32> ectr;
 
     /** Refuses `Exact`, a layer with experts and sub-norms, and a layer with no rotation. */
     public LayerPlan(Decoder d, int32 order) {
@@ -256,6 +257,9 @@ public final class LayerPlan {
             this.ge #= heap KernelBuffer<float32>((uint64) (er * ew));
             this.ue #= heap KernelBuffer<float32>((uint64) (er * ew));
             this.xqm #= heap KernelBuffer<int8>((uint64) ((int64) this.eused * ((ew + 255L) / 256L) * 320L));
+            int32[] zc #= heap int32[4];
+            this.ectr #= heap KernelBuffer<int32>((uint64) 4L);
+            this.ectr.upload(zc);
             this.sb #= heap KernelBuffer<float32>((uint64) (tp * (int64) this.hidden));
         }
         this.cap = tp;
@@ -426,6 +430,12 @@ public final class LayerPlan {
         this.note("route", "moeRoute", false);
     }
 
+    /** Whether one row's ffn norm, pack, router and top k run as one launch: a float16 router of at most 128 experts under softmax gating over a hidden width of at most 2048 in whole blocks. */
+    boolean fusedRoute(Layer l) {
+        return l.router.halves != null && this.ecount <= 128 && this.egating == Experts.SOFTMAX && this.hidden <= 2048
+            && this.hidden % 256 == 0 && Device.kernelUsable("normRouteHalf");
+    }
+
     /** Whether one row of `l` takes llm's id kernels: banks of Q4_K gate and up and Q4_K or Q6_K down on the device's decode route, widths of whole q8_K blocks. */
     boolean viaId(Layer l, int64 rows) {
         if (rows != 1L || l.gateBank == null || l.upBank == null || l.downBank == null) { return false; }
@@ -475,6 +485,13 @@ public final class LayerPlan {
         int64 w = (int64) this.ewidth;
         int64 slots = rows * k;
         boolean byId = this.viaId(l, rows);
+        if (byId && this.fusedRoute(l)) {
+            MoeId.normRouteHalfOn(s, this.xn, this.xq, x, l.ffnNorm, h, this.eps, this.form, this.eidx, this.ewt, this.lg,
+                l.router.halves, this.ectr, (int64) this.ecount, k, this.enorm, this.escale);
+            this.note("ffn_norm+router", "normRouteHalf", false);
+            this.expertsById(s, l, x);
+            return;
+        }
         Weight packer = null;
         if (byId) { packer = l.gateBank; }
         this.normFor(s, "ffn_norm", x, l.ffnNorm, rows, h, l.router, l.sharedGate, packer);

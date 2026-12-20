@@ -104,7 +104,7 @@ public final class Weight {
         a.packed.runQkv(s, ya, yb, yc, a.bytes, b.bytes, c.bytes, xq, tokens, a.rows, b.rows, a.cols, c.packed.operandForm(tokens));
     }
 
-    /** Whether the one q, k and v launch beat the three runs at this shape, each timed from a cold cache, best of three alternating rounds, at first use. */
+    /** Whether the one q, k and v launch is within 5 percent of the three runs at this shape (synced timing does not see the gaps between dependent launches), each timed from a cold cache, best of three alternating rounds, at first use. */
     static boolean qkvFaster(Weight a, Weight b, Weight c) {
         int64 key = ((a.rows * 65536L + b.rows) * 4096L + a.cols / 256L) * 4L + (int64) c.packed.operandForm(1L);
         if (Weight.qkvKeys == null) {
@@ -152,7 +152,7 @@ public final class Weight {
             if (round == 0 || t3 - t2 < three) { three = t3 - t2; }
             round = round + 1;
         }
-        boolean wins = one < three;
+        boolean wins = one * 20L <= three * 21L;
         if (Weight.qkvKnown < 64) {
             Weight.qkvKeys[(int64) Weight.qkvKnown] = key;
             Weight.qkvWins[(int64) Weight.qkvKnown] = wins;
