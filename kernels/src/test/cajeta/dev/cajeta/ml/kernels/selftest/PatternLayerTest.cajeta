@@ -794,4 +794,60 @@ public class PatternLayerTest {
             pass = pass + 1;
         }
     }
+
+    /** kernel-patterns plan 9h.2.2: one decode row with expert banks runs llm's id kernels, the experts read from the device: Q4_K and Q6_K down, with a shared expert, and with post norms; each equals the host. */
+    @Test
+    public void oneDecodeRowWithBanksRunsTheIdKernels() {
+        if (!Device.kernelAvailable("idGateUpGlu")) {
+            DeviceSkip.cannot("llm's id kernels for the experts are the GPU's (kernel-patterns 9h.2.2)");
+            return;
+        }
+        int64[] m #= ValueCheck.mark();
+        float32[] inv #= PatternLayerTest.inverse(10000.0);
+        KernelBuffer<float32> ib #= LayerFixture.on(inv);
+        Rotary rot #= Rotary.of(ib);
+        int32[] tab #= PatternAttentionTest.pageTable(2);
+        At decode #= At.from(2, 250, 1);
+        Experts mix #= Experts.of(8, 2, 256);
+        mix.normTopk();
+        Decoder dm #= PatternLayerTest.withExperts(2, rot, mix);
+        LayerPlan pm #= Patterns.decoderLayer<Free>(dm);
+        LayerFixture f4 #= heap LayerFixture(2);
+        f4.blocks<Free>();
+        f4.experts<Free>(mix);
+        f4.banks<Free>();
+        f4.freeHost = 7;
+        PatternLayerTest.check(dm, pm, f4, decode, tab, inv, 0.005);
+        String s4 #= pm.steps();
+        Assert.isTrue(s4.contains("\nexperts\tidGateUpGlu+idDownCombine\n") && !s4.contains("\nexpert "));
+        LayerFixture f6 #= heap LayerFixture(2);
+        f6.blocks<Free>();
+        f6.expertsSix<Free>(mix);
+        f6.banks<Free>();
+        f6.freeHost = 7;
+        PatternLayerTest.check(dm, pm, f6, decode, tab, inv, 0.005);
+        String s6 #= pm.steps();
+        Assert.isTrue(s6.contains("\nexperts\tidGateUpGlu+idDownCombine6\n"));
+        Experts qw #= Experts.of(6, 3, 256);
+        qw.shared(256);
+        Decoder dq #= PatternLayerTest.withExperts(2, rot, qw);
+        LayerPlan pq #= Patterns.decoderLayer<Free>(dq);
+        LayerFixture fq #= heap LayerFixture(2);
+        fq.blocks<Free>();
+        fq.experts<Free>(qw);
+        fq.banks<Free>();
+        fq.freeHost = 7;
+        PatternLayerTest.check(dq, pq, fq, decode, tab, inv, 0.005);
+        Decoder dn #= PatternLayerTest.withExperts(2, rot, mix);
+        dn.fourNorm();
+        LayerPlan pn #= Patterns.decoderLayer<Free>(dn);
+        LayerFixture fn #= heap LayerFixture(2);
+        fn.blocks<Free>();
+        fn.experts<Free>(mix);
+        fn.banks<Free>();
+        fn.freeHost = 7;
+        PatternLayerTest.check(dn, pn, fn, decode, tab, inv, 0.005);
+        Assert.isTrue(f4.routeMargin >= 0.001 && f6.routeMargin >= 0.001 && fq.routeMargin >= 0.001 && fn.routeMargin >= 0.001);
+        ValueCheck.credit(m);
+    }
 }

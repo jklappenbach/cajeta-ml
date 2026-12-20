@@ -6,6 +6,7 @@ import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.XpuLaunchException;
 import dev.cajeta.ml.kernels.gemm.FusedPack;
+import dev.cajeta.ml.kernels.gemm.MoeId;
 import dev.cajeta.ml.kernels.gemm.PackQ8K;
 import dev.cajeta.ml.kernels.pattern.piece.GeluGate;
 import dev.cajeta.ml.kernels.pattern.piece.Plus;
@@ -66,6 +67,7 @@ public final class LayerPlan {
     KernelBuffer<float32> sb;
     KernelBuffer<int32> eidx;
     KernelBuffer<int32> etab;
+    KernelBuffer<int8> xqm;
 
     /** Refuses `Exact`, a layer with experts and sub-norms, and a layer with no rotation. */
     public LayerPlan(Decoder d, int32 order) {
@@ -170,6 +172,12 @@ public final class LayerPlan {
             LayerPlan.shape("expert " + e + " down", l.downs[(int64) e], h, w);
             e = e + 1;
         }
+        if (l.gateBank != null || l.upBank != null || l.downBank != null) {
+            int64 c = (int64) this.ecount;
+            LayerPlan.shape("gate bank", l.gateBank, c * w, h);
+            LayerPlan.shape("up bank", l.upBank, c * w, h);
+            LayerPlan.shape("down bank", l.downBank, c * h, w);
+        }
         if (this.eshared > 0) {
             LayerPlan.shape("shared gate", l.sharedGate, (int64) this.eshared, h);
             LayerPlan.shape("shared up", l.sharedUp, (int64) this.eshared, h);
@@ -243,8 +251,11 @@ public final class LayerPlan {
             this.etab #= heap KernelBuffer<int32>((uint64) (2L * slots));
             this.ybig #= heap KernelBuffer<float32>((uint64) (slots * (int64) this.hidden));
             this.xe #= heap KernelBuffer<float32>((uint64) (tp * (int64) this.hidden));
-            this.ge #= heap KernelBuffer<float32>((uint64) (tp * ew));
-            this.ue #= heap KernelBuffer<float32>((uint64) (tp * ew));
+            int64 er = tp;
+            if ((int64) this.eused > er) { er = (int64) this.eused; }
+            this.ge #= heap KernelBuffer<float32>((uint64) (er * ew));
+            this.ue #= heap KernelBuffer<float32>((uint64) (er * ew));
+            this.xqm #= heap KernelBuffer<int8>((uint64) ((int64) this.eused * ((ew + 255L) / 256L) * 320L));
             this.sb #= heap KernelBuffer<float32>((uint64) (tp * (int64) this.hidden));
         }
         this.cap = tp;
@@ -400,15 +411,66 @@ public final class LayerPlan {
         d.run(s, out, this.ge, this.xq, n);
     }
 
+    /** Whether one row of `l` takes llm's id kernels: banks of Q4_K gate and up and Q4_K or Q6_K down on the device's decode route, widths of whole q8_K blocks. */
+    boolean viaId(Layer l, int64 rows) {
+        if (rows != 1L || l.gateBank == null || l.upBank == null || l.downBank == null) { return false; }
+        if (!Device.kernelUsable("idGateUpGlu") || this.ewidth % 256 != 0 || this.hidden % 256 != 0) { return false; }
+        int32 df = l.downBank.packed == null ? 0 : l.downBank.packed.operandForm(1L);
+        return l.gateBank.packs() && l.upBank.packs() && l.gateBank.packed.operandForm(1L) == 1 && l.upBank.packed.operandForm(1L) == 1
+            && (df == 1 || df == 2);
+    }
+
+    /** One row's experts through llm's id kernels, the experts read from the device: gate, up and the GLU in one launch, the q8_K pack, the shared expert, and the down projection with the weighted sum added onto the residual or the post-norm's input. */
+    void expertsById(KernelStream s, Layer l, KernelBuffer<float32> x) {
+        int64 h = (int64) this.hidden;
+        int64 k = (int64) this.eused;
+        int64 w = (int64) this.ewidth;
+        boolean six = l.downBank.packed.operandForm(1L) == 2;
+        MoeId.gateUpGluOn(s, this.ge, l.gateBank.bytes, l.upBank.bytes, this.xq, this.eidx, k, w, h, this.glu == Glu.GELU_TANH);
+        PackQ8K.rows(this.xqm, this.ge, k, w);
+        String dk = "idDownCombine";
+        if (six) { dk = "idDownCombine6"; }
+        this.note("experts", "idGateUpGlu+" + dk, false);
+        if (this.eshared > 0) {
+            this.glu3(s, l.sharedGate, l.sharedUp, l.sharedDown, this.xn, this.sb, 1L, (int64) this.eshared);
+            this.note("shared", l.sharedGate.kernel(), l.sharedGate.definition());
+        }
+        if (!this.four && this.eshared == 0) {
+            MoeId.downCombineOn(s, x, l.downBank.bytes, this.xqm, this.eidx, this.ewt, k, h, w, six);
+            return;
+        }
+        KernelBuffer<float32> into = this.sb;
+        if (this.eshared == 0) {
+            Moe.combineOn(s, this.ob, this.ybig, this.ewt, 1L, 0L, h);
+            into = this.ob;
+        }
+        MoeId.downCombineOn(s, into, l.downBank.bytes, this.xqm, this.eidx, this.ewt, k, h, w, six);
+        if (this.four) {
+            this.norm.run(s, into, into, l.postFfnNorm, 1L, h, this.eps);
+            this.note("post_ffn_norm", this.norm.kernel(), false);
+        }
+        this.add.run(s, x, x, into, h, 0.0f);
+        this.note("residual", this.add.kernel(), true);
+    }
+
     /** The feed-forward as a mixture of experts: the router, the top experts' rows read back to the host, each chosen expert once over its rows, the weighted sum, the shared expert, the residual. */
     void experts(KernelStream s, Layer l, KernelBuffer<float32> x, int64 rows) {
         int64 h = (int64) this.hidden;
         int64 k = (int64) this.eused;
         int64 w = (int64) this.ewidth;
         int64 slots = rows * k;
-        this.normFor(s, "ffn_norm", x, l.ffnNorm, rows, h, l.router, l.sharedGate, null);
+        boolean byId = this.viaId(l, rows);
+        Weight packer = null;
+        if (byId) { packer = l.gateBank; }
+        this.normFor(s, "ffn_norm", x, l.ffnNorm, rows, h, l.router, l.sharedGate, packer);
         l.router.run(s, this.lg, this.xn, this.xq, rows);
         this.note("router", l.router.kernel(), l.router.definition());
+        if (byId) {
+            Moe.routeOn(s, this.eidx, this.ewt, this.lg, rows, (int64) this.ecount, k, this.egating, this.enorm, this.escale);
+            this.note("route", "moeRoute", false);
+            this.expertsById(s, l, x);
+            return;
+        }
         if (this.eshared > 0) {
             this.glu3(s, l.sharedGate, l.sharedUp, l.sharedDown, this.xn, this.sb, rows, (int64) this.eshared);
             this.note("shared", l.sharedGate.kernel(), l.sharedGate.definition());

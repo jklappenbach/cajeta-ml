@@ -98,8 +98,12 @@ public class LayerFixture {
     Weight sg;
     Weight su;
     Weight sd;
+    Weight bg;
+    Weight bu;
+    Weight bd;
     public float64 routeMargin;
     public boolean[] chosenExperts;
+    boolean downSix;
 
     /** Q4_K bytes for `rows` by `cols` with small scales, and the matrix they decode to in `into`. */
     static #int8[] q4k(int64 rows, int64 cols, int64 seed, float64[] into) {
@@ -255,8 +259,26 @@ public class LayerFixture {
     }
 
     /** After {@link #blocks}: a float16 router over `e`'s experts, each a Q4_K GLU of its width loaded for order `O`, with `e`'s router settings, and its shared expert when set. */
-    public final void experts<O>(Experts e) {
+    public final void experts<O>(Experts e) { this.expertsOf<O>(e, false); }
+
+    /** {@link #experts} with each expert's down projection as Q6_K. */
+    public final void expertsSix<O>(Experts e) { this.expertsOf<O>(e, true); }
+
+    /** After {@link #experts}: the experts also as stacked banks, as a model file holds them, for the one-row id route. */
+    public final void banks<O>() {
         int64 h = LayerFixture.H;
+        int64 w = this.ewidth;
+        this.bg #= Weight.blocks<Q4kBlock, O>(this.feg, 0L, this.ecount * w, h);
+        this.bu #= Weight.blocks<Q4kBlock, O>(this.feu, 0L, this.ecount * w, h);
+        if (this.downSix) { this.bd #= Weight.blocks<Q6kBlock, O>(this.fed, 0L, this.ecount * h, w); }
+        else { this.bd #= Weight.blocks<Q4kBlock, O>(this.fed, 0L, this.ecount * h, w); }
+        this.layer.banks(this.bg, this.bu, this.bd);
+    }
+
+    /** The experts of `e`, down as Q6_K when `six`. */
+    final void expertsOf<O>(Experts e, boolean six) {
+        int64 h = LayerFixture.H;
+        this.downSix = six;
         this.ecount = (int64) e.count;
         this.eused = (int64) e.used;
         this.ewidth = (int64) e.width;
@@ -274,7 +296,8 @@ public class LayerFixture {
         this.wed #= heap float64[this.ecount * h * w];
         this.feg #= LayerFixture.q4k(this.ecount * w, h, 1101L, this.weg);
         this.feu #= LayerFixture.q4k(this.ecount * w, h, 1202L, this.weu);
-        this.fed #= LayerFixture.q4k(this.ecount * h, w, 1303L, this.wed);
+        if (six) { this.fed #= LayerFixture.q6k(this.ecount * h, w, 1303L, this.wed); }
+        else { this.fed #= LayerFixture.q4k(this.ecount * h, w, 1303L, this.wed); }
         this.eg #= heap Weight[this.ecount];
         this.eu #= heap Weight[this.ecount];
         this.ed #= heap Weight[this.ecount];
@@ -282,7 +305,8 @@ public class LayerFixture {
         while (x < this.ecount) {
             this.eg[x] #= Weight.blocks<Q4kBlock, O>(this.feg, x * w * (h / 256L) * 144L, w, h);
             this.eu[x] #= Weight.blocks<Q4kBlock, O>(this.feu, x * w * (h / 256L) * 144L, w, h);
-            this.ed[x] #= Weight.blocks<Q4kBlock, O>(this.fed, x * h * (w / 256L) * 144L, h, w);
+            if (six) { this.ed[x] #= Weight.blocks<Q6kBlock, O>(this.fed, x * h * (w / 256L) * 210L, h, w); }
+            else { this.ed[x] #= Weight.blocks<Q4kBlock, O>(this.fed, x * h * (w / 256L) * 144L, h, w); }
             x = x + 1L;
         }
         this.layer.moe(this.router, this.eg, this.eu, this.ed);
