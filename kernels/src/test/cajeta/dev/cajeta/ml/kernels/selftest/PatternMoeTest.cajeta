@@ -139,6 +139,12 @@ public class PatternMoeTest {
 
     /** `rows` normalized rows of `hidden` against a float16 router of `count` experts through the fused router, against the host's logits and {@link #route}; the host's top-k margins must clear float32 rounding. */
     static void routeHalfCase(int64 rows, int64 count, int64 hidden, int64 k, int32 gating, boolean norm, float32 scale) {
+        PatternMoeTest.routeHalfForm(rows, count, hidden, k, gating, norm, scale, false);
+        PatternMoeTest.routeHalfForm(rows, count, hidden, k, gating, norm, scale, true);
+    }
+
+    /** {@link #routeHalfCase} through the device's forms, or the workgroup forms when `group`. */
+    static void routeHalfForm(int64 rows, int64 count, int64 hidden, int64 k, int32 gating, boolean norm, float32 scale, boolean group) {
         float32[] xh #= PatternPrepTest.rows(rows * hidden, 91L + count, 1.0f);
         float16[] wh #= heap float16[count * hidden];
         int64 i = 0L;
@@ -151,7 +157,8 @@ public class PatternMoeTest {
         xb.upload(xh);
         wb.upload(wh);
         KernelStream s #= KernelStream.current();
-        Moe.routeHalfOn(s, idx, wt, lgb, xb, wb, rows, count, hidden, k, gating, norm, scale);
+        if (group) { Moe.routeHalfGroupOn(s, idx, wt, lgb, xb, wb, rows, count, hidden, k, gating, norm, scale); }
+        else { Moe.routeHalfOn(s, idx, wt, lgb, xb, wb, rows, count, hidden, k, gating, norm, scale); }
         s.sync();
         int32[] gi #= heap int32[rows * k];
         float32[] gw #= heap float32[rows * k];
