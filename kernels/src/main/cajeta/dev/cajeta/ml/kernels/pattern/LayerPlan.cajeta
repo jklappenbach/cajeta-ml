@@ -69,6 +69,12 @@ public final class LayerPlan {
     KernelBuffer<int32> etab;
     KernelBuffer<int8> xqm;
     KernelBuffer<int32> ectr;
+    KernelBuffer<int8> xqe;
+    KernelBuffer<float32> yg;
+    KernelBuffer<int32> mapE;
+    KernelBuffer<int32> mapT0;
+    KernelBuffer<int32> mapM1;
+    KernelBuffer<int32> mapMeta;
 
     /** Refuses `Exact`, a layer with experts and sub-norms, and a layer with no rotation. */
     public LayerPlan(Decoder d, int32 order) {
@@ -251,8 +257,19 @@ public final class LayerPlan {
             this.eidx #= heap KernelBuffer<int32>((uint64) slots);
             this.etab #= heap KernelBuffer<int32>((uint64) (2L * slots));
             this.ybig #= heap KernelBuffer<float32>((uint64) (slots * (int64) this.hidden));
-            this.xe #= heap KernelBuffer<float32>((uint64) (tp * (int64) this.hidden));
-            int64 er = tp;
+            int64 gr = slots + 64L;
+            if (tp > gr) { gr = tp; }
+            int64 wide = ew;
+            if ((int64) this.hidden > wide) { wide = (int64) this.hidden; }
+            this.xe #= heap KernelBuffer<float32>((uint64) (gr * (int64) this.hidden));
+            this.yg #= heap KernelBuffer<float32>((uint64) (gr * (int64) this.hidden));
+            this.xqe #= heap KernelBuffer<int8>((uint64) (gr * ((wide + 255L) / 256L) * 320L));
+            int64 chunks = slots / 64L + (int64) this.ecount + 1L;
+            this.mapE #= heap KernelBuffer<int32>((uint64) chunks);
+            this.mapT0 #= heap KernelBuffer<int32>((uint64) chunks);
+            this.mapM1 #= heap KernelBuffer<int32>((uint64) chunks);
+            this.mapMeta #= heap KernelBuffer<int32>((uint64) 4L);
+            int64 er = gr;
             if ((int64) this.eused > er) { er = (int64) this.eused; }
             this.ge #= heap KernelBuffer<float32>((uint64) (er * ew));
             this.ue #= heap KernelBuffer<float32>((uint64) (er * ew));
@@ -430,6 +447,65 @@ public final class LayerPlan {
         this.note("route", "moeRoute", false);
     }
 
+    /** Whether the rows' experts run as grouped tiles: banks whose formats all have the grouped-expert kernel here, widths of whole q8_K blocks. */
+    boolean viaTiles(Layer l) {
+        if (l.gateBank == null || l.upBank == null || l.downBank == null) { return false; }
+        if (!l.gateBank.packs() || !l.upBank.packs() || !l.downBank.packs()) { return false; }
+        if (this.ewidth % 256 != 0 || this.hidden % 256 != 0) { return false; }
+        String a #= l.gateBank.packed.idKernel();
+        String b #= l.upBank.packed.idKernel();
+        String c #= l.downBank.packed.idKernel();
+        return !a.isEmpty() && !b.isEmpty() && !c.isEmpty();
+    }
+
+    /** The `slots` routed rows, grouped by expert in the plan's table (`counts` and `starts` an expert), through one gather, one pack, gate and up and down each as one grouped launch over a 64-row chunk map, and one scatter back to their slots. */
+    void expertsByTiles(KernelStream s, Layer l, int64 slots, int64[] counts, int64[] starts) {
+        int64 h = (int64) this.hidden;
+        int64 w = (int64) this.ewidth;
+        int64 chunks = slots / 64L + (int64) this.ecount + 1L;
+        int32[] me #= heap int32[chunks];
+        int32[] mt #= heap int32[chunks];
+        int32[] mx #= heap int32[chunks];
+        int64 n = 0L;
+        int32 e = 0;
+        while (e < this.ecount) {
+            int64 q = 0L;
+            while (q * 64L < counts[(int64) e]) {
+                me[n] = e;
+                mt[n] = (int32) (starts[(int64) e] + q * 64L);
+                mx[n] = (int32) (starts[(int64) e] + counts[(int64) e]);
+                n = n + 1L;
+                q = q + 1L;
+            }
+            e = e + 1;
+        }
+        int32[] meta #= heap int32[4];
+        meta[0] = (int32) n;
+        this.mapE.upload(me, n);
+        this.mapT0.upload(mt, n);
+        this.mapM1.upload(mx, n);
+        this.mapMeta.upload(meta);
+        KernelBuffer<int32> rt #= this.etab.slice((uint64) 0L, (uint64) slots);
+        KernelBuffer<int32> st #= this.etab.slice((uint64) slots, (uint64) slots);
+        this.rowsIn.bind(Paged.of(rt, (uint32) h));
+        this.rowsIn.run(s, this.xe, this.xn, slots * h);
+        PackQ8K.rows(this.xqe, this.xe, slots, h);
+        l.gateBank.packed.runId(s, this.ge, l.gateBank.bytes, this.xqe, this.mapE, this.mapT0, this.mapM1, this.mapMeta, n, w, h, w);
+        l.upBank.packed.runId(s, this.ue, l.upBank.bytes, this.xqe, this.mapE, this.mapT0, this.mapM1, this.mapMeta, n, w, h, w);
+        if (this.fuseGlu) {
+            FusedPack.gluPackOn(s, this.ge, this.xqe, this.ge, this.ue, slots * w, this.glu == Glu.GELU_TANH);
+        } else {
+            if (this.glu == Glu.SILU) { this.silu.run(s, this.ge, this.ge, this.ue, slots * w, 0.0f); }
+            else { this.gelu.run(s, this.ge, this.ge, this.ue, slots * w, 0.0f); }
+            PackQ8K.rows(this.xqe, this.ge, slots, w);
+        }
+        l.downBank.packed.runId(s, this.yg, l.downBank.bytes, this.xqe, this.mapE, this.mapT0, this.mapM1, this.mapMeta, n, h, w, h);
+        this.rowsOut.bind(Paged.of(st, (uint32) h));
+        this.rowsOut.run(s, this.ybig, this.yg, slots * h);
+        String gk #= l.gateBank.packed.idKernel();
+        this.note("experts", gk, false);
+    }
+
     /** Whether one row's ffn norm, pack, router and top k run as one launch: a float16 router of at most 128 experts under softmax gating over a hidden width of at most 2048 in whole blocks. */
     boolean fusedRoute(Layer l) {
         return l.router.halves != null && this.ecount <= 128 && this.egating == Experts.SOFTMAX && this.hidden <= 2048
@@ -526,6 +602,9 @@ public final class LayerPlan {
             i = i + 1L;
         }
         this.etab.upload(tab, 2L * slots);
+        if (this.viaTiles(l)) {
+            this.expertsByTiles(s, l, slots, counts, starts);
+        } else {
         e = 0;
         while (e < this.ecount) {
             int64 n = counts[(int64) e];
@@ -542,6 +621,7 @@ public final class LayerPlan {
                 this.note("expert " + e, g.kernel(), g.definition());
             }
             e = e + 1;
+        }
         }
         Moe.combineOn(s, this.ob, this.ybig, this.ewt, rows, k, h);
         this.note("combine", "moeCombine", false);

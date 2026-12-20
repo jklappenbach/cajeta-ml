@@ -5,6 +5,7 @@ import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.ShapeFilter;
+import cajeta.xpu.XpuLaunchException;
 import dev.cajeta.ml.kernels.tune.TileChoiceListener;
 import dev.cajeta.ml.kernels.tune.TileFamily;
 
@@ -143,6 +144,15 @@ public final class Block32Gemm<P> implements QuantGemm {
         if (this.byRows()) { return; }
         int32 idx = this.chooseFor(s, w, xp, this.tokensFor(tokens), outDim, cols);
         if (idx < 0) { return; }
+    }
+
+    public #String idKernel() { return "".clone(); }
+
+    /** Not offered for the 32-value formats: refuses. */
+    public void runId(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp, KernelBuffer<int32> mapE,
+            KernelBuffer<int32> mapT0, KernelBuffer<int32> mapM1, KernelBuffer<int32> meta, int64 nChunks, int64 outDim, int64 cols,
+            int64 rowsPerExpert) {
+        throw heap XpuLaunchException("Block32Gemm: no grouped-expert kernel");
     }
 
     public #String kernel3() {

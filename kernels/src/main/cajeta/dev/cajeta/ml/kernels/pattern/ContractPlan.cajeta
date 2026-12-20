@@ -36,6 +36,14 @@ public interface ContractPlan<A, B> extends Plan {
     /** Reads enough through this form against `x` (`cols` wide) that the next run finds its operand in memory, not in the caches; nothing where the form has no such read. Queued on `s`. */
     void evict(KernelStream s, KernelBuffer<B> x, int64 cols);
 
+    /** The grouped-expert kernel {@link #runId} launches here, "" where none serves. */
+    #String idKernel();
+
+    /** `y[row * outDim + r]` for the gathered q8_K rows of each entry of a 64-row chunk map against that expert's `outDim` rows, experts `rowsPerExpert` rows apart in `w`; only where {@link #idKernel} is not "". Queued on `s`. */
+    void runId(KernelStream s, KernelBuffer<float32> y, KernelBuffer<A> w, KernelBuffer<B> xp, KernelBuffer<int32> mapE,
+            KernelBuffer<int32> mapT0, KernelBuffer<int32> mapM1, KernelBuffer<int32> meta, int64 nChunks, int64 outDim, int64 cols,
+            int64 rowsPerExpert);
+
     /** Whether {@link #runAdd} serves `tokens`: the form writes exactly `tokens` rows of `y` and can add into them. */
     boolean adds(int64 tokens);
 

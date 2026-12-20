@@ -37,6 +37,14 @@ public interface QuantGemm {
     /** Makes {@link #run}'s choice for `tokens` by `outDim` by `cols` ahead of it, writing no output. Queued on `s`. */
     void prewarm(KernelStream s, KernelBuffer<int8> w, KernelBuffer<int8> xp, int64 tokens, int64 outDim, int64 cols);
 
+    /** The grouped-expert kernel {@link #runId} launches here, "" where none serves. */
+    #String idKernel();
+
+    /** `y[row * outDim + r]` for the gathered q8_K rows `xp` of each entry of a 64-row chunk map (`mapE` expert, `mapT0` first row, `mapM1` the entry's end, the count at `meta[0]`, at most `nChunks`) against that expert's `outDim` rows, experts `rowsPerExpert` rows apart in `w`. Queued on `s`. */
+    void runId(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp, KernelBuffer<int32> mapE,
+            KernelBuffer<int32> mapT0, KernelBuffer<int32> mapM1, KernelBuffer<int32> meta, int64 nChunks, int64 outDim, int64 cols,
+            int64 rowsPerExpert);
+
     /** The kernel that runs three weights against one token in one launch here, "" where none does. */
     #String kernel3();
 

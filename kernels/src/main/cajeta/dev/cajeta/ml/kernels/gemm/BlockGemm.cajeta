@@ -24,6 +24,7 @@ public final class BlockGemm<P> implements QuantGemm {
     int64 partCap;
     KernelBuffer<float32> probeY;
     String shapeDir;
+    BlockGemmTile<P, 64, 64, 32, 32, 128> idt;
 
     public BlockGemm() { this.build(true); }
 
@@ -41,6 +42,22 @@ public final class BlockGemm<P> implements QuantGemm {
         this.partCap = 16L;
         this.probeY #= heap KernelBuffer<float32>((uint64) 16L);
         this.shapeDir #= "";
+        this.idt #= heap BlockGemmTile<P, 64, 64, 32, 32, 128>();
+    }
+
+    public #String idKernel() {
+        if (this.byRows()) { return "".clone(); }
+        String k #= this.idt.idKernel();
+        if (!Device.kernelUsable(k)) { return "".clone(); }
+        return #k;
+    }
+
+    public void runId(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp, KernelBuffer<int32> mapE,
+            KernelBuffer<int32> mapT0, KernelBuffer<int32> mapM1, KernelBuffer<int32> meta, int64 nChunks, int64 outDim, int64 cols,
+            int64 rowsPerExpert) {
+        uint32 lay = 0;
+        if (P.splitRows() != 0) { lay = 1; }
+        this.idt.runIdLayoutOn(s, y, w, xp, mapE, mapT0, mapM1, meta, nChunks, outDim, cols, rowsPerExpert, lay);
     }
 
     /** The split-K scratch grown to the most any member could split `t` by `outDim` by `cols` into (8 splits of the whole output); a buffer in use drains first. */
