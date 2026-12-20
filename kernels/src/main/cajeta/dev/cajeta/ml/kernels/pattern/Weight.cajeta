@@ -44,6 +44,21 @@ public final class Weight {
         return #w;
     }
 
+    /** Blocks of 32 values of format `P` (Q4_0, Q5_0, Q8_0) at `file[off ..)`, routed as {@link #blocks} routes K blocks. */
+    public static #Weight blocks32<P, O>(int8[] file, int64 off, int64 rows, int64 cols) {
+        Weight w #= heap Weight(rows, cols, O.kind());
+        if (O.kind() == 2) {
+            Contract<Blocks32<P>, Q8k, AddMul, Free, int8, int8> c = heap Contract<Blocks32<P>, Q8k, AddMul, Free, int8, int8>();
+            w.packed #= c.prepare();
+            w.bytes #= w.packed.load(file, off, rows, cols);
+        } else {
+            Contract<Blocks32<P>, Rows, AddMul, Exact, int8, float32> c = heap Contract<Blocks32<P>, Rows, AddMul, Exact, int8, float32>();
+            w.wide #= c.prepare();
+            w.bytes #= w.wide.load(file, off, rows, cols);
+        }
+        return #w;
+    }
+
     /** float16 rows at `file[off ..)`, the products in float32 over float32 activations. */
     public static #Weight halves<O>(float16[] file, int64 off, int64 rows, int64 cols) {
         Weight w #= heap Weight(rows, cols, O.kind());

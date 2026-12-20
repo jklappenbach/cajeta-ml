@@ -1,0 +1,121 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.time.Clock;
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.gemm.Block32GemvWave;
+
+/** The decode mat-vec members for the 32-value format `P` on the layout its GEMM loads on a GPU: rows a wave 1, 2 or 4 by waves a workgroup 1, 2 or 4, one chosen per shape from a cold cache (kernel-patterns 9h.2.2). */
+public final class Block32Decode<P> implements QuantGemv {
+    Block32GemvWave<P, 1> m1;
+    Block32GemvWave<P, 2> m2;
+    Block32GemvWave<P, 4> m4;
+    int32 last;
+    boolean lastCols;
+    KernelBuffer<float32> scratch;
+    int64 scratchCap;
+
+    public Block32Decode() {
+        this.m1 #= heap Block32GemvWave<P, 1>();
+        this.m2 #= heap Block32GemvWave<P, 2>();
+        this.m4 #= heap Block32GemvWave<P, 4>();
+        this.last = 0;
+        this.lastCols = false;
+        this.scratch #= heap KernelBuffer<float32>((uint64) 16L);
+        this.scratchCap = 16L;
+    }
+
+    public boolean usable() { return Device.kernelUsable(this.m1.kernel()); }
+
+    /** One to 8 tokens. */
+    public boolean serves(int64 tokens) { return tokens <= 8L; }
+
+    /** Member `m`: rows a wave 1, 2, 4 by `m % 3`, waves a workgroup 1, 2, 4 by `m / 3`; more than one token takes the one-row column kernel. */
+    void launch(int32 m, KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp, int64 tokens, int64 rows, int64 cols, boolean accum) {
+        int64 wv = (int64) Device.waveSize();
+        int64 wpb = 1L;
+        if (m >= 6) { wpb = 4L; } else if (m >= 3) { wpb = 2L; }
+        int64 nb = cols / 32L;
+        if (tokens > 1L) {
+            this.m1.runColsOn(s, y, w, xp, rows, nb, 0L, tokens, rows, cols / 256L * 320L, accum, wpb, wv);
+            return;
+        }
+        int32 r = m % 3;
+        if (r == 0) { this.m1.runOn(s, y, w, xp, rows, nb, 0L, accum, wpb, wv); }
+        else if (r == 1) { this.m2.runOn(s, y, w, xp, rows, nb, 0L, accum, wpb, wv); }
+        else { this.m4.runOn(s, y, w, xp, rows, nb, 0L, accum, wpb, wv); }
+    }
+
+    public void evict(KernelStream s, KernelBuffer<int8> xp, int64 cols) {
+        int64 wv = (int64) Device.waveSize();
+        int64 nb = cols / 32L;
+        int64 rows = DecodeChoice.EVICT / (this.m1.rowBytes(nb) + 4L);
+        KernelBuffer<float32> out = DecodeChoice.evictOut(rows);
+        KernelBuffer<int8> w = DecodeChoice.evict();
+        this.m1.runOn(s, out, w, xp, rows, nb, 0L, false, 1L, wv);
+    }
+
+    /** The member for this format at `tokens` by `rows` by `cols`, shared by every weight: remembered, else each timed from a cold cache, best of three. */
+    int32 choose(KernelStream s, KernelBuffer<int8> w, KernelBuffer<int8> xp, int64 tokens, int64 rows, int64 cols) {
+        int64 key = ((rows * 4096L + cols / 32L) * 16L + tokens) * 512L + 450L + (int64) P.blockBytes();
+        int32 known = DecodeChoice.find(key);
+        if (known >= 0) { return known; }
+        if (this.scratchCap < tokens * rows) {
+            s.sync();
+            this.scratch #= heap KernelBuffer<float32>((uint64) (tokens * rows));
+            this.scratchCap = tokens * rows;
+        }
+        int32 best = 0;
+        int64 bestNs = 0L;
+        int32 m = 0;
+        while (m < 9) {
+            if (tokens == 1L || m % 3 == 0) {
+                this.launch(m, s, this.scratch, w, xp, tokens, rows, cols, false);
+                int64 mNs = 0L;
+                int32 k = 0;
+                while (k < 3) {
+                    this.evict(s, xp, cols);
+                    s.sync();
+                    int64 t0 = Clock.nanoTime();
+                    this.launch(m, s, this.scratch, w, xp, tokens, rows, cols, false);
+                    s.sync();
+                    int64 ns = Clock.nanoTime() - t0;
+                    if (k == 0 || ns < mNs) { mNs = ns; }
+                    k = k + 1;
+                }
+                if (bestNs == 0L || mNs < bestNs) { best = m; bestNs = mNs; }
+            }
+            m = m + 1;
+        }
+        DecodeChoice.remember(key, best);
+        return best;
+    }
+
+    public void run(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp, int64 tokens, int64 rows, int64 cols, boolean accum) {
+        int32 m = this.choose(s, w, xp, tokens, rows, cols);
+        this.last = m;
+        this.lastCols = tokens > 1L;
+        this.launch(m, s, y, w, xp, tokens, rows, cols, accum);
+    }
+
+    public int32 form() { return 0; }
+
+    public #String kernelQkv(int64 cols, int32 formB, int32 formC) { return "".clone(); }
+
+    public void runQkv(KernelStream s, KernelBuffer<float32> yA, KernelBuffer<float32> yB, KernelBuffer<float32> yC, KernelBuffer<int8> wA,
+            KernelBuffer<int8> wB, KernelBuffer<int8> wC, KernelBuffer<int8> xp, int64 rowsA, int64 rowsKv, int64 cols, int32 formC) {
+        return;
+    }
+
+    public #String kernel() {
+        String waves = " (1 wave)";
+        if (this.last >= 6) { waves = " (4 waves)"; } else if (this.last >= 3) { waves = " (2 waves)"; }
+        if (this.lastCols) { return this.m1.colsKernel() + waves; }
+        int32 r = this.last % 3;
+        if (r == 0) { return this.m1.kernel() + waves; }
+        if (r == 1) { return this.m2.kernel() + waves; }
+        return this.m4.kernel() + waves;
+    }
+}

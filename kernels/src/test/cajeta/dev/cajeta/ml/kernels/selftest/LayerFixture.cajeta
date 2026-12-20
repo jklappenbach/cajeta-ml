@@ -11,6 +11,7 @@ import dev.cajeta.ml.kernels.pattern.Layer;
 import dev.cajeta.ml.kernels.pattern.Norm;
 import dev.cajeta.ml.kernels.pattern.Weight;
 import dev.cajeta.ml.kernels.quant.Q4kBlock;
+import dev.cajeta.ml.kernels.quant.Q80Block;
 import dev.cajeta.ml.kernels.quant.Q6kBlock;
 
 /** One decoder layer's weights on the host (float64) and the device (float16 or Q4_K), a 5-page cache behind a 2-entry lead, and the layer on the host. */
@@ -214,6 +215,43 @@ public class LayerFixture {
         this.freeHost = 0;
         this.ecount = 0L;
         this.routeMargin = 1.0e300;
+    }
+
+    /** Q8_0 bytes for `rows` by `cols` with scales of 2^-9 and 1.25 times it, and the matrix they decode to in `into`. */
+    static #int8[] q80(int64 rows, int64 cols, int64 seed, float64[] into) {
+        int64 bpr = cols / 32L;
+        int64 blocks = rows * bpr;
+        int8[] raw #= heap int8[blocks * 34L];
+        int64 s = seed;
+        int64 i = 0L;
+        while (i < blocks * 34L) {
+            s = (s * 1103515245L + 12345L) % 2147483648L;
+            raw[i] = (int8) ((s >> 16) % 256L);
+            i = i + 1L;
+        }
+        int64 b = 0L;
+        while (b < blocks) {
+            raw[b * 34L] = (int8) 0;
+            raw[b * 34L + 1L] = (int8) (24 + (int32) (b % 2L));
+            float64 d = 0.001953125;
+            if (b % 2L == 1L) { d = 0.00244140625; }
+            int64 t = 0L;
+            while (t < 32L) {
+                into[(b / bpr) * cols + (b % bpr) * 32L + t] = d * (float64) raw[b * 34L + 2L + t];
+                t = t + 1L;
+            }
+            b = b + 1L;
+        }
+        return #raw;
+    }
+
+    /** After {@link #blocks}: k and v as Q8_0, as Mixtral's Q4_K_M has them, loaded for order `O`. */
+    public final void q80kv<O>() {
+        this.fk #= LayerFixture.q80(this.kvd, LayerFixture.H, 202L, this.wk);
+        this.fv #= LayerFixture.q80(this.kvd, LayerFixture.H, 303L, this.wv);
+        this.k #= Weight.blocks32<Q80Block, O>(this.fk, 0L, this.kvd, LayerFixture.H);
+        this.v #= Weight.blocks32<Q80Block, O>(this.fv, 0L, this.kvd, LayerFixture.H);
+        this.bind();
     }
 
     /** After {@link #blocks}: a float16 router over `e`'s experts, each a Q4_K GLU of its width loaded for order `O`, with `e`'s router settings, and its shared expert when set. */

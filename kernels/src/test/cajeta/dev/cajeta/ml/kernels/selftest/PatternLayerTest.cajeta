@@ -10,6 +10,7 @@ import cajeta.xpu.XpuLaunchException;
 import dev.cajeta.unit.Assert;
 import dev.cajeta.ml.kernels.pattern.At;
 import dev.cajeta.ml.kernels.pattern.Blocks;
+import dev.cajeta.ml.kernels.pattern.Blocks32;
 import dev.cajeta.ml.kernels.pattern.Contract;
 import dev.cajeta.ml.kernels.pattern.ContractPlan;
 import dev.cajeta.ml.kernels.pattern.Rows;
@@ -29,6 +30,7 @@ import dev.cajeta.ml.kernels.pattern.Stable;
 import dev.cajeta.ml.kernels.pattern.Weight;
 import dev.cajeta.ml.kernels.quant.Q4kBlock;
 import dev.cajeta.ml.kernels.quant.Q6kBlock;
+import dev.cajeta.ml.kernels.quant.Q80Block;
 import dev.cajeta.ml.kernels.testing.DeviceSkip;
 import dev.cajeta.ml.kernels.testing.ValueCheck;
 
@@ -570,6 +572,13 @@ public class PatternLayerTest {
         KernelBuffer<int8> x32 #= s32.load(f6, 0L, 256L, 512L);
         KernelBuffer<int8> x64 #= s64.load(f6, 0L, 256L, 512L);
         PatternLayerTest.sameBits<int8>(s32, s64, x32, x64, 256L, 512L);
+        int8[] f8 #= LayerFixture.q80(256L, 512L, 9L, into);
+        Contract<Blocks32<Q80Block>, Rows, AddMul, Exact, int8, float32> c8 = heap Contract<Blocks32<Q80Block>, Rows, AddMul, Exact, int8, float32>();
+        ContractPlan<int8, float32> e32 #= c8.prepareFor(32);
+        ContractPlan<int8, float32> e64 #= c8.prepareFor(64);
+        KernelBuffer<int8> y32 #= e32.load(f8, 0L, 256L, 512L);
+        KernelBuffer<int8> y64 #= e64.load(f8, 0L, 256L, 512L);
+        PatternLayerTest.sameBits<int8>(e32, e64, y32, y64, 256L, 512L);
         float16[] fh #= LayerFixture.halves(256L, 512L, 9L, into);
         Contract<Rows, Rows, AddMul, Exact, float16, float32> ch = heap Contract<Rows, Rows, AddMul, Exact, float16, float32>();
         ContractPlan<float16, float32> h32 #= ch.prepareFor(32);
@@ -667,7 +676,7 @@ public class PatternLayerTest {
         return #d;
     }
 
-    /** kernel-patterns plan 9h.1.2: a layer with experts equals the host at prefill and decode: 8 experts top 2 renormalized (Mixtral), 6 top 3 with a shared expert (Qwen MoE), and sigmoid gating scaled; under Stable and under Free against a host that packs as it does. */
+    /** kernel-patterns plan 9h.1.2: a layer with experts equals the host at prefill and decode: 8 experts top 2 renormalized (Mixtral, also with k and v as Q8_0), 6 top 3 with a shared expert (Qwen MoE), and sigmoid gating scaled; under Stable and under Free against a host that packs as it does. */
     @Test
     public void aLayerWithExpertsEqualsTheHost() {
         int64[] m #= ValueCheck.mark();
@@ -693,6 +702,19 @@ public class PatternLayerTest {
         LayerPlan pf #= Patterns.decoderLayer<Free>(dm);
         PatternLayerTest.check(dm, pf, ff, prefill, tab, inv, 0.02);
         PatternLayerTest.check(dm, pf, ff, decode, tab, inv, 0.005);
+        LayerFixture f8 #= heap LayerFixture(2);
+        f8.blocks<Free>();
+        f8.q80kv<Free>();
+        f8.experts<Free>(mix);
+        f8.freeHost = 7;
+        LayerPlan p8 #= Patterns.decoderLayer<Free>(dm);
+        PatternLayerTest.check(dm, p8, f8, prefill, tab, inv, 0.02);
+        PatternLayerTest.check(dm, p8, f8, decode, tab, inv, 0.005);
+        LayerFixture s8 #= heap LayerFixture(2);
+        s8.blocks<Stable>();
+        s8.q80kv<Stable>();
+        s8.experts<Stable>(mix);
+        PatternLayerTest.check(dm, ps, s8, decode, tab, inv, 0.002);
         Experts qw #= Experts.of(6, 3, 256);
         qw.shared(256);
         Decoder dq #= PatternLayerTest.withExperts(2, rot, qw);
