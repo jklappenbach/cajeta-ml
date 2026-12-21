@@ -613,8 +613,8 @@ public final class FusedPack {
         }
     }
 
-    /** llm's `gluPackF32`: a wave a 256-value block writes `act(g) * u` to `out` and its q8_K pack to `packed`. */
-    @Kernel @Wave(width = 32)
+    /** llm's `gluPackF32`, the cpu's form: a wave a 256-value block writes `act(g) * u` to `out` and its q8_K pack to `packed`. */
+    @Kernel(targets = {"cpu"}) @Wave(width = 32)
     public static void gluPack(KernelBuffer<float32> out,
             KernelBuffer<int8> packed, KernelBuffer<float32> g,
             KernelBuffer<float32> u, uint32 blocks, uint32 n, int32 act) {
@@ -723,12 +723,126 @@ public final class FusedPack {
         normPackRows.launch(s, grid: [(uint32) rows], block: [256])(out, packed, x, w, (uint32) dim, eps, form);
     }
 
+    /** The GLU-and-pack kernel {@link #gluPackOn} launches here. */
+    public static #String gluKernel() {
+        if (Device.kernelUsable(gluPackWide.registeredName())) { return "" + gluPackWide.registeredName(); }
+        return "" + gluPack.registeredName();
+    }
+
     /** `gluPack` over `n` values (whole 256s), `gelu` for the tanh GELU, else SiLU; `out` may be `g`; queued on `s`. */
     public static void gluPackOn(KernelStream s, KernelBuffer<float32> out, KernelBuffer<int8> packed, KernelBuffer<float32> g,
             KernelBuffer<float32> u, int64 n, boolean gelu) {
+        FusedPack.gluPackOn(s, out, packed, g, u, n, gelu, true);
+    }
+
+    /** {@link #gluPackOn}; with `keep` false a GPU leaves `out` unwritten (only the pack is read after). */
+    public static void gluPackOn(KernelStream s, KernelBuffer<float32> out, KernelBuffer<int8> packed, KernelBuffer<float32> g,
+            KernelBuffer<float32> u, int64 n, boolean gelu, boolean keep) {
         uint32 blocks = (uint32) (n / 256L);
         int32 act = 0;
         if (gelu) { act = 1; }
+        if (Device.kernelUsable(gluPackWide.registeredName())) {
+            int32 kp = 0;
+            if (keep) { kp = 1; }
+            gluPackWide.launch(s, grid: [(blocks + 7) / 8], block: [256])(out, packed, g, u, blocks, act, kp);
+            return;
+        }
         gluPack.launch(s, grid: [blocks], block: [32])(out, packed, g, u, blocks, (uint32) n, act);
+    }
+
+    /** `act(x)`: 1 the tanh GELU, else SiLU. */
+    @Device
+    static float32 actOf(float32 x, int32 act) {
+        if (act == 1) {
+            float32 t = 0.7978845608f * (x + 0.044715f * x * x * x);
+            float32 th = 1.0f - 2.0f / (Math.exp(2.0f * t) + 1.0f);
+            return 0.5f * x * (1.0f + th);
+        }
+        return x / (1.0f + Math.exp(0.0f - x));
+    }
+
+    /** The largest magnitude of four values. */
+    @Device
+    static float32 absMax4(float32 a, float32 b, float32 c, float32 d) {
+        float32 m = 0.0f;
+        float32 v = a; if (v < 0.0f) { v = 0.0f - v; } if (v > m) { m = v; }
+        v = b; if (v < 0.0f) { v = 0.0f - v; } if (v > m) { m = v; }
+        v = c; if (v < 0.0f) { v = 0.0f - v; } if (v > m) { m = v; }
+        v = d; if (v < 0.0f) { v = 0.0f - v; } if (v > m) { m = v; }
+        return m;
+    }
+
+    /** The byte of `w` at bit `sh`, as a signed byte. */
+    @Device
+    static int8 byteOf(int32 w, int32 sh) {
+        int32 b = (w >> sh) & 255;
+        if (b > 127) { b = b - 256; }
+        return (int8) b;
+    }
+
+    /** {@link #gluPack} with wide loads and stores: a wave a 256-value block, eight blocks a workgroup of 256; `keep` 0 leaves `out` unwritten. */
+    @Kernel(targets = {"gpu"}) @Wave(width = 32)
+    @Occupancy(maxThreads = 256)
+    public static void gluPackWide(KernelBuffer<float32> out, KernelBuffer<int8> packed, KernelBuffer<float32> g,
+            KernelBuffer<float32> u, uint32 blocks, int32 act, int32 keep) {
+        Shared<int32> psum = shared int32[256];
+        uint32 tid = KernelThread.x();
+        uint32 lane = tid % 32;
+        uint32 blk = Workgroup.x() * 8 + tid / 32;
+        int64 ob = (int64) blk * 320L;
+        float32 bmax = 0.0f;
+        if (blk < blocks) {
+            int64 e0 = (int64) blk * 256L + (int64) (lane * 8);
+            Vector<float32,4> ga = g.vload<4>(e0);
+            Vector<float32,4> gb = g.vload<4>(e0 + 4L);
+            Vector<float32,4> ua = u.vload<4>(e0);
+            Vector<float32,4> ub = u.vload<4>(e0 + 4L);
+            float32 v0 = FusedPack.actOf(ga.x, act) * ua.x;
+            float32 v1 = FusedPack.actOf(ga.y, act) * ua.y;
+            float32 v2 = FusedPack.actOf(ga.z, act) * ua.z;
+            float32 v3 = FusedPack.actOf(ga.w, act) * ua.w;
+            float32 v4 = FusedPack.actOf(gb.x, act) * ub.x;
+            float32 v5 = FusedPack.actOf(gb.y, act) * ub.y;
+            float32 v6 = FusedPack.actOf(gb.z, act) * ub.z;
+            float32 v7 = FusedPack.actOf(gb.w, act) * ub.w;
+            if (keep != 0) {
+                out.vstore(e0, heap Vector<float32,4>(v0, v1, v2, v3));
+                out.vstore(e0 + 4L, heap Vector<float32,4>(v4, v5, v6, v7));
+            }
+            float32 amax = FusedPack.absMax4(v0, v1, v2, v3);
+            float32 am2 = FusedPack.absMax4(v4, v5, v6, v7);
+            if (am2 > amax) { amax = am2; }
+            bmax = Wave.reduceMaxF32(amax);
+            float32 inv = 0.0f;
+            if (bmax > 0.0f) { inv = 127.0f / bmax; }
+            int32 q0 = (int32) Math.round(v0 * inv);
+            int32 q1 = (int32) Math.round(v1 * inv);
+            int32 q2 = (int32) Math.round(v2 * inv);
+            int32 q3 = (int32) Math.round(v3 * inv);
+            int32 q4 = (int32) Math.round(v4 * inv);
+            int32 q5 = (int32) Math.round(v5 * inv);
+            int32 q6 = (int32) Math.round(v6 * inv);
+            int32 q7 = (int32) Math.round(v7 * inv);
+            int32 w0 = (q0 & 255) | ((q1 & 255) << 8) | ((q2 & 255) << 16) | ((q3 & 255) << 24);
+            int32 w1 = (q4 & 255) | ((q5 & 255) << 8) | ((q6 & 255) << 16) | ((q7 & 255) << 24);
+            packed.vstore(ob + (int64) (lane * 8), heap Vector<int32,2>(w0, w1).asBytes());
+            psum[tid] = q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7;
+        }
+        Barrier.workgroup();
+        if (blk < blocks && lane < 9) {
+            int32 word = 0;
+            if (lane < 8) {
+                uint32 base = tid - lane + lane * 4;
+                word = psum[base] + psum[base + 1] + psum[base + 2] + psum[base + 3];
+            } else {
+                word = Cajeta.f32ToBits(bmax / 127.0f);
+            }
+            int64 so = ob + 256L + (int64) (lane * 4);
+            if (lane == 8) { so = ob + 288L; }
+            packed[so] = FusedPack.byteOf(word, 0);
+            packed[so + 1L] = FusedPack.byteOf(word, 8);
+            packed[so + 2L] = FusedPack.byteOf(word, 16);
+            packed[so + 3L] = FusedPack.byteOf(word, 24);
+        }
     }
 }

@@ -109,7 +109,7 @@ public final class LayerPlan {
         this.gelu #= heap Map2Plan<GeluGate, float32>();
         this.cap = 0L;
         this.fuse = FusedPack.normUsable();
-        this.fuseGlu = Device.kernelUsable("gluPack");
+        this.fuseGlu = Device.kernelUsable("gluPack") || Device.kernelUsable("gluPackWide");
         this.last #= "";
         this.nextNorm = null;
         this.folded = null;
@@ -416,8 +416,8 @@ public final class LayerPlan {
             this.note("up", l.up.kernel(), l.up.definition());
         }
         if (this.fuseGlu && l.down.packs() && !this.sub && f % 256L == 0L) {
-            FusedPack.gluPackOn(s, this.gb, this.xq, this.gb, this.ub, rows * f, this.glu == Glu.GELU_TANH);
-            this.note("glu+pack", "gluPack", false);
+            FusedPack.gluPackOn(s, this.gb, this.xq, this.gb, this.ub, rows * f, this.glu == Glu.GELU_TANH, false);
+            this.note("glu+pack", FusedPack.gluKernel(), false);
         } else {
             if (this.glu == Glu.SILU) {
                 this.silu.run(s, this.gb, this.gb, this.ub, rows * f, 0.0f);

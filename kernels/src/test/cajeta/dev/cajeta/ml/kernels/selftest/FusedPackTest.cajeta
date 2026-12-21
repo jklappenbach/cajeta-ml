@@ -77,11 +77,22 @@ public class FusedPackTest {
             i = i + 1L;
         }
         FusedPackTest.samePack(out, packed, n / 256L, 256L);
+        KernelBuffer<int8> only = heap KernelBuffer<int8>((uint64) (n / 256L * 320L));
+        KernelBuffer<float32> o2 = heap KernelBuffer<float32>((uint64) n);
+        FusedPack.gluPackOn(s, o2, only, g, u, n, gelu, false);
+        s.sync();
+        int8[] a #= heap int8[n / 256L * 320L];
+        int8[] b #= heap int8[n / 256L * 320L];
+        packed.download(a);
+        only.download(b);
+        i = 0L;
+        while (i < a.count()) { if (i % 320L < 292L) { Assert.isTrue(a[i] == b[i]); } i = i + 1L; }
     }
 
     @Test
     public void theFusedPacksEqualTheHostAndPackQ8k() {
         if (!Device.kernelUsable("normPackRows") && !Device.kernelUsable("normPackRowsCpu")) { return; }
+        Assert.isTrue(Device.kernelUsable("gluPack") != Device.kernelUsable("gluPackWide"));
         int64[] m #= ValueCheck.mark();
         FusedPackTest.normCase(1L, 4096L, 0);
         FusedPackTest.normCase(37L, 2560L, 1);
