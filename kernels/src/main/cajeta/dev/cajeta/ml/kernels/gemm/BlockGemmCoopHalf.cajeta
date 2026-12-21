@@ -1,0 +1,280 @@
+package dev.cajeta.ml.kernels.gemm;
+
+import cajeta.lang.Cajeta;
+import cajeta.lang.String;
+import cajeta.xpu.Barrier;
+import cajeta.xpu.CooperativeMatrix;
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Shared;
+import cajeta.xpu.Vector;
+import dev.cajeta.ml.kernels.quant.Q2kBlock;
+import dev.cajeta.ml.kernels.quant.Q3kBlock;
+import dev.cajeta.ml.kernels.quant.Q4kBlock;
+import dev.cajeta.ml.kernels.quant.Q5kBlock;
+import dev.cajeta.ml.kernels.quant.Q6kBlock;
+
+/**
+ * The block-quantized GEMM on f16 activations, llm's X1 coop form (kernel-patterns 9i): the q8_K
+ * rows widened to f16 rows by {@link #halfRows} first, the weight staged in shared as f16 as
+ * {@link BlockGemmCoopTile} stages it, and the activation tiles loaded as cooperative matrices
+ * straight from the f16 rows. A workgroup of `2 * TN` threads computes TM tokens by TN weight rows
+ * in waves of WM x WN. Its values follow f16 rounding of `q8 x dx`, as the coop tile's do.
+ */
+@Instantiate(value = {BlockGemmCoopHalf<Q2kBlock, 128, 128, 32, 64, 64>, BlockGemmCoopHalf<Q3kBlock, 128, 128, 32, 64, 64>,
+    BlockGemmCoopHalf<Q4kBlock, 128, 128, 32, 64, 64>, BlockGemmCoopHalf<Q5kBlock, 128, 128, 32, 64, 64>,
+    BlockGemmCoopHalf<Q6kBlock, 128, 128, 32, 64, 64>}, max = 8)
+@Requires(TM == TN && TM % WM == 0 && TN % WN == 0 && WM % 16 == 0 && WN % 16 == 0
+    && (TM / WM) * (TN / WN) * 16 == TN && KS == 64)
+@Unfused
+public final class BlockGemmCoopHalf<P, uint32 TM, uint32 TN, uint32 WM, uint32 WN, uint32 KS>
+        implements BlockTileMember {
+    KernelBuffer<float16> xh;
+    int64 xhCap;
+
+    public BlockGemmCoopHalf() {
+        this.xh #= heap KernelBuffer<float16>((uint64) 16L);
+        this.xhCap = 16L;
+    }
+
+    /** This instantiation's registered kernel. */
+    public #String kernel() { return "" + coopHalf.registeredName(); }
+
+    public int32 tileM() { return (int32) TM; }
+    public int32 tileN() { return (int32) TN; }
+    public int32 threads() { return (int32) (2 * TN); }
+
+    /** True when `rows` tokens by `outDim` weight rows of `cols` values tile exactly. */
+    public boolean fits(int64 rows, int64 outDim, int64 cols) {
+        return rows % (int64) TM == 0L && outDim % (int64) TN == 0L && cols % 256L == 0L
+            && rows > 0L && outDim > 0L && cols > 0L;
+    }
+
+    /** {@link BlockGemmCoopTile#runLayoutOn}'s contract: the q8_K rows `xp` widened into this member's f16 rows, then the tile over them. Queued on `s`. */
+    public void runLayoutOn(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> packed,
+            KernelBuffer<int8> xp, int64 rows, int64 outDim, int64 cols,
+            KernelBuffer<float32> part, int64 splits, uint32 accum, uint32 lay) {
+        int64 n = rows * cols;
+        if (n > this.xhCap) {
+            s.sync();
+            this.xh #= heap KernelBuffer<float16>((uint64) n);
+            this.xhCap = n;
+        }
+        uint32 items = (uint32) (n / 16L);
+        halfRows.launch(s, grid: [(items + 255) / 256], block: [256])(this.xh, xp, items);
+        this.runHalfOn(s, y, packed, this.xh, rows, outDim, cols, part, splits, accum, lay);
+    }
+
+    /** `y[token * outDim + row]` set (or with `accum` added to) from `packed` (the file layout, or with `lay` 1 the split rows) and `xh` (f16 rows of `cols`); with `splits > 1` each workgroup writes its partial tile to `part`. Queued on `s`. */
+    public void runHalfOn(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> packed,
+            KernelBuffer<float16> xh, int64 rows, int64 outDim, int64 cols,
+            KernelBuffer<float32> part, int64 splits, uint32 accum, uint32 lay) {
+        int64 tilesM = rows / (int64) TM;
+        int64 tilesN = outDim / (int64) TN;
+        coopHalf.launch(s, grid: [(uint32) (tilesM * tilesN * splits)], block: [2 * TN])
+            (y, packed, xh, (uint32) rows, (uint32) outDim, (uint32) tilesN, cols / 256L, part, (uint32) splits, accum, lay);
+    }
+
+    /** Sixteen q8_K values `16 * i ..` of `xp` times their block's scale, as f16 into `xh`. */
+    @Kernel(targets = {"gpu"})
+    @Occupancy(maxThreads = 256)
+    public static void halfRows(KernelBuffer<float16> xh, KernelBuffer<int8> xp, uint32 items) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < items) {
+            int64 v = (int64) i * 16L;
+            int64 at = (v / 256L) * 320L;
+            Vector<int32,4> q = xp.vload<16>(at + v % 256L).asWords();
+            Vector<int32,1> dw = xp.vload<4>(at + 288L).asWords();
+            float32 d = Cajeta.bitsToF32(dw[0]);
+            xh.vstore(v, (q.asBytes().widenLo().toF32() * d).toF16());
+            xh.vstore(v + 8L, (q.asBytes().widenHi().toF32() * d).toF16());
+        }
+    }
+
+    /** The pair whose low or high stream is the block's 32-value run `r`, plus 4 when it is the high stream. */
+    @Device
+    static int32 runPair(int32 r) {
+        int32 out = 0;
+        for (int32 p = 0; p < 4; p = p + 1) {
+            if (P.lowStream(p) == r) { out = p; }
+            if (P.highStream(p) == r) { out = p + 4; }
+        }
+        return out;
+    }
+
+    /** The header words two bytes on from `ha` with the block's moved `d` (`dBits`) as the last half-word: the split layout's second header. */
+    @Device
+    static Vector<int32,4> shifted(Vector<int32,4> ha, int32 dBits) {
+        return heap Vector<int32,4>(((ha[0] >> 16) & 65535) | (ha[1] << 16), ((ha[1] >> 16) & 65535) | (ha[2] << 16),
+            ((ha[2] >> 16) & 65535) | (ha[3] << 16), ((ha[3] >> 16) & 65535) | (dBits << 16));
+    }
+
+    /** The half-word at `at`. */
+    @Device
+    static int32 halfAt(KernelBuffer<int8> packed, int64 at) { return ((int32) packed[at] & 255) | (((int32) packed[at + 1L] & 255) << 8); }
+
+    /** The block's two header words at `wb` (its prefix half-word at `dAt` in the split layout `lay`). */
+    @Device
+    static Vector<int32,4> head2(KernelBuffer<int8> packed, int64 wb, Vector<int32,4> hd, int64 dAt, uint32 lay) {
+        if (P.head2Offset() == P.headOffset()) { return hd; }
+        if (lay != 0) { return BlockGemmCoopHalf.shifted(hd, BlockGemmCoopHalf.halfAt(packed, dAt)); }
+        return packed.vload<16>(wb + (int64) P.head2Offset()).asWords();
+    }
+
+    /** Sixteen int8 values times `k` less `c` as f16 at `t[at ..)`. */
+    @Device @FastMath
+    static void stage16(Shared<float16> t, int64 at, Vector<int32,4> w, float32 k, float32 c) {
+        t.vstore(at, (w.asBytes().widenLo().toF32() * k - c).toF16());
+        t.vstore(at + 8L, (w.asBytes().widenHi().toF32() * k - c).toF16());
+    }
+
+    @Occupancy(maxThreads = 2 * TN)
+    @Kernel(targets = {"gpu"}) @FastMath
+    public static void coopHalf(KernelBuffer<float32> y, KernelBuffer<int8> packed, KernelBuffer<float16> xh,
+            uint32 rows, uint32 outDim, uint32 tilesN, int64 blocksPerRow,
+            KernelBuffer<float32> part, uint32 splits, uint32 accum, uint32 lay) {
+        Shared<float16> bF = shared float16[TN * (KS + 8)];
+
+        uint32 wg = KernelThread.globalIdX() / (2 * TN);
+        uint32 tile = wg / splits;
+        uint32 split = wg % splits;
+        int64 nbs = blocksPerRow / (int64) splits;
+        int64 bOff = (int64) split * nbs;
+        uint32 tilesM = rows / TM;
+        uint32 tileT = tile % tilesM;
+        uint32 tileI = tile / tilesM;
+        uint32 pslot = (tileT * tilesN + tileI) * splits + split;
+        uint32 t0 = tileT * TM;
+        uint32 i0 = tileI * TN;
+        if (t0 >= rows || i0 >= outDim) { return; }
+
+        uint32 tid = KernelThread.x();
+        uint32 wid = tid / 32;
+        uint32 wr = wid / (TN / WN);
+        uint32 wc = wid % (TN / WN);
+        uint32 tw = t0 + WM * wr;
+        uint32 cw = i0 + WN * wc;
+        uint32 me = tid >> 1;
+        uint32 hf = tid & 1;
+        int64 bs = (int64) P.blockBytes() - 2L * (int64) lay;
+        int64 prefix = lay != 0 ? ((blocksPerRow * 2L + 3L) / 4L) * 4L : 0L;
+        int64 rowBytes = prefix + blocksPerRow * bs;
+        uint32 cst = (uint32) (blocksPerRow * 256L);
+        int64 dRow = (int64) (i0 + me) * rowBytes + bOff * 2L;
+        int64 wRo = (int64) (i0 + me) * rowBytes + prefix + bOff * bs;
+        int64 dst = (int64) (me * (KS + 8) + 32 * hf);
+        CooperativeMatrix<float16,16,16,0> ma;
+        CooperativeMatrix<float16,16,16,1>[WN / 16] mb;
+        CooperativeMatrix<float32,16,16,2>[WM / 16][WN / 16] acc;
+        if (accum != 0 && splits == 1) {
+            for (uint32 i = 0; i < WM / 16; i = i + 1) {
+                for (uint32 n = 0; n < WN / 16; n = n + 1) {
+                    acc[i][n].load(y, (uint32) ((int64) (tw + 16 * i) * (int64) outDim
+                        + (int64) (cw + 16 * n)), 0, outDim);
+                }
+            }
+        } else {
+            for (uint32 i = 0; i < WM / 16; i = i + 1) {
+                for (uint32 n = 0; n < WN / 16; n = n + 1) { acc[i][n].splat(0.0f); }
+            }
+        }
+
+        Vector<int32,4> hd = packed.vload<16>(wRo + (int64) P.headOffset()).asWords();
+        Vector<int32,4> hd2 = BlockGemmCoopHalf.head2(packed, wRo, hd, dRow, lay);
+        int32 rp = BlockGemmCoopHalf.runPair((int32) hf);
+        int64 qAt = wRo + (int64) P.quantOffset() + (int64) (32 * P.quantRun(rp & 3));
+        Vector<int32,4> wq0 = packed.vload<16>(qAt).asWords();
+        Vector<int32,4> wq1 = packed.vload<16>(qAt + 16L).asWords();
+        Vector<int32,4> wp0 = wq0;
+        Vector<int32,4> wp1 = wq1;
+        if (P.planeBytes() != 0) {
+            int64 cb = wRo + (int64) P.planeOffset() + (int64) (32 * P.planeRun(rp & 3));
+            wp0 = packed.vload<16>(cb).asWords();
+            wp1 = packed.vload<16>(cb + 16L).asWords();
+        }
+
+        uint32 ns = (uint32) nbs * 4;
+        uint32 ss = 0;
+        while (ss < ns) {
+            uint32 s = ss & 3;
+            Barrier.workgroup();
+            {
+                uint32 r = 2 * s + hf;
+                int32 rq = BlockGemmCoopHalf.runPair((int32) r);
+                int32 pair = rq & 3;
+                uint32 j0 = r;
+                uint32 j1 = r;
+                if (P.subValues() == 16) { j0 = 2 * r; j1 = 2 * r + 1; }
+                float32 dd = P.dOf(hd, hd2);
+                float32 kd0 = dd * (float32) P.scaleOf(hd, hd2, j0);
+                float32 kd1 = dd * (float32) P.scaleOf(hd, hd2, j1);
+                float32 km0 = (float32) P.offset() * kd0;
+                float32 km1 = (float32) P.offset() * kd1;
+                if (P.offset() == 0) {
+                    km0 = P.dminOf(hd, hd2) * (float32) P.minOf(hd, hd2, j0);
+                    km1 = P.dminOf(hd, hd2) * (float32) P.minOf(hd, hd2, j1);
+                }
+                if (rq < 4) {
+                    BlockGemmCoopHalf.stage16(bF, dst, P.lowWords(wq0, wp0, pair), kd0, km0);
+                    BlockGemmCoopHalf.stage16(bF, dst + 16L, P.lowWords(wq1, wp1, pair), kd1, km1);
+                } else {
+                    BlockGemmCoopHalf.stage16(bF, dst, P.highWords(wq0, wp0, pair), kd0, km0);
+                    BlockGemmCoopHalf.stage16(bF, dst + 16L, P.highWords(wq1, wp1, pair), kd1, km1);
+                }
+            }
+            if (ss + 1 < ns) {
+                int64 nb = (int64) ((ss + 1) >> 2);
+                uint32 n4 = (ss + 1) & 3;
+                int64 wb = wRo + nb * bs;
+                int32 np = BlockGemmCoopHalf.runPair((int32) (2 * n4 + hf)) & 3;
+                int64 qb = wb + (int64) P.quantOffset() + (int64) (32 * P.quantRun(np));
+                wq0 = packed.vload<16>(qb).asWords();
+                wq1 = packed.vload<16>(qb + 16L).asWords();
+                if (P.planeBytes() != 0) {
+                    int64 cb = wb + (int64) P.planeOffset() + (int64) (32 * P.planeRun(np));
+                    wp0 = packed.vload<16>(cb).asWords();
+                    wp1 = packed.vload<16>(cb + 16L).asWords();
+                }
+                if (n4 == 0) {
+                    hd = packed.vload<16>(wb + (int64) P.headOffset()).asWords();
+                    hd2 = BlockGemmCoopHalf.head2(packed, wb, hd, dRow + nb * 2L, lay);
+                }
+            }
+            Barrier.workgroup();
+
+            uint32 aBuf = tw * cst + (uint32) (bOff * 256L) + 64 * ss;
+            uint32 bBuf = (WN * wc) * (KS + 8);
+            uint32 kk = 0;
+            while (kk < KS) {
+                for (uint32 n = 0; n < WN / 16; n = n + 1) {
+                    mb[n].load(bF, bBuf + n * (16 * (KS + 8)) + kk, 1, KS + 8);
+                }
+                for (uint32 i = 0; i < WM / 16; i = i + 1) {
+                    ma.load(xh, aBuf + i * (16 * cst) + kk, 0, cst);
+                    for (uint32 n = 0; n < WN / 16; n = n + 1) { acc[i][n].mma(ma, mb[n]); }
+                }
+                kk = kk + 16;
+            }
+            ss = ss + 1;
+        }
+
+        if (splits > 1) {
+            uint32 pbase = pslot * (TM * TN);
+            uint32 pw = (WM * wr) * TN + WN * wc;
+            for (uint32 i = 0; i < WM / 16; i = i + 1) {
+                for (uint32 n = 0; n < WN / 16; n = n + 1) {
+                    acc[i][n].store(part, pbase + pw + i * (16 * TN) + 16 * n, 0, TN);
+                }
+            }
+            return;
+        }
+        for (uint32 i = 0; i < WM / 16; i = i + 1) {
+            for (uint32 n = 0; n < WN / 16; n = n + 1) {
+                acc[i][n].store(y, (uint32) ((int64) (tw + 16 * i) * (int64) outDim
+                    + (int64) (cw + 16 * n)), 0, outDim);
+            }
+        }
+    }
+}

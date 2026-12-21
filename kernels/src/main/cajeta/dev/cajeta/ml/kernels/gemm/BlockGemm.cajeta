@@ -14,7 +14,7 @@ import dev.cajeta.ml.kernels.tune.TileFamily;
  * `y[token * outDim + row] = sum over k of W[row][k] * x[token][k]`. The caller loads the weight
  * once and runs; the device's driver packs it, cuts the work and launches. On the cpu that is
  * {@link BlockGemmRows8}; on a GPU a member of the {@link BlockGemmTile} family or
- * {@link BlockGemmCoopTile} (f16 operands, f16 rounding), timed at first use of a problem and
+ * {@link BlockGemmCoopTile} or {@link BlockGemmCoopHalf} (f16 operands, f16 rounding), timed at first use of a problem and
  * remembered, split over K ({@link TileSplitFixup}) where its tiles leave compute units idle.
  */
 public final class BlockGemm<P> implements QuantGemm {
@@ -38,6 +38,7 @@ public final class BlockGemm<P> implements QuantGemm {
         this.tiles.add(#heap BlockGemmTile<P, 128, 128, 32, 64, 128>());
         this.tiles.add(#heap BlockGemmTile<P, 64, 64, 32, 32, 128>());
         if (coop) { this.tiles.add(#heap BlockGemmCoopTile<P, 128, 128, 64, 32, 64>()); }
+        if (coop) { this.tiles.add(#heap BlockGemmCoopHalf<P, 128, 128, 32, 64, 64>()); }
         this.part #= heap KernelBuffer<float32>((uint64) 16L);
         this.partCap = 16L;
         this.probeY #= heap KernelBuffer<float32>((uint64) 16L);

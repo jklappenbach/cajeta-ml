@@ -1,0 +1,78 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.Math;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.gemm.BlockGemm;
+import dev.cajeta.ml.kernels.gemm.BlockGemmCoopHalf;
+import dev.cajeta.ml.kernels.gemm.BlockGemmRef;
+
+/** {@link BlockGemmCoopTileTest}'s check over one K piece `P`: the f16-activation coop member at 128x128 on 128 tokens by 256 rows of 512 values against the GEMM from pieces, set then added (and in the split row layout where the piece uses it); f16 operands, so each error within 0.005 of the output's RMS (measured worst 0.0016 on gfx1151). */
+public final class CoopHalfCheck<P> {
+    public CoopHalfCheck() { return; }
+
+    public void check(int8[] file) {
+        int64 tokens = 128L;
+        int64 outDim = 256L;
+        int64 cols = 512L;
+        int64 bpr = cols / 256L;
+        int64 bb = (int64) P.blockBytes();
+        int8[] hx #= BlockGemmRefTest.acts(tokens * bpr);
+        KernelBuffer<int8> w = heap KernelBuffer<int8>((uint64) (outDim * bpr * bb));
+        KernelBuffer<int8> xp = heap KernelBuffer<int8>((uint64) (tokens * bpr * 320L));
+        KernelBuffer<float32> y = heap KernelBuffer<float32>((uint64) (tokens * outDim));
+        KernelBuffer<float32> yr = heap KernelBuffer<float32>((uint64) (tokens * outDim));
+        KernelBuffer<float32> part = heap KernelBuffer<float32>((uint64) 1L);
+        w.upload(file);
+        xp.upload(hx);
+        float32[] seed #= heap float32[tokens * outDim];
+        int64 i = 0L;
+        while (i < tokens * outDim) { seed[i] = 0.5f * (float32) (i % 3L); i = i + 1L; }
+        KernelStream st #= KernelStream.current();
+        BlockGemmRef<P> g = heap BlockGemmRef<P>();
+        g.run(yr, w, xp, outDim, tokens, bpr, outDim, false);
+        st.sync();
+        float32[] want #= heap float32[tokens * outDim];
+        yr.download(want);
+        float32[] got #= heap float32[tokens * outDim];
+        BlockGemmCoopHalf<P, 128, 128, 32, 64, 64> t = heap BlockGemmCoopHalf<P, 128, 128, 32, 64, 64>();
+        Assert.isTrue(t.fits(tokens, outDim, cols));
+        KernelBuffer<int8> ws = w;
+        if (P.splitRows() != 0) {
+            BlockGemm<P> e = heap BlockGemm<P>();
+            int8[] sp #= heap int8[outDim * (((bpr * 2L + 3L) / 4L) * 4L + bpr * (bb - 2L))];
+            e.splitPack(file, 0L, outDim, bpr, sp);
+            ws = heap KernelBuffer<int8>((uint64) sp.count());
+            ws.upload(sp);
+        }
+        int32 pass = 0;
+        while (pass < 4) {
+            if (pass >= 2 && P.splitRows() == 0) { break; }
+            y.upload(seed);
+            if (pass < 2) { t.runLayoutOn(st, y, w, xp, tokens, outDim, cols, part, 1L, (uint32) pass, 0); }
+            else { t.runLayoutOn(st, y, ws, xp, tokens, outDim, cols, part, 1L, (uint32) (pass - 2), 1); }
+            st.sync();
+            y.download(got);
+            float64 sq = 0.0;
+            i = 0L;
+            while (i < tokens * outDim) {
+                float32 e = want[i];
+                if (pass == 1 || pass == 3) { e = seed[i] + want[i]; }
+                sq = sq + (float64) e * (float64) e;
+                i = i + 1L;
+            }
+            float32 bound = 0.005f * (float32) Math.sqrt(sq / (float64) (tokens * outDim));
+            i = 0L;
+            while (i < tokens * outDim) {
+                float32 e = want[i];
+                if (pass == 1 || pass == 3) { e = seed[i] + want[i]; }
+                float32 d = e - got[i];
+                if (d < 0.0f) { d = 0.0f - d; }
+                Assert.isTrue(d <= bound);
+                i = i + 1L;
+            }
+            pass = pass + 1;
+        }
+    }
+}
