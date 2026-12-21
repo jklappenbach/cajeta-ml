@@ -4,6 +4,9 @@ import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import dev.cajeta.ml.kernels.pattern.piece.AddMul;
+import dev.cajeta.ml.kernels.pattern.piece.AvgInside;
+import dev.cajeta.ml.kernels.pattern.piece.AvgWindow;
+import dev.cajeta.ml.kernels.pattern.piece.MaxWindow;
 import dev.cajeta.ml.kernels.pattern.piece.ArgMaxKey;
 import dev.cajeta.ml.kernels.pattern.piece.Exp;
 import dev.cajeta.ml.kernels.pattern.piece.ExpSum;
@@ -137,6 +140,27 @@ public final class Patterns {
 
     /** `y[t][r]` = the sum over `k` of `w[r][k] * x[t][k]`, the weight stored column by column (in x out, a layer's). */
     public static #ContractPlan<float32, float32> gemm() { Contract<Columns, Rows, AddMul, Stable, float32, float32> c = heap Contract<Columns, Rows, AddMul, Stable, float32, float32>(); return c.prepare(); }
+
+    /** Max pooling over window `g`, padding taps skipped. */
+    public static #PoolPlan<float32> maxPool(Window g) { return heap StencilPlan<MaxWindow, float32>(g, PoolForms.MAX, 0L, 0L); }
+
+    /** Average pooling over window `g`, dividing by the whole window when `includePad`, else by the taps inside the input. */
+    public static #PoolPlan<float32> avgPool(Window g, boolean includePad) {
+        if (includePad) { return heap StencilPlan<AvgWindow, float32>(g, PoolForms.AVG, 0L, 0L); }
+        return heap StencilPlan<AvgInside, float32>(g, PoolForms.AVG_INSIDE, 0L, 0L);
+    }
+
+    /** Adaptive average pooling to `oh` by `ow`; 1 by 1 is global average pooling. */
+    public static #PoolPlan<float32> adaptiveAvgPool(int64 oh, int64 ow) {
+        Window g #= heap Window();
+        return heap StencilPlan<AvgInside, float32>(g, PoolForms.ADAPTIVE_AVG, oh, ow);
+    }
+
+    /** Adaptive max pooling to `oh` by `ow`. */
+    public static #PoolPlan<float32> adaptiveMaxPool(int64 oh, int64 ow) {
+        Window g #= heap Window();
+        return heap StencilPlan<MaxWindow, float32>(g, PoolForms.ADAPTIVE_MAX, oh, ow);
+    }
 
     /** Convolution under order contract `O` over window `g`: each output its bias plus the sum over its group's input channels and the taps of input times weight. */
     public static #ConvPlan<float32> conv<O>(Window g, int64 inCh, int64 outCh, int64 groups) {

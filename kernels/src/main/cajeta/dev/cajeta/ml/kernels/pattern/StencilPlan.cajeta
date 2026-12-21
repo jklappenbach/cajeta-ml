@@ -3,22 +3,50 @@ package dev.cajeta.ml.kernels.pattern;
 import cajeta.lang.String;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.ml.kernels.nn.Pool;
 
-/** A prepared {@link Stencil}. */
-public final class StencilPlan<W, E> implements WindowPlan<E> {
+/** A prepared {@link Stencil}, and pooling as a stencil with a window piece (kernel-patterns spec 15.2.15): `kind` one of {@link PoolForms}'s; a caller's piece runs forward only. */
+public final class StencilPlan<W, E> implements WindowPlan<E>, PoolPlan<E> {
     StencilItems<W, E> items;
     Window g;
+    int32 kind;
+    int64 ah;
+    int64 aw;
+    String last;
 
     public StencilPlan() {
         this.items #= heap StencilItems<W, E>();
         String k #= this.items.kernel();
         RawPlan check #= Raw.prepare(k);
         this.g #= heap Window();
+        this.kind = PoolForms.PIECE;
+        this.ah = 0L;
+        this.aw = 0L;
+        this.last #= this.items.kernel();
+    }
+
+    /** Pooling of `kind` over window `g`, or for the adaptive kinds to `oh` by `ow` outputs. */
+    public StencilPlan(Window g, int32 kind, int64 oh, int64 ow) {
+        this.items #= heap StencilItems<W, E>();
+        String k #= this.items.kernel();
+        RawPlan check #= Raw.prepare(k);
+        this.g #= g.copy();
+        this.kind = kind;
+        this.ah = oh;
+        this.aw = ow;
+        if (this.adaptive() != 0 && (oh < 1L || ow < 1L)) { throw heap XpuLaunchException("Pool: adaptive output " + oh + "x" + ow + "; each axis takes at least 1"); }
+        this.last #= this.items.kernel();
     }
 
     public void window(Window g) { this.g #= g.copy(); }
 
-    public #String kernel() { return this.items.kernel(); }
+    uint32 adaptive() {
+        if (this.kind == PoolForms.ADAPTIVE_AVG || this.kind == PoolForms.ADAPTIVE_MAX) { return 1; }
+        return 0;
+    }
+
+    public #String kernel() { return this.last.clone(); }
 
     /** Refused: a stencil reads its planes directly. */
     public void bind(ViewArgs args) { args.expect(ViewArgs.ROWS); }
@@ -27,9 +55,88 @@ public final class StencilPlan<W, E> implements WindowPlan<E> {
 
     public int64 selections() { return 1L; }
 
+    public int64 outH(int64 h) {
+        if (this.adaptive() != 0) { return this.ah; }
+        Window w = this.g;
+        return w.outH(h);
+    }
+
+    public int64 outW(int64 wd) {
+        if (this.adaptive() != 0) { return this.aw; }
+        Window w = this.g;
+        return w.outW(wd);
+    }
+
     public void run(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, int64 planes, int64 h, int64 wd, int64 oh, int64 ow) {
         Window w = this.g;
+        this.last #= this.items.kernel();
         this.items.runOn(s, out, x, (uint32) planes, (uint32) h, (uint32) wd, (uint32) oh, (uint32) ow, w.kh(), w.kw(), w.strideH(), w.strideW(),
-            w.padH(), w.padW(), w.dilationH(), w.dilationW());
+            w.padH(), w.padW(), w.dilationH(), w.dilationW(), this.adaptive());
+    }
+
+    /** Refuses a problem whose input or output is 2^32 elements or more. */
+    void limits(int64 planes, int64 h, int64 wd) {
+        if (planes * h * wd >= 4294967296L || planes * this.outH(h) * this.outW(wd) >= 4294967296L) {
+            throw heap XpuLaunchException("Pool: the input of " + (planes * h * wd) + " elements or its output is 2^32 or more");
+        }
+    }
+
+    /** Whether `nn/Pool`'s kernel is this pooling: an average counting padding over a square window with one stride and padding and no dilation, or an adaptive average. */
+    boolean byPool() {
+        if (this.kind == PoolForms.ADAPTIVE_AVG) { return true; }
+        Window w = this.g;
+        return this.kind == PoolForms.AVG && w.kh() == w.kw() && w.strideH() == w.strideW() && w.padH() == w.padW() && w.dilationH() == 1
+            && w.dilationW() == 1;
+    }
+
+    public void forward(KernelStream s, KernelBuffer<E> y, KernelBuffer<E> x, int64 planes, int64 h, int64 wd) {
+        this.limits(planes, h, wd);
+        if (this.byPool()) {
+            Window w = this.g;
+            if (this.kind == PoolForms.ADAPTIVE_AVG) {
+                this.last #= "adaptive2d_float32";
+                Pool.adaptive<E>(y, x, 1L, planes, h, wd, this.ah, this.aw);
+            } else {
+                this.last #= "avg2d_float32";
+                Pool.avg<E>(y, x, 1L, planes, h, wd, w.outH(h), w.outW(wd), w.kh(), w.strideH(), w.padH());
+            }
+            return;
+        }
+        this.run(s, y, x, planes, h, wd, this.outH(h), this.outW(wd));
+    }
+
+    public void forwardArg(KernelStream s, KernelBuffer<E> y, KernelBuffer<int32> arg, KernelBuffer<E> x, int64 planes, int64 h, int64 wd) {
+        if (this.kind != PoolForms.MAX && this.kind != PoolForms.ADAPTIVE_MAX) { throw heap XpuLaunchException("Pool: forwardArg is max pooling's"); }
+        this.limits(planes, h, wd);
+        this.last #= "poolMaxArg_float32";
+        if (this.adaptive() != 0) { this.last #= "poolMaxArgAdaptive_float32"; }
+        else if (PoolForms.plain(this.g)) { this.last #= "poolMaxArgPlain_float32"; }
+        PoolForms.maxArgOn<E>(s, y, arg, x, planes, h, wd, this.outH(h), this.outW(wd), this.g, this.adaptive());
+    }
+
+    public void back(KernelStream s, KernelBuffer<E> dx, KernelBuffer<E> dy, KernelBuffer<int32> arg, int64 planes, int64 h, int64 wd) {
+        this.limits(planes, h, wd);
+        if (this.kind == PoolForms.PIECE) { throw heap XpuLaunchException("Pool: a caller's window piece runs forward only"); }
+        if (this.kind == PoolForms.MAX || this.kind == PoolForms.ADAPTIVE_MAX) {
+            if (arg == null) { throw heap XpuLaunchException("Pool: max pooling's back reads the winners forwardArg wrote; arg is null"); }
+            this.last #= "poolMaxBack_float32";
+            if (this.adaptive() != 0) { this.last #= "poolMaxBackAdaptive_float32"; }
+            else if (PoolForms.plain(this.g)) { this.last #= "poolMaxBackPlain_float32"; }
+            PoolForms.maxBackOn<E>(s, dx, dy, arg, planes, h, wd, this.outH(h), this.outW(wd), this.g, this.adaptive());
+            return;
+        }
+        if (this.byPool()) {
+            Window w = this.g;
+            if (this.kind == PoolForms.ADAPTIVE_AVG) {
+                this.last #= "adaptiveBack_float32";
+                Pool.adaptiveBackward<E>(dx, dy, 1L, planes, h, wd, this.ah, this.aw);
+            } else {
+                this.last #= "avgBack_float32";
+                Pool.avgBackward<E>(dx, dy, 1L, planes, h, wd, w.outH(h), w.outW(wd), w.kh(), w.strideH(), w.padH());
+            }
+            return;
+        }
+        this.last #= "poolAvgBack_float32";
+        PoolForms.avgBackOn<E>(s, dx, dy, planes, h, wd, this.outH(h), this.outW(wd), this.g, this.kind);
     }
 }

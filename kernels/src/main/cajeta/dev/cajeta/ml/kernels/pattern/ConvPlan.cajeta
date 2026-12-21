@@ -10,4 +10,16 @@ public interface ConvPlan<E> extends Plan {
 
     /** `y` (n, outCh, oh, ow) from `x` (n, inCh, h, wd), `w` (outCh, inCh / groups, kh, kw) and `b` (outCh, or null); the extents from the window; queued on `s`. */
     void forward(KernelStream s, KernelBuffer<E> y, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b, int64 n, int64 h, int64 wd);
+
+    /** `dx` (n, inCh, h, wd), the input's gradient from the output's `dy` and the weight `w`: transposed convolution's forward pass. Queued on `s`. */
+    void backInput(KernelStream s, KernelBuffer<E> dx, KernelBuffer<E> dy, KernelBuffer<E> w, int64 n, int64 h, int64 wd);
+
+    /** `dw` (outCh, inCh / groups, kh, kw), the weight's gradient from the input `x` and the output's `dy`, its partial sums joined in a fixed order. Queued on `s`. */
+    void backWeight(KernelStream s, KernelBuffer<E> dw, KernelBuffer<E> x, KernelBuffer<E> dy, int64 n, int64 h, int64 wd);
+
+    /** `db` (outCh), the bias's gradient from the output's `dy`, summed in a fixed order. Queued on `s`. */
+    void backBias(KernelStream s, KernelBuffer<E> db, KernelBuffer<E> dy, int64 n, int64 h, int64 wd);
+
+    /** The kernels the last gradient ran, joined by `+`. */
+    #String backKernel();
 }

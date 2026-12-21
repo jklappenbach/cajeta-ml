@@ -1,0 +1,249 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.ConvPlan;
+import dev.cajeta.ml.kernels.pattern.Exact;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.Stable;
+import dev.cajeta.ml.kernels.pattern.Window;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 9f.1.1 and 9f.1.2: the convolution gradients under `Exact` bit for bit against the host, under `Stable` within tolerance and the same bits on a second run, and the input gradient against transposed convolution on the host. */
+public class PatternConvBackTest {
+    public PatternConvBackTest() { return; }
+
+    /** The input gradient in the exact order: for each input, its group's outputs, rows and columns in turn, each product added unfused. */
+    static #float32[] hostIn(float32[] dy, float32[] wt, int64 n, int64 c, int64 h, int64 wd, int64 oc, int64 groups, Window g, int64 oh, int64 ow) {
+        float32[] dx = heap float32[n * c * h * wd];
+        int64 cg = c / groups;
+        int64 og = oc / groups;
+        int64 kh = (int64) g.kh();
+        int64 kw = (int64) g.kw();
+        int64 t = 0L;
+        while (t < n * c * h * wd) {
+            int64 iw = t % wd;
+            int64 ih = (t / wd) % h;
+            int64 ci = (t / (wd * h)) % c;
+            int64 bn = t / (wd * h * c);
+            float32 acc = 0.0f;
+            int64 j = 0L;
+            while (j < og) {
+                int64 o = (ci / cg) * og + j;
+                int64 a = 0L;
+                while (a < kh) {
+                    int64 yn = ih + (int64) g.padH() - a * (int64) g.dilationH();
+                    if (yn >= 0L && yn % (int64) g.strideH() == 0L && yn / (int64) g.strideH() < oh) {
+                        int64 y = yn / (int64) g.strideH();
+                        int64 e = 0L;
+                        while (e < kw) {
+                            int64 xn = iw + (int64) g.padW() - e * (int64) g.dilationW();
+                            if (xn >= 0L && xn % (int64) g.strideW() == 0L && xn / (int64) g.strideW() < ow) {
+                                int64 xx = xn / (int64) g.strideW();
+                                float32 p = dy[((bn * oc + o) * oh + y) * ow + xx] * wt[((o * cg + ci % cg) * kh + a) * kw + e];
+                                acc = acc + p;
+                            }
+                            e = e + 1L;
+                        }
+                    }
+                    a = a + 1L;
+                }
+                j = j + 1L;
+            }
+            dx[t] = acc;
+            t = t + 1L;
+        }
+        return #dx;
+    }
+
+    /** The weight gradient in the exact order: for each weight, the images, rows and columns in turn. */
+    static #float32[] hostWeight(float32[] x, float32[] dy, int64 n, int64 c, int64 h, int64 wd, int64 oc, int64 groups, Window g, int64 oh, int64 ow) {
+        int64 cg = c / groups;
+        int64 og = oc / groups;
+        int64 kh = (int64) g.kh();
+        int64 kw = (int64) g.kw();
+        float32[] dw = heap float32[oc * cg * kh * kw];
+        int64 t = 0L;
+        while (t < oc * cg * kh * kw) {
+            int64 e = t % kw;
+            int64 a = (t / kw) % kh;
+            int64 j = (t / (kw * kh)) % cg;
+            int64 o = t / (kw * kh * cg);
+            int64 ci = (o / og) * cg + j;
+            float32 acc = 0.0f;
+            int64 bn = 0L;
+            while (bn < n) {
+                int64 y = 0L;
+                while (y < oh) {
+                    int64 ih = y * (int64) g.strideH() - (int64) g.padH() + a * (int64) g.dilationH();
+                    int64 xx = 0L;
+                    while (xx < ow) {
+                        int64 iw = xx * (int64) g.strideW() - (int64) g.padW() + e * (int64) g.dilationW();
+                        if (ih >= 0L && ih < h && iw >= 0L && iw < wd) {
+                            float32 p = dy[((bn * oc + o) * oh + y) * ow + xx] * x[((bn * c + ci) * h + ih) * wd + iw];
+                            acc = acc + p;
+                        }
+                        xx = xx + 1L;
+                    }
+                    y = y + 1L;
+                }
+                bn = bn + 1L;
+            }
+            dw[t] = acc;
+            t = t + 1L;
+        }
+        return #dw;
+    }
+
+    /** The bias gradient: for each output channel, the images, rows and columns in turn. */
+    static #float32[] hostBias(float32[] dy, int64 n, int64 oc, int64 oh, int64 ow) {
+        float32[] db = heap float32[oc];
+        int64 o = 0L;
+        while (o < oc) {
+            float32 acc = 0.0f;
+            int64 bn = 0L;
+            while (bn < n) {
+                int64 i = 0L;
+                while (i < oh * ow) { acc = acc + dy[(bn * oc + o) * oh * ow + i]; i = i + 1L; }
+                bn = bn + 1L;
+            }
+            db[o] = acc;
+            o = o + 1L;
+        }
+        return #db;
+    }
+
+    /** Transposed convolution of `dy` by `wt` on the host, each output's products scattered to the inputs its window reads. */
+    static #float32[] transposed(float32[] dy, float32[] wt, int64 n, int64 c, int64 h, int64 wd, int64 oc, int64 groups, Window g, int64 oh, int64 ow) {
+        float32[] dx = heap float32[n * c * h * wd];
+        int64 cg = c / groups;
+        int64 og = oc / groups;
+        int64 kh = (int64) g.kh();
+        int64 kw = (int64) g.kw();
+        int64 t = 0L;
+        while (t < n * oc * oh * ow) {
+            int64 xx = t % ow;
+            int64 y = (t / ow) % oh;
+            int64 o = (t / (ow * oh)) % oc;
+            int64 bn = t / (ow * oh * oc);
+            int64 j = 0L;
+            while (j < cg) {
+                int64 ci = (o / og) * cg + j;
+                int64 a = 0L;
+                while (a < kh) {
+                    int64 ih = y * (int64) g.strideH() - (int64) g.padH() + a * (int64) g.dilationH();
+                    int64 e = 0L;
+                    while (e < kw) {
+                        int64 iw = xx * (int64) g.strideW() - (int64) g.padW() + e * (int64) g.dilationW();
+                        if (ih >= 0L && ih < h && iw >= 0L && iw < wd) {
+                            int64 at = ((bn * c + ci) * h + ih) * wd + iw;
+                            dx[at] = dx[at] + dy[t] * wt[((o * cg + j) * kh + a) * kw + e];
+                        }
+                        e = e + 1L;
+                    }
+                    a = a + 1L;
+                }
+                j = j + 1L;
+            }
+            t = t + 1L;
+        }
+        return #dx;
+    }
+
+    /** `got` equals `want` bit for bit. */
+    static void sameBits(String what, KernelBuffer<float32> got, float32[] want) {
+        float32[] h = heap float32[want.count()];
+        got.download(h);
+        int64 i = 0L;
+        while (i < want.count()) {
+            boolean ok = PatternReduceTest.sameBits(h[i], want[i]);
+            if (!ok) { System.stdout.println(what + " at " + i + ": got " + h[i] + " want " + want[i]); }
+            Assert.isTrue(ok);
+            i = i + 1L;
+        }
+    }
+
+    /** `a` and `b` hold the same bits. */
+    static void repeat(String what, KernelBuffer<float32> a, KernelBuffer<float32> b, int64 n) {
+        float32[] hb = heap float32[n];
+        b.download(hb);
+        PatternConvBackTest.sameBits(what, a, hb);
+    }
+
+    /** One problem's three gradients under both contracts, and the input gradient against transposed convolution. */
+    static void back(String what, Window g, int64 n, int64 c, int64 oc, int64 groups, int64 h, int64 wd) {
+        int64 oh = g.outH(h);
+        int64 ow = g.outW(wd);
+        int64 nx = n * c * h * wd;
+        int64 ny = n * oc * oh * ow;
+        int64 nw = oc * (c / groups) * (int64) g.kh() * (int64) g.kw();
+        float32[] hx #= PatternChainTest.values(nx, 3L);
+        float32[] hw #= PatternChainTest.values(nw, 11L);
+        float32[] hy #= PatternChainTest.values(ny, 29L);
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) nx);
+        KernelBuffer<float32> wt = heap KernelBuffer<float32>((uint64) nw);
+        KernelBuffer<float32> dy = heap KernelBuffer<float32>((uint64) ny);
+        x.upload(hx);
+        wt.upload(hw);
+        dy.upload(hy);
+        KernelBuffer<float32> dxe = heap KernelBuffer<float32>((uint64) nx);
+        KernelBuffer<float32> dxs = heap KernelBuffer<float32>((uint64) nx);
+        KernelBuffer<float32> dxs2 = heap KernelBuffer<float32>((uint64) nx);
+        KernelBuffer<float32> dwe = heap KernelBuffer<float32>((uint64) nw);
+        KernelBuffer<float32> dws = heap KernelBuffer<float32>((uint64) nw);
+        KernelBuffer<float32> dws2 = heap KernelBuffer<float32>((uint64) nw);
+        KernelBuffer<float32> dbe = heap KernelBuffer<float32>((uint64) oc);
+        KernelBuffer<float32> dbs = heap KernelBuffer<float32>((uint64) oc);
+        ConvPlan<float32> pe #= Patterns.conv<Exact>(g, c, oc, groups);
+        ConvPlan<float32> ps #= Patterns.conv<Stable>(g, c, oc, groups);
+        KernelStream s #= KernelStream.current();
+        pe.backInput(s, dxe, dy, wt, n, h, wd);
+        pe.backWeight(s, dwe, x, dy, n, h, wd);
+        pe.backBias(s, dbe, dy, n, h, wd);
+        ps.backInput(s, dxs, dy, wt, n, h, wd);
+        String ki #= ps.backKernel();
+        ps.backWeight(s, dws, x, dy, n, h, wd);
+        String kw #= ps.backKernel();
+        ps.backBias(s, dbs, dy, n, h, wd);
+        ps.backInput(s, dxs2, dy, wt, n, h, wd);
+        ps.backWeight(s, dws2, x, dy, n, h, wd);
+        s.sync();
+        System.stdout.println("conv back " + what + ": " + ki + ", " + kw);
+        PatternConvBackTest.sameBits("back input exact " + what, dxe, PatternConvBackTest.hostIn(hy, hw, n, c, h, wd, oc, groups, g, oh, ow));
+        PatternConvBackTest.sameBits("back weight exact " + what, dwe, PatternConvBackTest.hostWeight(hx, hy, n, c, h, wd, oc, groups, g, oh, ow));
+        PatternConvBackTest.sameBits("back bias exact " + what, dbe, PatternConvBackTest.hostBias(hy, n, oc, oh, ow));
+        PatternContractTest.close("back input stable " + what, dxs, dxe, nx);
+        PatternContractTest.close("back weight stable " + what, dws, dwe, nw);
+        PatternContractTest.close("back bias stable " + what, dbs, dbe, oc);
+        PatternConvBackTest.repeat("back input repeats " + what, dxs, dxs2, nx);
+        PatternConvBackTest.repeat("back weight repeats " + what, dws, dws2, nw);
+        float32[] tr #= PatternConvBackTest.transposed(hy, hw, n, c, h, wd, oc, groups, g, oh, ow);
+        KernelBuffer<float32> tb = heap KernelBuffer<float32>((uint64) nx);
+        tb.upload(tr);
+        PatternContractTest.close("back input against transposed convolution " + what, dxe, tb, nx);
+    }
+
+    @Test
+    public void theGradientsMatchTheHostAndRepeatOnTheDevice() {
+        int64[] m #= ValueCheck.mark();
+        Window g3 #= Window.of(3, 3);
+        g3.pad(1, 1);
+        PatternConvBackTest.back("3x3", g3, 2L, 4L, 6L, 1L, 9L, 8L);
+        Window g5 #= Window.of(5, 5);
+        g5.stride(2, 2);
+        g5.pad(2, 2);
+        PatternConvBackTest.back("5x5 stride 2", g5, 2L, 3L, 5L, 1L, 11L, 12L);
+        Window ga #= Window.of(3, 3);
+        ga.stride(2, 1);
+        ga.pad(1, 0);
+        ga.dilate(1, 2);
+        PatternConvBackTest.back("per-axis, groups 2", ga, 2L, 4L, 6L, 2L, 14L, 13L);
+        Window gd #= Window.of(3, 3);
+        gd.pad(1, 1);
+        PatternConvBackTest.back("depthwise", gd, 2L, 5L, 5L, 5L, 9L, 11L);
+        ValueCheck.credit(m);
+    }
+}

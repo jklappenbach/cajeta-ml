@@ -1,0 +1,326 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+
+/**
+ * Pooling's forms beside {@link StencilItems}'s forward (kernel-patterns spec 15.2.12 to 15.2.14):
+ * max pooling with each output's winning position, and the backward gathers, one work item an
+ * input summing the outputs that read it in a fixed order, so a result repeats on a device.
+ * A window is a {@link Window}'s, or with `adaptive` set each output's rows
+ * `floor(y h / oh) .. ceil((y + 1) h / oh)` and columns likewise.
+ */
+public final class PoolForms {
+    public PoolForms() { return; }
+
+    /** The kinds of {@link StencilPlan}: a caller's piece (forward only), max, average over the window, average over the taps inside, and the adaptive two. */
+    public static final int32 PIECE = 0;
+    public static final int32 MAX = 1;
+    public static final int32 AVG = 2;
+    public static final int32 AVG_INSIDE = 3;
+    public static final int32 ADAPTIVE_AVG = 4;
+    public static final int32 ADAPTIVE_MAX = 5;
+
+    /** Max pooling over a window, one work item an output: the first greatest tap inside the plane in row order, and its position in the plane (-1 and 0 for none). */
+    @Kernel
+    public static void poolMaxArg<E>(KernelBuffer<E> out, KernelBuffer<int32> arg, KernelBuffer<E> x, uint32 planes, uint32 h, uint32 wd, uint32 oh,
+            uint32 ow, int32 kh, int32 kw, int32 sh, int32 sw, int32 ph, int32 pw, int32 dh, int32 dw) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < planes * oh * ow) {
+            uint32 xx = t % ow;
+            uint32 q = t / ow;
+            uint32 y = q % oh;
+            uint32 plane = q / oh;
+            uint32 pb = plane * h * wd;
+            float32 best = 0.0f;
+            int32 pos = 0 - 1;
+            int32 a = 0;
+            while (a < kh) {
+                int32 ih = (int32) y * sh - ph + a * dh;
+                if (ih >= 0 && ih < (int32) h) {
+                    int32 e = 0;
+                    while (e < kw) {
+                        int32 iw = (int32) xx * sw - pw + e * dw;
+                        if (iw >= 0 && iw < (int32) wd) {
+                            int32 at = ih * (int32) wd + iw;
+                            float32 v = (float32) x[pb + (uint32) at];
+                            if (pos < 0 || v > best) { best = v; pos = at; }
+                        }
+                        e = e + 1;
+                    }
+                }
+                a = a + 1;
+            }
+            out[t] = (E) best;
+            arg[t] = pos;
+        }
+    }
+
+    /** Max pooling over a square window of one stride and padding, undilated: {@link dev.cajeta.ml.kernels.nn.Pool}'s `max2d` with the winner's position in its plane as int32. */
+    @Kernel
+    public static void poolMaxArgPlain<E>(KernelBuffer<E> out, KernelBuffer<int32> arg, KernelBuffer<E> x, uint32 planes, uint32 h, uint32 wd,
+            uint32 oh, uint32 ow, int32 k, int32 stride, int32 pad) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < planes * oh * ow) {
+            uint32 xx = t % ow;
+            uint32 q = t / ow;
+            uint32 y = q % oh;
+            uint32 plane = q / oh;
+            boolean seen = false;
+            float32 best = 0.0f;
+            uint32 bestIdx = 0;
+            int32 a = 0;
+            while (a < k) {
+                int32 ih = (int32) y * stride - pad + a;
+                if (ih >= 0 && ih < (int32) h) {
+                    int32 e = 0;
+                    while (e < k) {
+                        int32 iw = (int32) xx * stride - pad + e;
+                        if (iw >= 0 && iw < (int32) wd) {
+                            uint32 xi = (plane * h + (uint32) ih) * wd + (uint32) iw;
+                            float32 v = (float32) x[xi];
+                            if (!seen || v > best) { best = v; bestIdx = xi; seen = true; }
+                        }
+                        e = e + 1;
+                    }
+                }
+                a = a + 1;
+            }
+            out[t] = (E) best;
+            int32 pos = 0 - 1;
+            if (seen) { pos = (int32) (bestIdx - plane * h * wd); }
+            arg[t] = pos;
+        }
+    }
+
+    /** Max pooling's input gradient over a square window of one stride and padding, undilated: {@link dev.cajeta.ml.kernels.nn.Pool}'s `maxBack` on int32 positions. */
+    @Kernel
+    public static void poolMaxBackPlain<E>(KernelBuffer<E> dx, KernelBuffer<E> dy, KernelBuffer<int32> arg, uint32 planes, uint32 h, uint32 wd,
+            uint32 oh, uint32 ow, int32 k, int32 stride, int32 pad) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < planes * h * wd) {
+            uint32 iw = t % wd;
+            uint32 q = t / wd;
+            uint32 ih = q % h;
+            uint32 plane = q / h;
+            int32 pos = (int32) (ih * wd + iw);
+            float32 acc = 0.0f;
+            int32 a = 0;
+            while (a < k) {
+                int32 yn = (int32) ih + pad - a;
+                if (yn >= 0 && yn - (yn / stride) * stride == 0 && yn / stride < (int32) oh) {
+                    uint32 y = (uint32) (yn / stride);
+                    int32 e = 0;
+                    while (e < k) {
+                        int32 xn = (int32) iw + pad - e;
+                        if (xn >= 0 && xn - (xn / stride) * stride == 0 && xn / stride < (int32) ow) {
+                            uint32 gi = (plane * oh + y) * ow + (uint32) (xn / stride);
+                            if (arg[gi] == pos) { acc = acc + (float32) dy[gi]; }
+                        }
+                        e = e + 1;
+                    }
+                }
+                a = a + 1;
+            }
+            dx[t] = (E) acc;
+        }
+    }
+
+    /** Whether window `g` is square with one stride and padding and no dilation. */
+    public static boolean plain(Window g) {
+        return g.kh() == g.kw() && g.strideH() == g.strideW() && g.padH() == g.padW() && g.dilationH() == 1 && g.dilationW() == 1;
+    }
+
+    /** Max pooling over adaptive windows, one work item an output: as {@link #poolMaxArg} over rows `floor(y h / oh) .. ceil((y + 1) h / oh)` and columns likewise. */
+    @Kernel
+    public static void poolMaxArgAdaptive<E>(KernelBuffer<E> out, KernelBuffer<int32> arg, KernelBuffer<E> x, uint32 planes, uint32 h, uint32 wd,
+            uint32 oh, uint32 ow) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < planes * oh * ow) {
+            uint32 xx = t % ow;
+            uint32 q = t / ow;
+            uint32 y = q % oh;
+            uint32 plane = q / oh;
+            uint32 pb = plane * h * wd;
+            uint32 h1 = ((y + 1) * h + oh - 1) / oh;
+            uint32 w0 = (xx * wd) / ow;
+            uint32 w1 = ((xx + 1) * wd + ow - 1) / ow;
+            float32 best = 0.0f;
+            int32 pos = 0 - 1;
+            uint32 ih = (y * h) / oh;
+            while (ih < h1) {
+                uint32 iw = w0;
+                while (iw < w1) {
+                    uint32 at = ih * wd + iw;
+                    float32 v = (float32) x[pb + at];
+                    if (pos < 0 || v > best) { best = v; pos = (int32) at; }
+                    iw = iw + 1;
+                }
+                ih = ih + 1;
+            }
+            out[t] = (E) best;
+            arg[t] = pos;
+        }
+    }
+
+    /** Max pooling's input gradient over a window, one work item an input: its taps in turn name the outputs that read it, and each output whose winner it is hands it its gradient. */
+    @Kernel
+    public static void poolMaxBack<E>(KernelBuffer<E> dx, KernelBuffer<E> dy, KernelBuffer<int32> arg, uint32 planes, uint32 h, uint32 wd, uint32 oh,
+            uint32 ow, int32 kh, int32 kw, int32 sh, int32 sw, int32 ph, int32 pw, int32 dh, int32 dw) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < planes * h * wd) {
+            uint32 iw = t % wd;
+            uint32 q = t / wd;
+            uint32 ih = q % h;
+            uint32 plane = q / h;
+            int32 pos = (int32) (ih * wd + iw);
+            float32 acc = 0.0f;
+            int32 a = 0;
+            while (a < kh) {
+                int32 yn = (int32) ih + ph - a * dh;
+                if (yn >= 0 && yn - (yn / sh) * sh == 0 && yn / sh < (int32) oh) {
+                    uint32 rb = (plane * oh + (uint32) (yn / sh)) * ow;
+                    int32 e = 0;
+                    while (e < kw) {
+                        int32 xn = (int32) iw + pw - e * dw;
+                        if (xn >= 0 && xn - (xn / sw) * sw == 0 && xn / sw < (int32) ow) {
+                            uint32 o = rb + (uint32) (xn / sw);
+                            if (arg[o] == pos) { acc = acc + (float32) dy[o]; }
+                        }
+                        e = e + 1;
+                    }
+                }
+                a = a + 1;
+            }
+            dx[t] = (E) acc;
+        }
+    }
+
+    /** Max pooling's input gradient over adaptive windows: each output whose window holds the input and whose winner it is hands it its gradient, the outputs in row order. */
+    @Kernel
+    public static void poolMaxBackAdaptive<E>(KernelBuffer<E> dx, KernelBuffer<E> dy, KernelBuffer<int32> arg, uint32 planes, uint32 h, uint32 wd,
+            uint32 oh, uint32 ow) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < planes * h * wd) {
+            uint32 iw = t % wd;
+            uint32 q = t / wd;
+            uint32 ih = q % h;
+            uint32 plane = q / h;
+            int32 pos = (int32) (ih * wd + iw);
+            float32 acc = 0.0f;
+            uint32 y = 0;
+            while (y < oh) {
+                if (ih >= (y * h) / oh && ih < ((y + 1) * h + oh - 1) / oh) {
+                    uint32 xx = 0;
+                    while (xx < ow) {
+                        if (iw >= (xx * wd) / ow && iw < ((xx + 1) * wd + ow - 1) / ow) {
+                            uint32 o = (plane * oh + y) * ow + xx;
+                            if (arg[o] == pos) { acc = acc + (float32) dy[o]; }
+                        }
+                        xx = xx + 1;
+                    }
+                }
+                y = y + 1;
+            }
+            dx[t] = (E) acc;
+        }
+    }
+
+    /** The taps of an output's window inside the plane along one axis: from `i0`, `k` taps `d` apart, within `[0, n)`. */
+    @Device
+    static int32 inside(int32 i0, int32 k, int32 d, uint32 n) {
+        int32 c = 0;
+        int32 a = 0;
+        while (a < k) {
+            int32 i = i0 + a * d;
+            if (i >= 0 && i < (int32) n) { c = c + 1; }
+            a = a + 1;
+        }
+        return c;
+    }
+
+    /** Average pooling's input gradient over a window, one work item an input: with `inside` 0 the outputs reading it summed, then divided once by the window; with `inside` 1 each output's gradient over the taps inside its window. Taps in turn. */
+    @Kernel
+    public static void poolAvgBack<E>(KernelBuffer<E> dx, KernelBuffer<E> dy, uint32 planes, uint32 h, uint32 wd, uint32 oh, uint32 ow,
+            int32 kh, int32 kw, int32 sh, int32 sw, int32 ph, int32 pw, int32 dh, int32 dw, uint32 inside) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < planes * h * wd) {
+            uint32 iw = t % wd;
+            uint32 q = t / wd;
+            uint32 ih = q % h;
+            uint32 plane = q / h;
+            float32 acc = 0.0f;
+            int32 a = 0;
+            while (a < kh) {
+                int32 yn = (int32) ih + ph - a * dh;
+                if (yn >= 0 && yn - (yn / sh) * sh == 0 && yn / sh < (int32) oh) {
+                    int32 y = yn / sh;
+                    uint32 rb = (plane * oh + (uint32) y) * ow;
+                    int32 rows = 0;
+                    if (inside != 0) { rows = PoolForms.inside(y * sh - ph, kh, dh, h); }
+                    int32 e = 0;
+                    while (e < kw) {
+                        int32 xn = (int32) iw + pw - e * dw;
+                        if (xn >= 0 && xn - (xn / sw) * sw == 0 && xn / sw < (int32) ow) {
+                            int32 xx = xn / sw;
+                            float32 g = (float32) dy[rb + (uint32) xx];
+                            if (inside != 0) { g = g / (float32) (rows * PoolForms.inside(xx * sw - pw, kw, dw, wd)); }
+                            acc = acc + g;
+                        }
+                        e = e + 1;
+                    }
+                }
+                a = a + 1;
+            }
+            if (inside == 0) { acc = acc / (float32) (kh * kw); }
+            dx[t] = (E) acc;
+        }
+    }
+
+    /** {@link #poolMaxArg} or with `adaptive` {@link #poolMaxArgAdaptive}; queued on `s`. */
+    public static void maxArgOn<E>(KernelStream s, KernelBuffer<E> out, KernelBuffer<int32> arg, KernelBuffer<E> x, int64 planes, int64 h, int64 wd,
+            int64 oh, int64 ow, Window g, uint32 adaptive) {
+        uint32 total = (uint32) (planes * oh * ow);
+        if (adaptive != 0) {
+            poolMaxArgAdaptive.launch(s, grid: [(total + 255) / 256], block: [256])(out, arg, x, (uint32) planes, (uint32) h, (uint32) wd, (uint32) oh,
+                (uint32) ow);
+            return;
+        }
+        if (PoolForms.plain(g)) {
+            poolMaxArgPlain.launch(s, grid: [(total + 255) / 256], block: [256])(out, arg, x, (uint32) planes, (uint32) h, (uint32) wd, (uint32) oh,
+                (uint32) ow, g.kh(), g.strideH(), g.padH());
+            return;
+        }
+        poolMaxArg.launch(s, grid: [(total + 255) / 256], block: [256])(out, arg, x, (uint32) planes, (uint32) h, (uint32) wd, (uint32) oh, (uint32) ow,
+            g.kh(), g.kw(), g.strideH(), g.strideW(), g.padH(), g.padW(), g.dilationH(), g.dilationW());
+    }
+
+    /** {@link #poolMaxBack} or with `adaptive` {@link #poolMaxBackAdaptive}; queued on `s`. */
+    public static void maxBackOn<E>(KernelStream s, KernelBuffer<E> dx, KernelBuffer<E> dy, KernelBuffer<int32> arg, int64 planes, int64 h, int64 wd,
+            int64 oh, int64 ow, Window g, uint32 adaptive) {
+        uint32 total = (uint32) (planes * h * wd);
+        if (adaptive != 0) {
+            poolMaxBackAdaptive.launch(s, grid: [(total + 255) / 256], block: [256])(dx, dy, arg, (uint32) planes, (uint32) h, (uint32) wd, (uint32) oh,
+                (uint32) ow);
+            return;
+        }
+        if (PoolForms.plain(g)) {
+            poolMaxBackPlain.launch(s, grid: [(total + 255) / 256], block: [256])(dx, dy, arg, (uint32) planes, (uint32) h, (uint32) wd, (uint32) oh,
+                (uint32) ow, g.kh(), g.strideH(), g.padH());
+            return;
+        }
+        poolMaxBack.launch(s, grid: [(total + 255) / 256], block: [256])(dx, dy, arg, (uint32) planes, (uint32) h, (uint32) wd, (uint32) oh, (uint32) ow,
+            g.kh(), g.kw(), g.strideH(), g.strideW(), g.padH(), g.padW(), g.dilationH(), g.dilationW());
+    }
+
+    /** {@link #poolAvgBack} for `mode` {@link #AVG} or {@link #AVG_INSIDE}; queued on `s`. */
+    public static void avgBackOn<E>(KernelStream s, KernelBuffer<E> dx, KernelBuffer<E> dy, int64 planes, int64 h, int64 wd, int64 oh, int64 ow,
+            Window g, int32 mode) {
+        uint32 total = (uint32) (planes * h * wd);
+        uint32 ins = 0;
+        if (mode == PoolForms.AVG_INSIDE) { ins = 1; }
+        poolAvgBack.launch(s, grid: [(total + 255) / 256], block: [256])(dx, dy, (uint32) planes, (uint32) h, (uint32) wd, (uint32) oh, (uint32) ow,
+            g.kh(), g.kw(), g.strideH(), g.strideW(), g.padH(), g.padW(), g.dilationH(), g.dilationW(), ins);
+    }
+}

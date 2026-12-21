@@ -23,6 +23,7 @@ public final class ConvolvePlan<S, E> implements ConvPlan<E> {
     boolean lastGather;
     boolean lastBias;
     boolean lastPlain;
+    String lastBack;
     int32 forced;
     int64[] keys;
     int32[] picks;
@@ -49,6 +50,7 @@ public final class ConvolvePlan<S, E> implements ConvPlan<E> {
         this.lastGather = false;
         this.lastBias = false;
         this.lastPlain = false;
+        this.lastBack #= "";
         this.forced = 0 - 1;
         this.keys #= heap int64[64];
         this.picks #= heap int32[64];
@@ -216,6 +218,61 @@ public final class ConvolvePlan<S, E> implements ConvPlan<E> {
             this.known = this.known + 1;
         }
         return pick;
+    }
+
+    /** Whether ml's gradient kernels serve this window: one group, undilated, the same stride and padding on both axes. */
+    boolean plainBack() {
+        Window w = this.g;
+        return this.device && this.groups == 1L && w.dilationH() == 1 && w.dilationW() == 1 && w.strideH() == w.strideW() && w.padH() == w.padW();
+    }
+
+    /** Refuses the tensors of a problem of `n` images of `h` by `wd` at 2^32 elements or more. */
+    void limits(int64 n, int64 h, int64 wd) {
+        Window gw = this.g;
+        ConvolvePlan.limit("input", n * this.c * h * wd);
+        ConvolvePlan.limit("output", n * this.oc * gw.outH(h) * gw.outW(wd));
+        ConvolvePlan.limit("weight", this.oc * (this.c / this.groups) * (int64) gw.kh() * (int64) gw.kw());
+    }
+
+    public #String backKernel() { return this.lastBack.clone(); }
+
+    public void backInput(KernelStream s, KernelBuffer<E> dx, KernelBuffer<E> dy, KernelBuffer<E> w, int64 n, int64 h, int64 wd) {
+        this.limits(n, h, wd);
+        Window gw = this.g;
+        int64 oh = gw.outH(h);
+        int64 ow = gw.outW(wd);
+        if (this.plainBack()) {
+            this.lastBack #= "convBackIn_float32";
+            Conv.backwardInput<E>(dx, dy, w, n, this.c, h, wd, this.oc, (int64) gw.kh(), (int64) gw.kw(), oh, ow, gw.strideH(), gw.padH());
+            return;
+        }
+        this.lastBack #= this.items.backInKernel();
+        this.items.backInOn(s, dx, dy, w, (uint32) n, (uint32) this.c, (uint32) h, (uint32) wd, (uint32) this.oc, (uint32) this.groups, gw, (uint32) oh,
+            (uint32) ow);
+    }
+
+    public void backWeight(KernelStream s, KernelBuffer<E> dw, KernelBuffer<E> x, KernelBuffer<E> dy, int64 n, int64 h, int64 wd) {
+        this.limits(n, h, wd);
+        Window gw = this.g;
+        int64 oh = gw.outH(h);
+        int64 ow = gw.outW(wd);
+        if (this.plainBack()) {
+            Conv.backwardWeight<E>(dw, dy, x, n, this.c, h, wd, this.oc, (int64) gw.kh(), (int64) gw.kw(), oh, ow, gw.strideH(), gw.padH());
+            String r #= Conv.lastWeightRoute().clone();
+            if (r.equals("3x3")) { this.lastBack #= "convBackWeight3x3_float32"; }
+            else { this.lastBack #= "convBackWeightSplit_float32+convBackWeightSum_float32"; }
+            return;
+        }
+        this.lastBack #= this.items.backWeightKernel();
+        this.items.backWeightOn(s, dw, x, dy, (uint32) n, (uint32) this.c, (uint32) h, (uint32) wd, (uint32) this.oc, (uint32) this.groups, gw,
+            (uint32) oh, (uint32) ow);
+    }
+
+    public void backBias(KernelStream s, KernelBuffer<E> db, KernelBuffer<E> dy, int64 n, int64 h, int64 wd) {
+        this.limits(n, h, wd);
+        Window gw = this.g;
+        this.lastBack #= this.items.backBiasKernel();
+        this.items.backBiasOn(s, db, dy, (uint32) n, (uint32) this.oc, (uint32) (gw.outH(h) * gw.outW(wd)));
     }
 
     public void forward(KernelStream s, KernelBuffer<E> y, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b, int64 n, int64 h, int64 wd) {

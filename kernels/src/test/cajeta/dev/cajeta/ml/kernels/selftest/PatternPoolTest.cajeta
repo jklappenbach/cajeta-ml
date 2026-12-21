@@ -1,0 +1,276 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.PoolPlan;
+import dev.cajeta.ml.kernels.pattern.Stencil;
+import dev.cajeta.ml.kernels.pattern.StencilPlan;
+import dev.cajeta.ml.kernels.pattern.Window;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 9f.1.3 and 9f.1.4: pooling over `Stencil` against the host, forward and back, adaptive included, and a caller's own window piece forward only. */
+public class PatternPoolTest {
+    public PatternPoolTest() { return; }
+
+    /** Output `o` of `on`'s first input along one axis and its taps and spacing: a window's, or with `adaptive` the floor and ceiling bounds. */
+    static #int64[] span(int64 o, int64 n, int64 on, int64 k, int64 st, int64 p, int64 d, boolean adaptive) {
+        int64[] r = heap int64[3];
+        if (adaptive) {
+            r[0] = (o * n) / on;
+            r[1] = ((o + 1L) * n + on - 1L) / on - r[0];
+            r[2] = 1L;
+        } else {
+            r[0] = o * st - p;
+            r[1] = k;
+            r[2] = d;
+        }
+        return #r;
+    }
+
+    /** The host's pooling: `kind` 1 max (with `arg`), 2 average over the window, 3 over the taps inside, 4 adaptive average, 5 adaptive max. */
+    static #float32[] host(float32[] x, int32[] arg, int32 kind, int64 planes, int64 h, int64 wd, int64 oh, int64 ow, Window g) {
+        boolean adaptive = kind >= 4;
+        boolean max = kind == 1 || kind == 5;
+        float32[] out = heap float32[planes * oh * ow];
+        int64 t = 0L;
+        while (t < planes * oh * ow) {
+            int64 xx = t % ow;
+            int64 y = (t / ow) % oh;
+            int64 plane = t / (ow * oh);
+            int64[] rs #= PatternPoolTest.span(y, h, oh, (int64) g.kh(), (int64) g.strideH(), (int64) g.padH(), (int64) g.dilationH(), adaptive);
+            int64[] cs #= PatternPoolTest.span(xx, wd, ow, (int64) g.kw(), (int64) g.strideW(), (int64) g.padW(), (int64) g.dilationW(), adaptive);
+            float32 acc = 0.0f;
+            int32 pos = 0 - 1;
+            int64 seen = 0L;
+            int64 a = 0L;
+            while (a < rs[1]) {
+                int64 ih = rs[0] + a * rs[2];
+                int64 e = 0L;
+                while (e < cs[1]) {
+                    int64 iw = cs[0] + e * cs[2];
+                    if (ih >= 0L && ih < h && iw >= 0L && iw < wd) {
+                        float32 v = x[(plane * h + ih) * wd + iw];
+                        if (max) {
+                            if (pos < 0 || v > acc) { acc = v; pos = (int32) (ih * wd + iw); }
+                        } else {
+                            acc = acc + v;
+                        }
+                        seen = seen + 1L;
+                    }
+                    e = e + 1L;
+                }
+                a = a + 1L;
+            }
+            if (kind == 2) { acc = acc / (float32) (rs[1] * cs[1]); }
+            if (kind == 3 || kind == 4) { acc = seen == 0L ? 0.0f : acc / (float32) seen; }
+            out[t] = acc;
+            if (max) { arg[t] = pos; }
+            t = t + 1L;
+        }
+        return #out;
+    }
+
+    /** The host's input gradient in the kernels' order: for a window, the input's taps in turn name the outputs that read it (an average counting padding summed, then divided once); for an adaptive window, the outputs in row order. Each output's gradient goes to its winner (max) or over its count (average). */
+    static #float32[] hostBack(float32[] dy, int32[] arg, int32 kind, int64 planes, int64 h, int64 wd, int64 oh, int64 ow, Window g) {
+        boolean adaptive = kind >= 4;
+        boolean max = kind == 1 || kind == 5;
+        float32[] dx = heap float32[planes * h * wd];
+        int64 t = 0L;
+        while (t < planes * h * wd) {
+            int64 iw = t % wd;
+            int64 ih = (t / wd) % h;
+            int64 plane = t / (wd * h);
+            float32 acc = 0.0f;
+            int64 ny = oh;
+            int64 nx = ow;
+            if (!adaptive) {
+                ny = (int64) g.kh();
+                nx = (int64) g.kw();
+            }
+            int64 i = 0L;
+            while (i < ny) {
+                int64 y = i;
+                boolean rowOk = true;
+                if (adaptive) {
+                    rowOk = ih >= (y * h) / oh && ih < ((y + 1L) * h + oh - 1L) / oh;
+                } else {
+                    int64 yn = ih + (int64) g.padH() - i * (int64) g.dilationH();
+                    rowOk = yn >= 0L && yn % (int64) g.strideH() == 0L && yn / (int64) g.strideH() < oh;
+                    y = yn / (int64) g.strideH();
+                }
+                if (rowOk) {
+                    int64 j = 0L;
+                    while (j < nx) {
+                        int64 xx = j;
+                        boolean colOk = true;
+                        if (adaptive) {
+                            colOk = iw >= (xx * wd) / ow && iw < ((xx + 1L) * wd + ow - 1L) / ow;
+                        } else {
+                            int64 xn = iw + (int64) g.padW() - j * (int64) g.dilationW();
+                            colOk = xn >= 0L && xn % (int64) g.strideW() == 0L && xn / (int64) g.strideW() < ow;
+                            xx = xn / (int64) g.strideW();
+                        }
+                        if (colOk) {
+                            int64 o = (plane * oh + y) * ow + xx;
+                            if (max) {
+                                if ((int64) arg[o] == ih * wd + iw) { acc = acc + dy[o]; }
+                            } else if (kind == 2) {
+                                acc = acc + dy[o];
+                            } else {
+                                int64[] rs #= PatternPoolTest.span(y, h, oh, (int64) g.kh(), (int64) g.strideH(), (int64) g.padH(), (int64) g.dilationH(), adaptive);
+                                int64[] cs #= PatternPoolTest.span(xx, wd, ow, (int64) g.kw(), (int64) g.strideW(), (int64) g.padW(), (int64) g.dilationW(), adaptive);
+                                int64 cnt = rs[1] * cs[1];
+                                if (kind == 3) {
+                                    int64 ri = 0L;
+                                    int64 a = 0L;
+                                    while (a < rs[1]) { int64 r = rs[0] + a * rs[2]; if (r >= 0L && r < h) { ri = ri + 1L; } a = a + 1L; }
+                                    int64 ci = 0L;
+                                    int64 e = 0L;
+                                    while (e < cs[1]) { int64 c = cs[0] + e * cs[2]; if (c >= 0L && c < wd) { ci = ci + 1L; } e = e + 1L; }
+                                    cnt = ri * ci;
+                                }
+                                acc = acc + dy[o] / (float32) cnt;
+                            }
+                        }
+                        j = j + 1L;
+                    }
+                }
+                i = i + 1L;
+            }
+            if (kind == 2) { acc = acc / (float32) ((int64) g.kh() * (int64) g.kw()); }
+            dx[t] = acc;
+            t = t + 1L;
+        }
+        return #dx;
+    }
+
+    /** `got` against `want`: bit for bit when `exact`, else within tolerance. */
+    static void check(String what, KernelBuffer<float32> got, float32[] want, boolean exact) {
+        float32[] h = heap float32[want.count()];
+        got.download(h);
+        int64 i = 0L;
+        while (i < want.count()) {
+            boolean ok = PatternReduceTest.sameBits(h[i], want[i]);
+            if (!exact) {
+                float32 d = h[i] - want[i];
+                if (d < 0.0f) { d = 0.0f - d; }
+                float32 m = want[i] < 0.0f ? 0.0f - want[i] : want[i];
+                ok = d <= 0.000002f * (1.0f + m);
+            }
+            if (!ok) { System.stdout.println(what + " at " + i + ": got " + h[i] + " want " + want[i]); }
+            Assert.isTrue(ok);
+            i = i + 1L;
+        }
+    }
+
+    /** One pooling forward and back, `kind` as {@link #host}. */
+    static void pool(String what, PoolPlan<float32> p, int32 kind, Window g, int64 planes, int64 h, int64 wd) {
+        int64 oh = p.outH(h);
+        int64 ow = p.outW(wd);
+        float32[] hx #= PatternChainTest.values(planes * h * wd, 5L);
+        float32[] hy #= PatternChainTest.values(planes * oh * ow, 17L);
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (planes * h * wd));
+        KernelBuffer<float32> dy = heap KernelBuffer<float32>((uint64) (planes * oh * ow));
+        KernelBuffer<float32> y = heap KernelBuffer<float32>((uint64) (planes * oh * ow));
+        KernelBuffer<float32> y2 = heap KernelBuffer<float32>((uint64) (planes * oh * ow));
+        KernelBuffer<int32> arg = heap KernelBuffer<int32>((uint64) (planes * oh * ow));
+        KernelBuffer<float32> dx = heap KernelBuffer<float32>((uint64) (planes * h * wd));
+        x.upload(hx);
+        dy.upload(hy);
+        int32[] ha = heap int32[planes * oh * ow];
+        float32[] want #= PatternPoolTest.host(hx, ha, kind, planes, h, wd, oh, ow, g);
+        KernelStream s #= KernelStream.current();
+        boolean max = kind == 1 || kind == 5;
+        p.forward(s, y, x, planes, h, wd);
+        if (max) { p.forwardArg(s, y2, arg, x, planes, h, wd); }
+        p.back(s, dx, dy, arg, planes, h, wd);
+        s.sync();
+        PatternPoolTest.check(what + " forward", y, want, max);
+        if (max) {
+            PatternPoolTest.check(what + " forwardArg", y2, want, true);
+            int32[] ga = heap int32[planes * oh * ow];
+            arg.download(ga);
+            int64 i = 0L;
+            while (i < ga.count()) { Assert.isTrue(ga[i] == ha[i]); i = i + 1L; }
+        }
+        PatternPoolTest.check(what + " back", dx, PatternPoolTest.hostBack(hy, ha, kind, planes, h, wd, oh, ow, g), max);
+    }
+
+    @Test
+    public void poolingMatchesTheHostForwardAndBack() {
+        int64[] m #= ValueCheck.mark();
+        Window g #= Window.of(3, 3);
+        g.stride(2, 2);
+        g.pad(1, 1);
+        PatternPoolTest.pool("max 3x3/2", Patterns.maxPool(g), 1, g, 6L, 17L, 19L);
+        Window gd #= Window.of(3, 2);
+        gd.stride(1, 2);
+        gd.pad(1, 0);
+        gd.dilate(2, 1);
+        PatternPoolTest.pool("max per-axis", Patterns.maxPool(gd), 1, gd, 3L, 12L, 15L);
+        PatternPoolTest.pool("avg with padding", Patterns.avgPool(g, true), 2, g, 6L, 17L, 19L);
+        PatternPoolTest.pool("avg without padding", Patterns.avgPool(g, false), 3, g, 6L, 17L, 19L);
+        PatternPoolTest.pool("avg with padding, per-axis", Patterns.avgPool(gd, true), 2, gd, 3L, 12L, 15L);
+        Window none #= heap Window();
+        PatternPoolTest.pool("adaptive avg 5x3", Patterns.adaptiveAvgPool(5L, 3L), 4, none, 4L, 13L, 11L);
+        PatternPoolTest.pool("global avg", Patterns.adaptiveAvgPool(1L, 1L), 4, none, 4L, 13L, 11L);
+        PatternPoolTest.pool("adaptive max 4x6", Patterns.adaptiveMaxPool(4L, 6L), 5, none, 4L, 13L, 11L);
+        PatternPoolTest.pool("global max", Patterns.adaptiveMaxPool(1L, 1L), 5, none, 4L, 13L, 11L);
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void aCallersOwnWindowPieceRunsForwardOnly() {
+        int64[] m #= ValueCheck.mark();
+        Stencil<SumSqWindow, float32> st = heap Stencil<SumSqWindow, float32>();
+        StencilPlan<SumSqWindow, float32> p #= st.prepare();
+        Window g #= Window.of(2, 2);
+        g.stride(2, 2);
+        p.window(g);
+        int64 planes = 3L;
+        int64 h = 8L;
+        int64 wd = 6L;
+        float32[] hx #= PatternChainTest.values(planes * h * wd, 7L);
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (planes * h * wd));
+        KernelBuffer<float32> y = heap KernelBuffer<float32>((uint64) (planes * 4L * 3L));
+        x.upload(hx);
+        KernelStream s #= KernelStream.current();
+        p.forward(s, y, x, planes, h, wd);
+        s.sync();
+        float32[] got = heap float32[planes * 12L];
+        y.download(got);
+        int64 t = 0L;
+        while (t < planes * 12L) {
+            int64 xx = t % 3L;
+            int64 yy = (t / 3L) % 4L;
+            int64 plane = t / 12L;
+            float32 want = 0.0f;
+            int64 a = 0L;
+            while (a < 2L) {
+                int64 e = 0L;
+                while (e < 2L) {
+                    float32 v = hx[(plane * h + yy * 2L + a) * wd + xx * 2L + e];
+                    float32 sq = v * v;
+                    want = want + sq;
+                    e = e + 1L;
+                }
+                a = a + 1L;
+            }
+            Assert.isTrue(PatternReduceTest.sameBits(got[t], want));
+            t = t + 1L;
+        }
+        boolean refused = false;
+        try {
+            p.back(s, x, y, null, planes, h, wd);
+        } catch (XpuLaunchException e) {
+            refused = e.getMessage().contains("forward only");
+        }
+        Assert.isTrue(refused);
+        ValueCheck.credit(m);
+    }
+}

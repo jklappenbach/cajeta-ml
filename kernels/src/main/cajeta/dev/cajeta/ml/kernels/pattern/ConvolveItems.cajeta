@@ -54,7 +54,128 @@ public final class ConvolveItems<S, E> {
         }
     }
 
+    /** The input gradient, one work item an input: from 0, its group's outputs, rows and columns in turn, each product of the output's gradient and the weight added unfused. */
+    @Kernel
+    public static void backIn(KernelBuffer<E> dx, KernelBuffer<E> dy, KernelBuffer<E> w, uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oc,
+                              uint32 groups, uint32 kh, uint32 kw, uint32 oh, uint32 ow, int32 sh, int32 sw, int32 ph, int32 pw, int32 dh, int32 dw) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < n * c * h * wd) {
+            uint32 iw = t % wd;
+            uint32 q = t / wd;
+            uint32 ih = q % h;
+            q = q / h;
+            uint32 ci = q % c;
+            uint32 bn = q / c;
+            uint32 cg = c / groups;
+            uint32 og = oc / groups;
+            float32 acc = 0.0f;
+            uint32 j = 0;
+            while (j < og) {
+                uint32 o = (ci / cg) * og + j;
+                uint32 a = 0;
+                while (a < kh) {
+                    int32 yn = (int32) ih + ph - (int32) a * dh;
+                    if (yn >= 0 && yn % sh == 0 && yn / sh < (int32) oh) {
+                        uint32 y = (uint32) (yn / sh);
+                        uint32 e = 0;
+                        while (e < kw) {
+                            int32 xn = (int32) iw + pw - (int32) e * dw;
+                            if (xn >= 0 && xn % sw == 0 && xn / sw < (int32) ow) {
+                                uint32 xx = (uint32) (xn / sw);
+                                acc = S.combine(acc, S.mul((float32) dy[((bn * oc + o) * oh + y) * ow + xx], (float32) w[((o * cg + ci % cg) * kh + a) * kw + e]));
+                            }
+                            e = e + 1;
+                        }
+                    }
+                    a = a + 1;
+                }
+                j = j + 1;
+            }
+            dx[t] = (E) acc;
+        }
+    }
+
+    /** The weight gradient, one work item a weight: from 0, the images, rows and columns in turn, each product of the output's gradient and the input added unfused. */
+    @Kernel
+    public static void backWeight(KernelBuffer<E> dwt, KernelBuffer<E> x, KernelBuffer<E> dy, uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oc,
+                                  uint32 groups, uint32 kh, uint32 kw, uint32 oh, uint32 ow, int32 sh, int32 sw, int32 ph, int32 pw, int32 dh, int32 dw) {
+        uint32 cg = c / groups;
+        uint32 t = KernelThread.globalIdX();
+        if (t < oc * cg * kh * kw) {
+            uint32 e = t % kw;
+            uint32 q = t / kw;
+            uint32 a = q % kh;
+            q = q / kh;
+            uint32 j = q % cg;
+            uint32 o = q / cg;
+            uint32 ci = (o / (oc / groups)) * cg + j;
+            float32 acc = 0.0f;
+            uint32 bn = 0;
+            while (bn < n) {
+                uint32 y = 0;
+                while (y < oh) {
+                    int32 ih = (int32) y * sh - ph + (int32) a * dh;
+                    uint32 xx = 0;
+                    while (xx < ow) {
+                        int32 iw = (int32) xx * sw - pw + (int32) e * dw;
+                        if (ih >= 0 && ih < (int32) h && iw >= 0 && iw < (int32) wd) {
+                            acc = S.combine(acc, S.mul((float32) dy[((bn * oc + o) * oh + y) * ow + xx], (float32) x[((bn * c + ci) * h + (uint32) ih) * wd + (uint32) iw]));
+                        }
+                        xx = xx + 1;
+                    }
+                    y = y + 1;
+                }
+                bn = bn + 1;
+            }
+            dwt[t] = (E) acc;
+        }
+    }
+
+    /** The bias gradient, one work item an output channel: from 0, the images and positions in turn. */
+    @Kernel
+    public static void backBias(KernelBuffer<E> db, KernelBuffer<E> dy, uint32 n, uint32 oc, uint32 p) {
+        uint32 o = KernelThread.globalIdX();
+        if (o < oc) {
+            float32 acc = 0.0f;
+            uint32 bn = 0;
+            while (bn < n) {
+                uint32 i = 0;
+                while (i < p) {
+                    acc = acc + (float32) dy[(bn * oc + o) * p + i];
+                    i = i + 1;
+                }
+                bn = bn + 1;
+            }
+            db[o] = (E) acc;
+        }
+    }
+
     public #String kernel() { return "" + run.registeredName(); }
+
+    public #String backInKernel() { return "" + backIn.registeredName(); }
+    public #String backWeightKernel() { return "" + backWeight.registeredName(); }
+    public #String backBiasKernel() { return "" + backBias.registeredName(); }
+
+    /** {@link #backIn} over window `g`. Queued on `s`. */
+    public void backInOn(KernelStream s, KernelBuffer<E> dx, KernelBuffer<E> dy, KernelBuffer<E> w, uint32 n, uint32 c, uint32 h, uint32 wd,
+                         uint32 oc, uint32 groups, Window g, uint32 oh, uint32 ow) {
+        uint32 total = n * c * h * wd;
+        backIn.launch(s, grid: [(total + 255) / 256], block: [256])(dx, dy, w, n, c, h, wd, oc, groups, (uint32) g.kh(), (uint32) g.kw(), oh, ow,
+            g.strideH(), g.strideW(), g.padH(), g.padW(), g.dilationH(), g.dilationW());
+    }
+
+    /** {@link #backWeight} over window `g`. Queued on `s`. */
+    public void backWeightOn(KernelStream s, KernelBuffer<E> dwt, KernelBuffer<E> x, KernelBuffer<E> dy, uint32 n, uint32 c, uint32 h, uint32 wd,
+                             uint32 oc, uint32 groups, Window g, uint32 oh, uint32 ow) {
+        uint32 total = oc * (c / groups) * (uint32) g.kh() * (uint32) g.kw();
+        backWeight.launch(s, grid: [(total + 255) / 256], block: [256])(dwt, x, dy, n, c, h, wd, oc, groups, (uint32) g.kh(), (uint32) g.kw(), oh, ow,
+            g.strideH(), g.strideW(), g.padH(), g.padW(), g.dilationH(), g.dilationW());
+    }
+
+    /** {@link #backBias}. Queued on `s`. */
+    public void backBiasOn(KernelStream s, KernelBuffer<E> db, KernelBuffer<E> dy, uint32 n, uint32 oc, uint32 p) {
+        backBias.launch(s, grid: [(oc + 255) / 256], block: [256])(db, dy, n, oc, p);
+    }
 
     /** {@link #run} over every output of window `g`; `hasBias` 0 ignores `b`. Queued on `s`. */
     public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b, uint32 hasBias,
