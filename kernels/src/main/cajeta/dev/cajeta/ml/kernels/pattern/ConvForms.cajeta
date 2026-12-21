@@ -1,0 +1,331 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.Barrier;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Shared;
+import cajeta.xpu.Workgroup;
+
+/**
+ * The device forms of {@link Convolve} under `Stable` or `Free` (kernel-patterns spec 15.2.8):
+ * ml's tiled and direct convolutions with groups, an optional bias and per-axis stride, padding
+ * and dilation; a per-plane depthwise form; and the patch gather and output scatter that put a
+ * 1x1 or patch window on the dense GEMM.
+ */
+public final class ConvForms {
+    public ConvForms() { return; }
+
+    /** The forms of {@link ConvolvePlan}: the exact form, the GEMM route, depthwise, tiled and direct. */
+    public static final int32 EXACT = 0;
+    public static final int32 PATCHES = 1;
+    public static final int32 DEPTHWISE = 2;
+    public static final int32 TILED = 3;
+    public static final int32 DIRECT = 4;
+
+    /** The tiled form's weight stage: 16 output channels by a chunk of input channels by the window. */
+    public static final int64 TILE_WORDS = 4096L;
+
+    /** {@link dev.cajeta.ml.kernels.nn.Conv}'s tiled form with groups (a 16-channel tile inside one group), an optional bias (`hasBias` 0 for none) and per-axis stride, padding and dilation. */
+    @Kernel
+    @Occupancy(maxThreads = 256)
+    public static void convTiled<E>(KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b, uint32 hasBias,
+            uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oc, uint32 groups, uint32 kh, uint32 kw, uint32 oh, uint32 ow,
+            int32 sh, int32 sw, int32 ph, int32 pw, int32 dh, int32 dw, uint32 chunk) {
+        Shared<float32> wsh = shared float32[4096];
+        uint32 cg = c / groups;
+        uint32 cBase = ((Workgroup.y() * 16) / (oc / groups)) * cg;
+        uint32 tid = KernelThread.x();
+        uint32 owHalf = (ow + 1) / 2;
+        uint32 p = Workgroup.x() * 256 + tid;
+        uint32 ocBase = Workgroup.y() * 16;
+        uint32 positions = n * oh * owHalf;
+        boolean active = p < positions;
+        uint32 xx0 = 0;
+        uint32 y = 0;
+        uint32 bn = 0;
+        if (active) {
+            xx0 = p % owHalf;
+            uint32 q = p / owHalf;
+            y = q % oh;
+            bn = q / oh;
+        }
+        uint32 xx1 = xx0 + owHalf;
+        boolean col1 = active && xx1 < ow;
+        float32 a0 = 0.0f; float32 a1 = 0.0f; float32 a2 = 0.0f; float32 a3 = 0.0f; float32 a4 = 0.0f; float32 a5 = 0.0f; float32 a6 = 0.0f; float32 a7 = 0.0f; float32 a8 = 0.0f; float32 a9 = 0.0f; float32 a10 = 0.0f; float32 a11 = 0.0f; float32 a12 = 0.0f; float32 a13 = 0.0f; float32 a14 = 0.0f; float32 a15 = 0.0f;
+        float32 c0 = 0.0f; float32 c1 = 0.0f; float32 c2 = 0.0f; float32 c3 = 0.0f; float32 c4 = 0.0f; float32 c5 = 0.0f; float32 c6 = 0.0f; float32 c7 = 0.0f; float32 c8 = 0.0f; float32 c9 = 0.0f; float32 c10 = 0.0f; float32 c11 = 0.0f; float32 c12 = 0.0f; float32 c13 = 0.0f; float32 c14 = 0.0f; float32 c15 = 0.0f;
+        uint32 kk = kh * kw;
+        uint32 ci0 = 0;
+        while (ci0 < cg) {
+            uint32 cn = cg - ci0;
+            if (cn > chunk) { cn = chunk; }
+            uint32 words = cn * kk * 16;
+            uint32 i = tid;
+            while (i < words) {
+                uint32 oo = i % 16;
+                uint32 r = i / 16;
+                uint32 ae = r % kk;
+                uint32 cl = r / kk;
+                uint32 o = ocBase + oo;
+                float32 v = 0.0f;
+                if (o < oc) { v = (float32) w[(o * cg + ci0 + cl) * kk + ae]; }
+                wsh[i] = v;
+                i = i + 256;
+            }
+            Barrier.workgroup();
+            if (active) {
+                uint32 cl = 0;
+                while (cl < cn) {
+                    uint32 rowBase = ((bn * c + cBase + ci0 + cl) * h) * wd;
+                    uint32 a = 0;
+                    while (a < kh) {
+                        int32 ih = (int32) y * sh - ph + (int32) a * dh;
+                        if (ih >= 0 && ih < (int32) h) {
+                            uint32 row = rowBase + (uint32) ih * wd;
+                            uint32 e = 0;
+                            while (e < kw) {
+                                int32 iw0 = (int32) xx0 * sw - pw + (int32) e * dw;
+                                int32 iw1 = (int32) xx1 * sw - pw + (int32) e * dw;
+                                float32 xv0 = 0.0f;
+                                float32 xv1 = 0.0f;
+                                if (iw0 >= 0 && iw0 < (int32) wd) { xv0 = (float32) x[row + (uint32) iw0]; }
+                                if (col1 && iw1 >= 0 && iw1 < (int32) wd) { xv1 = (float32) x[row + (uint32) iw1]; }
+                                uint32 base = (cl * kk + a * kw + e) * 16;
+                                float32 wv = 0.0f;
+                                wv = wsh[base + 0]; a0 = a0 + xv0 * wv; c0 = c0 + xv1 * wv;
+                                wv = wsh[base + 1]; a1 = a1 + xv0 * wv; c1 = c1 + xv1 * wv;
+                                wv = wsh[base + 2]; a2 = a2 + xv0 * wv; c2 = c2 + xv1 * wv;
+                                wv = wsh[base + 3]; a3 = a3 + xv0 * wv; c3 = c3 + xv1 * wv;
+                                wv = wsh[base + 4]; a4 = a4 + xv0 * wv; c4 = c4 + xv1 * wv;
+                                wv = wsh[base + 5]; a5 = a5 + xv0 * wv; c5 = c5 + xv1 * wv;
+                                wv = wsh[base + 6]; a6 = a6 + xv0 * wv; c6 = c6 + xv1 * wv;
+                                wv = wsh[base + 7]; a7 = a7 + xv0 * wv; c7 = c7 + xv1 * wv;
+                                wv = wsh[base + 8]; a8 = a8 + xv0 * wv; c8 = c8 + xv1 * wv;
+                                wv = wsh[base + 9]; a9 = a9 + xv0 * wv; c9 = c9 + xv1 * wv;
+                                wv = wsh[base + 10]; a10 = a10 + xv0 * wv; c10 = c10 + xv1 * wv;
+                                wv = wsh[base + 11]; a11 = a11 + xv0 * wv; c11 = c11 + xv1 * wv;
+                                wv = wsh[base + 12]; a12 = a12 + xv0 * wv; c12 = c12 + xv1 * wv;
+                                wv = wsh[base + 13]; a13 = a13 + xv0 * wv; c13 = c13 + xv1 * wv;
+                                wv = wsh[base + 14]; a14 = a14 + xv0 * wv; c14 = c14 + xv1 * wv;
+                                wv = wsh[base + 15]; a15 = a15 + xv0 * wv; c15 = c15 + xv1 * wv;
+                                e = e + 1;
+                            }
+                        }
+                        a = a + 1;
+                    }
+                    cl = cl + 1;
+                }
+            }
+            Barrier.workgroup();
+            ci0 = ci0 + cn;
+        }
+        if (active) {
+            uint32 plane = oh * ow;
+            uint32 o0 = (bn * oc + ocBase) * plane + y * ow + xx0;
+            if (ocBase + 0 < oc) { out[o0 + 0 * plane] = (E) (a0 + (hasBias != 0 ? (float32) b[ocBase + 0] : 0.0f)); }
+            if (ocBase + 1 < oc) { out[o0 + 1 * plane] = (E) (a1 + (hasBias != 0 ? (float32) b[ocBase + 1] : 0.0f)); }
+            if (ocBase + 2 < oc) { out[o0 + 2 * plane] = (E) (a2 + (hasBias != 0 ? (float32) b[ocBase + 2] : 0.0f)); }
+            if (ocBase + 3 < oc) { out[o0 + 3 * plane] = (E) (a3 + (hasBias != 0 ? (float32) b[ocBase + 3] : 0.0f)); }
+            if (ocBase + 4 < oc) { out[o0 + 4 * plane] = (E) (a4 + (hasBias != 0 ? (float32) b[ocBase + 4] : 0.0f)); }
+            if (ocBase + 5 < oc) { out[o0 + 5 * plane] = (E) (a5 + (hasBias != 0 ? (float32) b[ocBase + 5] : 0.0f)); }
+            if (ocBase + 6 < oc) { out[o0 + 6 * plane] = (E) (a6 + (hasBias != 0 ? (float32) b[ocBase + 6] : 0.0f)); }
+            if (ocBase + 7 < oc) { out[o0 + 7 * plane] = (E) (a7 + (hasBias != 0 ? (float32) b[ocBase + 7] : 0.0f)); }
+            if (ocBase + 8 < oc) { out[o0 + 8 * plane] = (E) (a8 + (hasBias != 0 ? (float32) b[ocBase + 8] : 0.0f)); }
+            if (ocBase + 9 < oc) { out[o0 + 9 * plane] = (E) (a9 + (hasBias != 0 ? (float32) b[ocBase + 9] : 0.0f)); }
+            if (ocBase + 10 < oc) { out[o0 + 10 * plane] = (E) (a10 + (hasBias != 0 ? (float32) b[ocBase + 10] : 0.0f)); }
+            if (ocBase + 11 < oc) { out[o0 + 11 * plane] = (E) (a11 + (hasBias != 0 ? (float32) b[ocBase + 11] : 0.0f)); }
+            if (ocBase + 12 < oc) { out[o0 + 12 * plane] = (E) (a12 + (hasBias != 0 ? (float32) b[ocBase + 12] : 0.0f)); }
+            if (ocBase + 13 < oc) { out[o0 + 13 * plane] = (E) (a13 + (hasBias != 0 ? (float32) b[ocBase + 13] : 0.0f)); }
+            if (ocBase + 14 < oc) { out[o0 + 14 * plane] = (E) (a14 + (hasBias != 0 ? (float32) b[ocBase + 14] : 0.0f)); }
+            if (ocBase + 15 < oc) { out[o0 + 15 * plane] = (E) (a15 + (hasBias != 0 ? (float32) b[ocBase + 15] : 0.0f)); }
+            if (col1) {
+                uint32 o1 = o0 + owHalf;
+                if (ocBase + 0 < oc) { out[o1 + 0 * plane] = (E) (c0 + (hasBias != 0 ? (float32) b[ocBase + 0] : 0.0f)); }
+                if (ocBase + 1 < oc) { out[o1 + 1 * plane] = (E) (c1 + (hasBias != 0 ? (float32) b[ocBase + 1] : 0.0f)); }
+                if (ocBase + 2 < oc) { out[o1 + 2 * plane] = (E) (c2 + (hasBias != 0 ? (float32) b[ocBase + 2] : 0.0f)); }
+                if (ocBase + 3 < oc) { out[o1 + 3 * plane] = (E) (c3 + (hasBias != 0 ? (float32) b[ocBase + 3] : 0.0f)); }
+                if (ocBase + 4 < oc) { out[o1 + 4 * plane] = (E) (c4 + (hasBias != 0 ? (float32) b[ocBase + 4] : 0.0f)); }
+                if (ocBase + 5 < oc) { out[o1 + 5 * plane] = (E) (c5 + (hasBias != 0 ? (float32) b[ocBase + 5] : 0.0f)); }
+                if (ocBase + 6 < oc) { out[o1 + 6 * plane] = (E) (c6 + (hasBias != 0 ? (float32) b[ocBase + 6] : 0.0f)); }
+                if (ocBase + 7 < oc) { out[o1 + 7 * plane] = (E) (c7 + (hasBias != 0 ? (float32) b[ocBase + 7] : 0.0f)); }
+                if (ocBase + 8 < oc) { out[o1 + 8 * plane] = (E) (c8 + (hasBias != 0 ? (float32) b[ocBase + 8] : 0.0f)); }
+                if (ocBase + 9 < oc) { out[o1 + 9 * plane] = (E) (c9 + (hasBias != 0 ? (float32) b[ocBase + 9] : 0.0f)); }
+                if (ocBase + 10 < oc) { out[o1 + 10 * plane] = (E) (c10 + (hasBias != 0 ? (float32) b[ocBase + 10] : 0.0f)); }
+                if (ocBase + 11 < oc) { out[o1 + 11 * plane] = (E) (c11 + (hasBias != 0 ? (float32) b[ocBase + 11] : 0.0f)); }
+                if (ocBase + 12 < oc) { out[o1 + 12 * plane] = (E) (c12 + (hasBias != 0 ? (float32) b[ocBase + 12] : 0.0f)); }
+                if (ocBase + 13 < oc) { out[o1 + 13 * plane] = (E) (c13 + (hasBias != 0 ? (float32) b[ocBase + 13] : 0.0f)); }
+                if (ocBase + 14 < oc) { out[o1 + 14 * plane] = (E) (c14 + (hasBias != 0 ? (float32) b[ocBase + 14] : 0.0f)); }
+                if (ocBase + 15 < oc) { out[o1 + 15 * plane] = (E) (c15 + (hasBias != 0 ? (float32) b[ocBase + 15] : 0.0f)); }
+            }
+        }
+    }
+
+    /** One work item an output: its bias (or 0) plus its group's channels and the window's taps in turn. */
+    @Kernel
+    public static void convDirect<E>(KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b, uint32 hasBias,
+            uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oc, uint32 groups, uint32 kh, uint32 kw, uint32 oh, uint32 ow,
+            int32 sh, int32 sw, int32 ph, int32 pw, int32 dh, int32 dw) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < n * oc * oh * ow) {
+            uint32 xx = t % ow;
+            uint32 q = t / ow;
+            uint32 y = q % oh;
+            q = q / oh;
+            uint32 o = q % oc;
+            uint32 bn = q / oc;
+            uint32 cg = c / groups;
+            uint32 c0 = (o / (oc / groups)) * cg;
+            float32 acc = 0.0f;
+            if (hasBias != 0) { acc = (float32) b[o]; }
+            uint32 j = 0;
+            while (j < cg) {
+                uint32 a = 0;
+                while (a < kh) {
+                    int32 ih = (int32) y * sh - ph + (int32) a * dh;
+                    if (ih >= 0 && ih < (int32) h) {
+                        uint32 row = ((bn * c + c0 + j) * h + (uint32) ih) * wd;
+                        uint32 wr = ((o * cg + j) * kh + a) * kw;
+                        uint32 e = 0;
+                        while (e < kw) {
+                            int32 iw = (int32) xx * sw - pw + (int32) e * dw;
+                            if (iw >= 0 && iw < (int32) wd) { acc = acc + (float32) x[row + (uint32) iw] * (float32) w[wr + e]; }
+                            e = e + 1;
+                        }
+                    }
+                    a = a + 1;
+                }
+                j = j + 1;
+            }
+            out[t] = (E) acc;
+        }
+    }
+
+    /** Depthwise, one work item an output: plane `o` of the input against its own `kh` by `kw` taps, plus its bias (or 0). */
+    @Kernel
+    public static void convDepthwise<E>(KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b, uint32 hasBias,
+            uint32 planes, uint32 h, uint32 wd, uint32 kh, uint32 kw, uint32 oh, uint32 ow, uint32 c,
+            int32 sh, int32 sw, int32 ph, int32 pw, int32 dh, int32 dw) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < planes * oh * ow) {
+            uint32 xx = t % ow;
+            uint32 q = t / ow;
+            uint32 y = q % oh;
+            uint32 plane = q / oh;
+            uint32 o = plane % c;
+            float32 acc = 0.0f;
+            if (hasBias != 0) { acc = (float32) b[o]; }
+            uint32 a = 0;
+            while (a < kh) {
+                int32 ih = (int32) y * sh - ph + (int32) a * dh;
+                if (ih >= 0 && ih < (int32) h) {
+                    uint32 row = (plane * h + (uint32) ih) * wd;
+                    uint32 wr = (o * kh + a) * kw;
+                    uint32 e = 0;
+                    while (e < kw) {
+                        int32 iw = (int32) xx * sw - pw + (int32) e * dw;
+                        if (iw >= 0 && iw < (int32) wd) { acc = acc + (float32) x[row + (uint32) iw] * (float32) w[wr + e]; }
+                        e = e + 1;
+                    }
+                }
+                a = a + 1;
+            }
+            out[t] = (E) acc;
+        }
+    }
+
+    /** The patch matrix: `pt[k * cols + r]` for tap `k = (ci * kh + a) * kw + e` and output `r = image * oh * ow + y * ow + x`, 0 where the tap is padding. */
+    @Kernel
+    public static void convPatches<E>(KernelBuffer<E> pt, KernelBuffer<E> x, uint32 n, uint32 c, uint32 h, uint32 wd, uint32 kh, uint32 kw,
+            uint32 oh, uint32 ow, int32 sh, int32 sw, int32 ph, int32 pw, int32 dh, int32 dw) {
+        uint32 t = KernelThread.globalIdX();
+        uint32 cols = n * oh * ow;
+        if (t < c * kh * kw * cols) {
+            uint32 r = t % cols;
+            uint32 k = t / cols;
+            uint32 e = k % kw;
+            uint32 a = (k / kw) % kh;
+            uint32 ci = k / (kw * kh);
+            uint32 xx = r % ow;
+            uint32 y = (r / ow) % oh;
+            uint32 bn = r / (ow * oh);
+            int32 ih = (int32) y * sh - ph + (int32) a * dh;
+            int32 iw = (int32) xx * sw - pw + (int32) e * dw;
+            float32 v = 0.0f;
+            if (ih >= 0 && ih < (int32) h && iw >= 0 && iw < (int32) wd) { v = (float32) x[((bn * c + ci) * h + (uint32) ih) * wd + (uint32) iw]; }
+            pt[t] = (E) v;
+        }
+    }
+
+    /** `out` (n, oc, p) from the GEMM's `yt` (oc, n * p), plus the bias (or 0). */
+    @Kernel
+    public static void convScatter<E>(KernelBuffer<E> out, KernelBuffer<float32> yt, KernelBuffer<E> b, uint32 hasBias, uint32 n, uint32 oc, uint32 p) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < n * oc * p) {
+            uint32 i = t % p;
+            uint32 o = (t / p) % oc;
+            uint32 bn = t / (p * oc);
+            float32 v = yt[o * n * p + bn * p + i];
+            if (hasBias != 0) { v = v + (float32) b[o]; }
+            out[t] = (E) v;
+        }
+    }
+
+    /** The bias added in place to `out` (n, oc, p). */
+    @Kernel
+    public static void convBias<E>(KernelBuffer<E> out, KernelBuffer<E> b, uint32 n, uint32 oc, uint32 p) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < n * oc * p) { out[t] = (E) ((float32) out[t] + (float32) b[(t / p) % oc]); }
+    }
+
+    /** {@link #convTiled} over window `g` (16 x kh x kw within {@link #TILE_WORDS}); queued on `s`. */
+    public static void tiledOn<E>(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b, uint32 hasBias,
+            int64 n, int64 c, int64 h, int64 wd, int64 oc, int64 groups, Window g, int64 oh, int64 ow) {
+        int64 kk = (int64) g.kh() * (int64) g.kw();
+        int64 chunk = ConvForms.TILE_WORDS / (16L * kk);
+        if (chunk > c / groups) { chunk = c / groups; }
+        uint32 positions = (uint32) (n * oh * ((ow + 1L) / 2L));
+        uint32 ocTiles = (uint32) ((oc + 15L) / 16L);
+        convTiled.launch(s, grid: [(positions + 255) / 256, ocTiles], block: [256])(out, x, w, b, hasBias, (uint32) n, (uint32) c, (uint32) h,
+            (uint32) wd, (uint32) oc, (uint32) groups, (uint32) g.kh(), (uint32) g.kw(), (uint32) oh, (uint32) ow, g.strideH(), g.strideW(), g.padH(),
+            g.padW(), g.dilationH(), g.dilationW(), (uint32) chunk);
+    }
+
+    /** {@link #convDirect} over window `g`; queued on `s`. */
+    public static void directOn<E>(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b, uint32 hasBias,
+            int64 n, int64 c, int64 h, int64 wd, int64 oc, int64 groups, Window g, int64 oh, int64 ow) {
+        uint32 total = (uint32) (n * oc * oh * ow);
+        convDirect.launch(s, grid: [(total + 255) / 256], block: [256])(out, x, w, b, hasBias, (uint32) n, (uint32) c, (uint32) h, (uint32) wd,
+            (uint32) oc, (uint32) groups, (uint32) g.kh(), (uint32) g.kw(), (uint32) oh, (uint32) ow, g.strideH(), g.strideW(), g.padH(), g.padW(),
+            g.dilationH(), g.dilationW());
+    }
+
+    /** {@link #convDepthwise} over window `g` for `n` images of `c` planes; queued on `s`. */
+    public static void depthwiseOn<E>(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b, uint32 hasBias,
+            int64 n, int64 c, int64 h, int64 wd, Window g, int64 oh, int64 ow) {
+        uint32 total = (uint32) (n * c * oh * ow);
+        convDepthwise.launch(s, grid: [(total + 255) / 256], block: [256])(out, x, w, b, hasBias, (uint32) (n * c), (uint32) h, (uint32) wd,
+            (uint32) g.kh(), (uint32) g.kw(), (uint32) oh, (uint32) ow, (uint32) c, g.strideH(), g.strideW(), g.padH(), g.padW(), g.dilationH(),
+            g.dilationW());
+    }
+
+    /** {@link #convPatches} into `pt` (c x kh x kw rows of n x oh x ow); queued on `s`. */
+    public static void patchesOn<E>(KernelStream s, KernelBuffer<E> pt, KernelBuffer<E> x, int64 n, int64 c, int64 h, int64 wd, Window g,
+            int64 oh, int64 ow) {
+        uint32 total = (uint32) (c * (int64) g.kh() * (int64) g.kw() * n * oh * ow);
+        convPatches.launch(s, grid: [(total + 255) / 256], block: [256])(pt, x, (uint32) n, (uint32) c, (uint32) h, (uint32) wd, (uint32) g.kh(),
+            (uint32) g.kw(), (uint32) oh, (uint32) ow, g.strideH(), g.strideW(), g.padH(), g.padW(), g.dilationH(), g.dilationW());
+    }
+
+    /** {@link #convScatter}; queued on `s`. */
+    public static void scatterOn<E>(KernelStream s, KernelBuffer<E> out, KernelBuffer<float32> yt, KernelBuffer<E> b, uint32 hasBias, int64 n,
+            int64 oc, int64 p) {
+        uint32 total = (uint32) (n * oc * p);
+        convScatter.launch(s, grid: [(total + 255) / 256], block: [256])(out, yt, b, hasBias, (uint32) n, (uint32) oc, (uint32) p);
+    }
+
+    /** {@link #convBias}; queued on `s`. */
+    public static void biasOn<E>(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> b, int64 n, int64 oc, int64 p) {
+        uint32 total = (uint32) (n * oc * p);
+        convBias.launch(s, grid: [(total + 255) / 256], block: [256])(out, b, (uint32) n, (uint32) oc, (uint32) p);
+    }
+}

@@ -1,0 +1,189 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.ConvPlan;
+import dev.cajeta.ml.kernels.pattern.Convolve;
+import dev.cajeta.ml.kernels.pattern.ConvForms;
+import dev.cajeta.ml.kernels.pattern.ConvolvePlan;
+import dev.cajeta.ml.kernels.pattern.Exact;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.Stable;
+import dev.cajeta.ml.kernels.pattern.Window;
+import dev.cajeta.ml.kernels.pattern.piece.AddMul;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 9e: `Window` extents, convolution under `Exact` bit for bit against the host, each `Stable` route against it, and the size refusal. */
+public class PatternConvTest {
+    public PatternConvTest() { return; }
+
+    /** The host's convolution in the exact order: the bias (or 0), then the group's channels, rows and columns in turn, each product added unfused. */
+    static #float32[] host(float32[] x, float32[] wt, float32[] bias, boolean hasBias, int64 n, int64 c, int64 h, int64 wd, int64 oc, int64 groups,
+            Window g, int64 oh, int64 ow) {
+        float32[] out = heap float32[n * oc * oh * ow];
+        int64 cg = c / groups;
+        int64 og = oc / groups;
+        int64 kh = (int64) g.kh();
+        int64 kw = (int64) g.kw();
+        int64 t = 0L;
+        while (t < n * oc * oh * ow) {
+            int64 xx = t % ow;
+            int64 y = (t / ow) % oh;
+            int64 o = (t / (ow * oh)) % oc;
+            int64 bn = t / (ow * oh * oc);
+            float32 acc = 0.0f;
+            if (hasBias) { acc = bias[o]; }
+            int64 j = 0L;
+            while (j < cg) {
+                int64 ci = (o / og) * cg + j;
+                int64 a = 0L;
+                while (a < kh) {
+                    int64 ih = y * (int64) g.strideH() - (int64) g.padH() + a * (int64) g.dilationH();
+                    int64 e = 0L;
+                    while (e < kw) {
+                        int64 iw = xx * (int64) g.strideW() - (int64) g.padW() + e * (int64) g.dilationW();
+                        if (ih >= 0L && ih < h && iw >= 0L && iw < wd) {
+                            float32 p = x[((bn * c + ci) * h + ih) * wd + iw] * wt[((o * cg + j) * kh + a) * kw + e];
+                            acc = acc + p;
+                        }
+                        e = e + 1L;
+                    }
+                    a = a + 1L;
+                }
+                j = j + 1L;
+            }
+            out[t] = acc;
+            t = t + 1L;
+        }
+        return #out;
+    }
+
+    /** {@link #conv} with the plan choosing its form. */
+    static void conv(String what, Window g, int64 n, int64 c, int64 oc, int64 groups, int64 h, int64 wd, boolean hasBias, String route) {
+        PatternConvTest.conv(what, g, n, c, oc, groups, h, wd, hasBias, route, 0 - 1);
+    }
+
+    /** One problem: the exact form against the host bit for bit, the `Stable` plan (forced to `force` when not -1) against it within tolerance and naming `route` in its kernel. */
+    static void conv(String what, Window g, int64 n, int64 c, int64 oc, int64 groups, int64 h, int64 wd, boolean hasBias, String route, int32 force) {
+        int64 oh = g.outH(h);
+        int64 ow = g.outW(wd);
+        int64 wn = oc * (c / groups) * (int64) g.kh() * (int64) g.kw();
+        float32[] hx #= PatternChainTest.values(n * c * h * wd, 3L);
+        float32[] hw #= PatternChainTest.values(wn, 11L);
+        float32[] hb #= PatternChainTest.values(oc, 23L);
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (n * c * h * wd));
+        KernelBuffer<float32> wt = heap KernelBuffer<float32>((uint64) wn);
+        KernelBuffer<float32> bias = null;
+        if (hasBias) {
+            bias = heap KernelBuffer<float32>((uint64) oc);
+            bias.upload(hb);
+        }
+        KernelBuffer<float32> ye = heap KernelBuffer<float32>((uint64) (n * oc * oh * ow));
+        KernelBuffer<float32> ys = heap KernelBuffer<float32>((uint64) (n * oc * oh * ow));
+        x.upload(hx);
+        wt.upload(hw);
+        ConvPlan<float32> pe #= Patterns.conv<Exact>(g, c, oc, groups);
+        Convolve<AddMul, Stable, float32> st = heap Convolve<AddMul, Stable, float32>();
+        ConvolvePlan<AddMul, float32> ps #= st.prepare(g, c, oc, groups);
+        ps.force(force);
+        KernelStream s #= KernelStream.current();
+        pe.forward(s, ye, x, wt, bias, n, h, wd);
+        ps.forward(s, ys, x, wt, bias, n, h, wd);
+        s.sync();
+        float32[] want #= PatternConvTest.host(hx, hw, hb, hasBias, n, c, h, wd, oc, groups, g, oh, ow);
+        float32[] got = heap float32[n * oc * oh * ow];
+        ye.download(got);
+        int64 i = 0L;
+        while (i < n * oc * oh * ow) {
+            boolean ok = PatternReduceTest.sameBits(got[i], want[i]);
+            if (!ok) { System.stdout.println("conv exact " + what + " at " + i + ": got " + got[i] + " want " + want[i]); }
+            Assert.isTrue(ok);
+            i = i + 1L;
+        }
+        PatternContractTest.close("conv stable " + what, ys, ye, n * oc * oh * ow);
+        String k #= ps.kernel();
+        if (!k.contains(route)) { System.stdout.println("conv stable " + what + " took " + k + ", not " + route); }
+        Assert.isTrue(k.contains(route));
+    }
+
+    @Test
+    public void aWindowComputesItsOutputExtentsAndRefusesOneThatDoesNotFit() {
+        Window g #= Window.of(3, 3);
+        Assert.isTrue(g.outH(14L) == 12L && g.outW(13L) == 11L);
+        g.stride(2, 1);
+        g.pad(1, 0);
+        g.dilate(1, 2);
+        Assert.isTrue(g.outH(14L) == 7L);
+        Assert.isTrue(g.outW(13L) == 9L);
+        Window line #= Window.of(1, 5);
+        line.pad(0, 2);
+        Assert.isTrue(line.outH(1L) == 1L && line.outW(31L) == 31L);
+        Window big #= Window.of(5, 5);
+        boolean refused = false;
+        try {
+            int64 o = big.outH(3L);
+        } catch (XpuLaunchException e) {
+            refused = e.getMessage().contains("does not fit");
+        }
+        Assert.isTrue(refused);
+        boolean zero = false;
+        try {
+            Window bad #= Window.of(3, 3);
+            bad.stride(0, 1);
+        } catch (XpuLaunchException e) {
+            zero = e.getMessage().contains("stride");
+        }
+        Assert.isTrue(zero);
+    }
+
+    @Test
+    public void underExactConvolutionEqualsTheHostBitForBitAndEachStableRouteWithinTolerance() {
+        int64[] m #= ValueCheck.mark();
+        Window g #= Window.of(3, 3);
+        g.stride(2, 1);
+        g.pad(1, 0);
+        g.dilate(1, 2);
+        PatternConvTest.conv("per-axis", g, 2L, 4L, 6L, 1L, 14L, 13L, true, "convTiled");
+        PatternConvTest.conv("groups 2, no bias", g, 2L, 4L, 6L, 2L, 14L, 13L, false, "convDirect");
+        PatternConvTest.conv("groups of 16", g, 2L, 4L, 32L, 2L, 14L, 13L, true, "convTiled");
+        Window d #= Window.of(3, 3);
+        d.pad(1, 1);
+        PatternConvTest.conv("depthwise", d, 2L, 5L, 5L, 5L, 9L, 11L, true, "convDepthwise");
+        Window line #= Window.of(1, 5);
+        line.stride(1, 2);
+        line.pad(0, 2);
+        PatternConvTest.conv("1-D", line, 2L, 3L, 4L, 1L, 1L, 31L, true, "convTiled");
+        Window one #= Window.of(1, 1);
+        PatternConvTest.conv("1x1 on the GEMM", one, 2L, 8L, 12L, 1L, 7L, 9L, true, "convPatches", ConvForms.PATCHES);
+        PatternConvTest.conv("1x1 tiled", one, 2L, 8L, 12L, 1L, 7L, 9L, true, "conv2dTiled", ConvForms.TILED);
+        PatternConvTest.conv("1x1 tiled, no bias", one, 2L, 8L, 12L, 1L, 7L, 9L, false, "convTiled", ConvForms.TILED);
+        PatternConvTest.conv("1x1 timed", one, 2L, 8L, 12L, 1L, 7L, 9L, true, "conv");
+        PatternConvTest.conv("1x1, one image", one, 1L, 8L, 12L, 1L, 7L, 9L, true, "convBias", ConvForms.PATCHES);
+        PatternConvTest.conv("1x1, one image, no bias", one, 1L, 8L, 12L, 1L, 7L, 9L, false, "gemm", ConvForms.PATCHES);
+        Window patch #= Window.of(4, 4);
+        patch.stride(4, 4);
+        PatternConvTest.conv("patch on the GEMM", patch, 2L, 3L, 10L, 1L, 16L, 12L, true, "convPatches", ConvForms.PATCHES);
+        PatternConvTest.conv("patch timed", patch, 2L, 3L, 10L, 1L, 16L, 12L, true, "conv");
+        Window big #= Window.of(17, 17);
+        PatternConvTest.conv("17x17", big, 1L, 2L, 3L, 1L, 20L, 20L, true, "convDirect");
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void aTensorOf2To32ElementsIsRefusedByName() {
+        Window g #= Window.of(1, 1);
+        ConvPlan<float32> p #= Patterns.conv<Exact>(g, 65536L, 1L, 1L);
+        KernelBuffer<float32> one = heap KernelBuffer<float32>((uint64) 1L);
+        boolean refused = false;
+        try {
+            p.forward(KernelStream.current(), one, one, one, null, 65536L, 1L, 1L);
+        } catch (XpuLaunchException e) {
+            refused = e.getMessage().contains("input") && e.getMessage().contains("2^32");
+        }
+        Assert.isTrue(refused);
+    }
+}

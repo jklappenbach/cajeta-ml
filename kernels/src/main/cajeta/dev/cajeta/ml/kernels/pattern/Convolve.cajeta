@@ -2,13 +2,15 @@ package dev.cajeta.ml.kernels.pattern;
 
 /**
  * Pattern: a stencil with a weight a tap: each output its bias plus the pair piece `S`'s sum,
- * over input channels and the window, of input times weight, under order contract `O`. Under
- * `Exact` the taps fold in a fixed order; under `Stable` or `Free` a sum of products takes
- * ml's convolution where the window is undilated (kernel-patterns spec 4.10, 5.1).
+ * over its group's input channels and the window, of input times weight, under order contract
+ * `O`. Under `Exact` the taps fold in a fixed order; under `Stable` or `Free` a sum of products
+ * takes a device form chosen by shape (kernel-patterns spec 4.10, 5.1, 15.2).
  */
 public final class Convolve<S, O, E> {
     public Convolve() { return; }
 
-    /** The plan for the active device. */
-    public #ConvolvePlan<S, E> prepare() { return heap ConvolvePlan<S, E>(O.kind() != 0 && S.addMul() == 1); }
+    /** The plan for the active device over window `g`, `inCh` input and `outCh` output channels in `groups` groups. */
+    public #ConvolvePlan<S, E> prepare(Window g, int64 inCh, int64 outCh, int64 groups) {
+        return heap ConvolvePlan<S, E>(O.kind() != 0 && S.addMul() == 1, g, inCh, outCh, groups);
+    }
 }

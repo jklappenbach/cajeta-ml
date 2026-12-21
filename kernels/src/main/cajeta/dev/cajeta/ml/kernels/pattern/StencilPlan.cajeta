@@ -7,30 +7,16 @@ import cajeta.xpu.KernelStream;
 /** A prepared {@link Stencil}. */
 public final class StencilPlan<W, E> implements WindowPlan<E> {
     StencilItems<W, E> items;
-    int32 kh;
-    int32 kw;
-    int32 stride;
-    int32 dilation;
-    int32 pad;
+    Window g;
 
     public StencilPlan() {
         this.items #= heap StencilItems<W, E>();
         String k #= this.items.kernel();
         RawPlan check #= Raw.prepare(k);
-        this.kh = 1;
-        this.kw = 1;
-        this.stride = 1;
-        this.dilation = 1;
-        this.pad = 0;
+        this.g #= heap Window();
     }
 
-    public void window(int32 kh, int32 kw, int32 stride, int32 dilation, int32 pad) {
-        this.kh = kh;
-        this.kw = kw;
-        this.stride = stride;
-        this.dilation = dilation;
-        this.pad = pad;
-    }
+    public void window(Window g) { this.g #= g.copy(); }
 
     public #String kernel() { return this.items.kernel(); }
 
@@ -42,6 +28,8 @@ public final class StencilPlan<W, E> implements WindowPlan<E> {
     public int64 selections() { return 1L; }
 
     public void run(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, int64 planes, int64 h, int64 wd, int64 oh, int64 ow) {
-        this.items.runOn(s, out, x, (uint32) planes, (uint32) h, (uint32) wd, (uint32) oh, (uint32) ow, this.kh, this.kw, this.stride, this.dilation, this.pad);
+        Window w = this.g;
+        this.items.runOn(s, out, x, (uint32) planes, (uint32) h, (uint32) wd, (uint32) oh, (uint32) ow, w.kh(), w.kw(), w.strideH(), w.strideW(),
+            w.padH(), w.padW(), w.dilationH(), w.dilationW());
     }
 }

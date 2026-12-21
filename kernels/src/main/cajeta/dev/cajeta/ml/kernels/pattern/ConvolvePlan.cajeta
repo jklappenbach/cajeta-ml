@@ -1,70 +1,234 @@
 package dev.cajeta.ml.kernels.pattern;
 
 import cajeta.lang.String;
+import cajeta.time.Clock;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
 import dev.cajeta.ml.kernels.nn.Conv;
 
 /**
  * A prepared {@link Convolve}: the exact form, or with `device` set (a sum of products under
- * `Stable` or `Free`) ml's convolution on the current stream wherever the window is undilated.
+ * `Stable` or `Free`) a device form chosen by shape, and for a 1x1 or patch window by timing the
+ * GEMM route against the tiled or direct form at a shape's first use (kernel-patterns 15.2.8).
  */
 public final class ConvolvePlan<S, E> implements ConvPlan<E> {
     ConvolveItems<S, E> items;
     boolean device;
+    Window g;
     int64 c;
     int64 oc;
-    int32 kh;
-    int32 kw;
-    int32 stride;
-    int32 dilation;
-    int32 pad;
+    int64 groups;
+    int32 last;
+    boolean lastGather;
+    boolean lastBias;
+    boolean lastPlain;
+    int32 forced;
+    int64[] keys;
+    int32[] picks;
+    int32 known;
+    ContractPlan<float32, float32> gemm;
+    KernelBuffer<E> pt;
+    int64 ptCap;
+    KernelBuffer<float32> yt;
+    int64 ytCap;
 
-    public ConvolvePlan(boolean device) {
+    public ConvolvePlan(boolean device, Window g, int64 inCh, int64 outCh, int64 groups) {
+        if (inCh < 1L || outCh < 1L || groups < 1L || inCh % groups != 0L || outCh % groups != 0L) {
+            throw heap XpuLaunchException("Convolve: " + groups + " groups do not divide " + inCh + " input and " + outCh + " output channels");
+        }
         this.items #= heap ConvolveItems<S, E>();
         String k #= this.items.kernel();
         RawPlan check #= Raw.prepare(k);
         this.device = device;
-        this.c = 1L;
-        this.oc = 1L;
-        this.kh = 1;
-        this.kw = 1;
-        this.stride = 1;
-        this.dilation = 1;
-        this.pad = 0;
+        this.g #= g.copy();
+        this.c = inCh;
+        this.oc = outCh;
+        this.groups = groups;
+        this.last = 0;
+        this.lastGather = false;
+        this.lastBias = false;
+        this.lastPlain = false;
+        this.forced = 0 - 1;
+        this.keys #= heap int64[64];
+        this.picks #= heap int32[64];
+        this.known = 0;
+        this.ptCap = 0L;
+        this.ytCap = 0L;
+        if (device) { this.gemm #= Patterns.gemm(); }
     }
 
-    public void shape(int64 c, int64 oc, int32 kh, int32 kw, int32 stride, int32 dilation, int32 pad) {
-        this.c = c;
-        this.oc = oc;
-        this.kh = kh;
-        this.kw = kw;
-        this.stride = stride;
-        this.dilation = dilation;
-        this.pad = pad;
+    public Window window() { return this.g; }
+
+    /** Whether the GEMM route serves this window: a 1x1 window of stride 1 or a patch window (stride equal to its taps), undilated, unpadded, in one group. */
+    boolean gemmServes() {
+        Window w = this.g;
+        boolean plain = this.groups == 1L && w.dilationH() == 1 && w.dilationW() == 1 && w.padH() == 0 && w.padW() == 0;
+        boolean one = w.kh() == 1 && w.kw() == 1 && w.strideH() == 1 && w.strideW() == 1;
+        boolean patch = w.strideH() == w.kh() && w.strideW() == w.kw();
+        return plain && (one || patch);
     }
 
-    /** Whether the runs that follow take ml's convolution. */
-    public boolean byDevice() { return this.device && this.dilation == 1; }
+    /** Whether the tiled form serves this window: its 16-channel weight stage fits, in one group or groups of whole 16-channel tiles. */
+    boolean tiledServes() {
+        Window w = this.g;
+        return 16L * (int64) w.kh() * (int64) w.kw() <= ConvForms.TILE_WORDS && (this.groups == 1L || (this.oc / this.groups) % 16L == 0L);
+    }
+
+    /** The form by shape alone: exact under `Exact`; depthwise per plane; tiled where it serves; else direct. The GEMM route is timed against it where {@link #gemmServes}. */
+    public int32 form() {
+        if (!this.device) { return ConvForms.EXACT; }
+        if (this.groups == this.c && this.groups == this.oc) { return ConvForms.DEPTHWISE; }
+        if (this.tiledServes()) { return ConvForms.TILED; }
+        return ConvForms.DIRECT;
+    }
+
+    /** Runs `form` for the runs that follow where it serves this window, -1 to choose again: how a test value-checks each route. */
+    public void force(int32 form) { this.forced = form; }
+
+    /** Whether `form` serves this window here. */
+    boolean serves(int32 form) {
+        if (form == ConvForms.EXACT) { return true; }
+        if (!this.device) { return false; }
+        if (form == ConvForms.PATCHES) { return this.gemmServes(); }
+        if (form == ConvForms.DEPTHWISE) { return this.groups == this.c && this.groups == this.oc; }
+        if (form == ConvForms.TILED) { return this.tiledServes(); }
+        return form == ConvForms.DIRECT;
+    }
 
     public #String kernel() {
-        if (this.byDevice()) { return "conv2dTiled".clone(); }
+        if (this.last == ConvForms.PATCHES) {
+            String gk #= this.gemm.kernel();
+            if (this.lastGather) { return "convPatches_float32+" + gk + "+convScatter_float32"; }
+            if (this.lastBias) { return gk + "+convBias_float32"; }
+            return #gk;
+        }
+        if (this.last == ConvForms.DEPTHWISE) { return "convDepthwise_float32".clone(); }
+        if (this.last == ConvForms.TILED && this.lastPlain) { return "conv2dTiled_float32".clone(); }
+        if (this.last == ConvForms.TILED) { return "convTiled_float32".clone(); }
+        if (this.last == ConvForms.DIRECT) { return "convDirect_float32".clone(); }
         return this.items.kernel();
     }
 
     /** Refused: a convolution reads its planes directly. */
     public void bind(ViewArgs args) { args.expect(ViewArgs.ROWS); }
-
     public boolean virtualWave() { return false; }
-
     public int64 selections() { return 1L; }
 
-    public void run(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b, int64 n, int64 h, int64 wd, int64 oh, int64 ow) {
-        if (this.byDevice()) {
-            Conv.forward<E>(out, x, w, b, n, this.c, h, wd, this.oc, (int64) this.kh, (int64) this.kw, oh, ow, this.stride, this.pad);
+    /** Refuses a tensor `what` of `count` elements at 2^32 or more. */
+    static void limit(String what, int64 count) {
+        if (count >= 4294967296L) { throw heap XpuLaunchException("Convolve: the " + what + " holds " + count + " elements, 2^32 or more"); }
+    }
+
+    /** The GEMM route: one image with a 1x1 window reads `x` as the patch matrix and adds the bias in place; otherwise the patches are gathered, multiplied into the plan's scratch and scattered with the bias. Queued on `s`. */
+    void patches(KernelStream s, KernelBuffer<E> y, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b, boolean hasBias, int64 n, int64 h,
+            int64 wd, int64 oh, int64 ow) {
+        Window gw = this.g;
+        int64 k = this.c * (int64) gw.kh() * (int64) gw.kw();
+        int64 p = oh * ow;
+        boolean one = gw.kh() == 1 && gw.kw() == 1;
+        this.lastGather = !(one && n == 1L);
+        this.lastBias = hasBias;
+        if (!this.lastGather) {
+            this.gemm.run(s, y, x, w, this.oc, p, k);
+            if (hasBias) { ConvForms.biasOn<E>(s, y, b, 1L, this.oc, p); }
             return;
         }
-        this.items.runOn(s, out, x, w, b, (uint32) n, (uint32) this.c, (uint32) h, (uint32) wd, (uint32) this.oc, (uint32) this.kh, (uint32) this.kw,
-            (uint32) oh, (uint32) ow, this.stride, this.dilation, this.pad);
+        if (k * n * p > this.ptCap || this.oc * n * p > this.ytCap) {
+            s.sync();
+            if (k * n * p > this.ptCap) {
+                this.pt #= heap KernelBuffer<E>((uint64) (k * n * p));
+                this.ptCap = k * n * p;
+            }
+            if (this.oc * n * p > this.ytCap) {
+                this.yt #= heap KernelBuffer<float32>((uint64) (this.oc * n * p));
+                this.ytCap = this.oc * n * p;
+            }
+        }
+        ConvForms.patchesOn<E>(s, this.pt, x, n, this.c, h, wd, gw, oh, ow);
+        this.gemm.run(s, this.yt, this.pt, w, this.oc, n * p, k);
+        ConvForms.scatterOn<E>(s, y, this.yt, b, hasBias ? 1 : 0, n, this.oc, p);
+    }
+
+    /** `form` over the problem; `b` stands in for the bias when `hasBias` is false. Queued on `s`. */
+    void runForm(int32 form, KernelStream s, KernelBuffer<E> y, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b, boolean hasBias, int64 n,
+            int64 h, int64 wd, int64 oh, int64 ow) {
+        Window gw = this.g;
+        uint32 hb = hasBias ? 1 : 0;
+        this.last = form;
+        if (form == ConvForms.PATCHES) {
+            this.patches(s, y, x, w, b, hasBias, n, h, wd, oh, ow);
+        } else if (form == ConvForms.DEPTHWISE) {
+            ConvForms.depthwiseOn<E>(s, y, x, w, b, hb, n, this.c, h, wd, gw, oh, ow);
+        } else if (form == ConvForms.TILED) {
+            this.lastPlain = hasBias && this.groups == 1L && gw.dilationH() == 1 && gw.dilationW() == 1 && gw.strideH() == gw.strideW()
+                && gw.padH() == gw.padW();
+            if (this.lastPlain) {
+                Conv.launchTiled<E>(s, y, x, w, b, n, this.c, h, wd, this.oc, (int64) gw.kh(), (int64) gw.kw(), oh, ow, gw.strideH(), gw.padH());
+            } else {
+                ConvForms.tiledOn<E>(s, y, x, w, b, hb, n, this.c, h, wd, this.oc, this.groups, gw, oh, ow);
+            }
+        } else if (form == ConvForms.DIRECT) {
+            ConvForms.directOn<E>(s, y, x, w, b, hb, n, this.c, h, wd, this.oc, this.groups, gw, oh, ow);
+        } else {
+            this.items.runOn(s, y, x, w, b, hb, (uint32) n, (uint32) this.c, (uint32) h, (uint32) wd, (uint32) this.oc, (uint32) this.groups,
+                gw, (uint32) oh, (uint32) ow);
+        }
+    }
+
+    /** The best of three synced runs of `form`, after one untimed. */
+    int64 timeForm(int32 form, KernelStream s, KernelBuffer<E> y, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b, boolean hasBias, int64 n,
+            int64 h, int64 wd, int64 oh, int64 ow) {
+        this.runForm(form, s, y, x, w, b, hasBias, n, h, wd, oh, ow);
+        int64 best = 0L;
+        int32 k = 0;
+        while (k < 3) {
+            s.sync();
+            int64 t0 = Clock.nanoTime();
+            this.runForm(form, s, y, x, w, b, hasBias, n, h, wd, oh, ow);
+            s.sync();
+            int64 ns = Clock.nanoTime() - t0;
+            if (k == 0 || ns < best) { best = ns; }
+            k = k + 1;
+        }
+        return best;
+    }
+
+    /** The form for this problem: a forced one where it serves; else by shape, and where the GEMM route serves, the faster of it and the shape's form, timed at the problem's first run and remembered. */
+    int32 choose(KernelStream s, KernelBuffer<E> y, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b, boolean hasBias, int64 n, int64 h,
+            int64 wd, int64 oh, int64 ow) {
+        if (this.forced >= 0 && this.serves(this.forced)) { return this.forced; }
+        int32 f = this.form();
+        if (f == ConvForms.EXACT || !this.gemmServes()) { return f; }
+        int64 key = ((n * 65536L + h) * 65536L + wd) * 2L + (hasBias ? 1L : 0L);
+        int32 i = 0;
+        while (i < this.known) {
+            if (this.keys[(int64) i] == key) { return this.picks[(int64) i]; }
+            i = i + 1;
+        }
+        int64 tg = this.timeForm(ConvForms.PATCHES, s, y, x, w, b, hasBias, n, h, wd, oh, ow);
+        int64 tf = this.timeForm(f, s, y, x, w, b, hasBias, n, h, wd, oh, ow);
+        int32 pick = f;
+        if (tg < tf) { pick = ConvForms.PATCHES; }
+        if (this.known < 64) {
+            this.keys[(int64) this.known] = key;
+            this.picks[(int64) this.known] = pick;
+            this.known = this.known + 1;
+        }
+        return pick;
+    }
+
+    public void forward(KernelStream s, KernelBuffer<E> y, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b, int64 n, int64 h, int64 wd) {
+        Window gw = this.g;
+        int64 oh = gw.outH(h);
+        int64 ow = gw.outW(wd);
+        ConvolvePlan.limit("input", n * this.c * h * wd);
+        ConvolvePlan.limit("output", n * this.oc * oh * ow);
+        ConvolvePlan.limit("weight", this.oc * (this.c / this.groups) * (int64) gw.kh() * (int64) gw.kw());
+        boolean hasBias = b != null;
+        KernelBuffer<E> bb = b;
+        if (!hasBias) { bb = x; }
+        int32 form = this.choose(s, y, x, w, bb, hasBias, n, h, wd, oh, ow);
+        this.runForm(form, s, y, x, w, bb, hasBias, n, h, wd, oh, ow);
     }
 }

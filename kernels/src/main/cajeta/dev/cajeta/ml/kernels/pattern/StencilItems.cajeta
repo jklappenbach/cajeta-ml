@@ -17,7 +17,7 @@ public final class StencilItems<W, E> {
 
     @Kernel
     public static void run(KernelBuffer<E> out, KernelBuffer<E> x, uint32 planes, uint32 h, uint32 wd, uint32 oh, uint32 ow,
-                           int32 kh, int32 kw, int32 stride, int32 dilation, int32 pad) {
+                           int32 kh, int32 kw, int32 sh, int32 sw, int32 ph, int32 pw, int32 dh, int32 dw) {
         uint32 t = KernelThread.globalIdX();
         if (t < planes * oh * ow) {
             uint32 xx = t % ow;
@@ -26,8 +26,8 @@ public final class StencilItems<W, E> {
             uint32 plane = q / oh;
             float32 acc = W.init();
             int32 seen = 0;
-            int32 iw0 = (int32) xx * stride - pad;
-            int32 ih = (int32) y * stride - pad;
+            int32 iw0 = (int32) xx * sw - pw;
+            int32 ih = (int32) y * sh - ph;
             int32 a = 0;
             while (a < kh) {
                 if (ih >= 0 && ih < (int32) h) {
@@ -39,11 +39,11 @@ public final class StencilItems<W, E> {
                             acc = W.tap(acc, (float32) x[row + (uint32) iw], seen);
                             seen = seen + 1;
                         }
-                        iw = iw + dilation;
+                        iw = iw + dw;
                         e = e + 1;
                     }
                 }
-                ih = ih + dilation;
+                ih = ih + dh;
                 a = a + 1;
             }
             out[t] = (E) W.finish(acc, seen, kh * kw);
@@ -53,8 +53,8 @@ public final class StencilItems<W, E> {
     public #String kernel() { return "" + run.registeredName(); }
 
     public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, uint32 planes, uint32 h, uint32 wd, uint32 oh, uint32 ow,
-                      int32 kh, int32 kw, int32 stride, int32 dilation, int32 pad) {
+                      int32 kh, int32 kw, int32 sh, int32 sw, int32 ph, int32 pw, int32 dh, int32 dw) {
         uint32 total = planes * oh * ow;
-        run.launch(s, grid: [(total + 255) / 256], block: [256])(out, x, planes, h, wd, oh, ow, kh, kw, stride, dilation, pad);
+        run.launch(s, grid: [(total + 255) / 256], block: [256])(out, x, planes, h, wd, oh, ow, kh, kw, sh, sw, ph, pw, dh, dw);
     }
 }

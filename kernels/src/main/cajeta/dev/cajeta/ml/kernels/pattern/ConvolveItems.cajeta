@@ -6,18 +6,18 @@ import cajeta.xpu.KernelStream;
 import cajeta.xpu.KernelThread;
 
 /**
- * Convolve, exact form: a work item owns one output and folds, from its bias, the pair's
- * products over the channels and the window's taps in turn. The order is fixed and unfused,
- * so a result has the same bits on every device.
+ * Convolve, exact form: a work item owns one output and folds, from its bias (or 0), the pair's
+ * products over its group's channels and the window's taps in turn. The order is fixed and
+ * unfused, so a result has the same bits on every device.
  */
 @Unfused(deep = true)
 public final class ConvolveItems<S, E> {
     public ConvolveItems() { return; }
 
     @Kernel
-    public static void run(KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b,
-                           uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oc, uint32 kh, uint32 kw,
-                           uint32 oh, uint32 ow, int32 stride, int32 dilation, int32 pad) {
+    public static void run(KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b, uint32 hasBias,
+                           uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oc, uint32 groups, uint32 kh, uint32 kw,
+                           uint32 oh, uint32 ow, int32 sh, int32 sw, int32 ph, int32 pw, int32 dh, int32 dw) {
         uint32 t = KernelThread.globalIdX();
         if (t < n * oc * oh * ow) {
             uint32 xx = t % ow;
@@ -26,25 +26,29 @@ public final class ConvolveItems<S, E> {
             q = q / oh;
             uint32 o = q % oc;
             uint32 bn = q / oc;
-            float32 acc = (float32) b[o];
-            uint32 ci = 0;
-            while (ci < c) {
+            uint32 cg = c / groups;
+            uint32 c0 = (o / (oc / groups)) * cg;
+            float32 acc = 0.0f;
+            if (hasBias != 0) { acc = (float32) b[o]; }
+            uint32 j = 0;
+            while (j < cg) {
                 uint32 a = 0;
                 while (a < kh) {
-                    int32 ih = (int32) y * stride - pad + (int32) a * dilation;
+                    int32 ih = (int32) y * sh - ph + (int32) a * dh;
                     if (ih >= 0 && ih < (int32) h) {
                         uint32 e = 0;
                         while (e < kw) {
-                            int32 iw = (int32) xx * stride - pad + (int32) e * dilation;
+                            int32 iw = (int32) xx * sw - pw + (int32) e * dw;
                             if (iw >= 0 && iw < (int32) wd) {
-                                acc = S.combine(acc, S.mul((float32) x[((bn * c + ci) * h + (uint32) ih) * wd + (uint32) iw], (float32) w[((o * c + ci) * kh + a) * kw + e]));
+                                acc = S.combine(acc, S.mul((float32) x[((bn * c + c0 + j) * h + (uint32) ih) * wd + (uint32) iw],
+                                    (float32) w[((o * cg + j) * kh + a) * kw + e]));
                             }
                             e = e + 1;
                         }
                     }
                     a = a + 1;
                 }
-                ci = ci + 1;
+                j = j + 1;
             }
             out[t] = (E) acc;
         }
@@ -52,9 +56,11 @@ public final class ConvolveItems<S, E> {
 
     public #String kernel() { return "" + run.registeredName(); }
 
-    public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b,
-                      uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oc, uint32 kh, uint32 kw, uint32 oh, uint32 ow, int32 stride, int32 dilation, int32 pad) {
+    /** {@link #run} over every output of window `g`; `hasBias` 0 ignores `b`. Queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b, uint32 hasBias,
+                      uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oc, uint32 groups, Window g, uint32 oh, uint32 ow) {
         uint32 total = n * oc * oh * ow;
-        run.launch(s, grid: [(total + 255) / 256], block: [256])(out, x, w, b, n, c, h, wd, oc, kh, kw, oh, ow, stride, dilation, pad);
+        run.launch(s, grid: [(total + 255) / 256], block: [256])(out, x, w, b, hasBias, n, c, h, wd, oc, groups, (uint32) g.kh(), (uint32) g.kw(),
+            oh, ow, g.strideH(), g.strideW(), g.padH(), g.padW(), g.dilationH(), g.dilationW());
     }
 }

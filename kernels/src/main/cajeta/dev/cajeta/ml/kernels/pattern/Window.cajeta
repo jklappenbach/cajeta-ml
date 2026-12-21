@@ -1,0 +1,97 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.XpuLaunchException;
+
+/** A window over a plane (kernel-patterns spec 15.2.1 to 15.2.4): taps, stride, zero padding and dilation for each axis; stride and dilation default to 1, padding to 0. */
+public final class Window {
+    int32 th;
+    int32 tw;
+    int32 sh;
+    int32 sw;
+    int32 ph;
+    int32 pw;
+    int32 dh;
+    int32 dw;
+
+    public Window() {
+        this.th = 1;
+        this.tw = 1;
+        this.sh = 1;
+        this.sw = 1;
+        this.ph = 0;
+        this.pw = 0;
+        this.dh = 1;
+        this.dw = 1;
+    }
+
+    /** `kh` by `kw` taps, each at least 1. */
+    public static #Window of(int32 kh, int32 kw) {
+        if (kh < 1 || kw < 1) { throw heap XpuLaunchException("Window: " + kh + "x" + kw + " taps; each axis takes at least one"); }
+        Window g #= heap Window();
+        g.th = kh;
+        g.tw = kw;
+        return #g;
+    }
+
+    /** The window moves `sh` rows and `sw` columns an output, each at least 1. */
+    public void stride(int32 sh, int32 sw) {
+        if (sh < 1 || sw < 1) { throw heap XpuLaunchException("Window: stride " + sh + "x" + sw + "; each axis takes at least 1"); }
+        this.sh = sh;
+        this.sw = sw;
+    }
+
+    /** `ph` zero rows above and below the input, `pw` zero columns each side. */
+    public void pad(int32 ph, int32 pw) {
+        if (ph < 0 || pw < 0) { throw heap XpuLaunchException("Window: padding " + ph + "x" + pw + " is negative"); }
+        this.ph = ph;
+        this.pw = pw;
+    }
+
+    /** Taps `dh` rows and `dw` columns apart, each at least 1. */
+    public void dilate(int32 dh, int32 dw) {
+        if (dh < 1 || dw < 1) { throw heap XpuLaunchException("Window: dilation " + dh + "x" + dw + "; each axis takes at least 1"); }
+        this.dh = dh;
+        this.dw = dw;
+    }
+
+    public int32 kh() { return this.th; }
+    public int32 kw() { return this.tw; }
+    public int32 strideH() { return this.sh; }
+    public int32 strideW() { return this.sw; }
+    public int32 padH() { return this.ph; }
+    public int32 padW() { return this.pw; }
+    public int32 dilationH() { return this.dh; }
+    public int32 dilationW() { return this.dw; }
+
+    /** The output extent over `in` of taps `k` `d` apart, stride `st`, padding `p`; refused where the window does not fit. */
+    static int64 extent(String axis, int64 in, int32 k, int32 st, int32 p, int32 d) {
+        int64 span = (int64) d * (int64) (k - 1) + 1L;
+        int64 room = in + 2L * (int64) p;
+        if (in < 1L || span > room) {
+            throw heap XpuLaunchException("Window: " + k + " taps " + d + " apart (" + span + " " + axis + ") does not fit an input of " + in
+                + " padded by " + p + " a side");
+        }
+        return (room - span) / (int64) st + 1L;
+    }
+
+    /** Output rows over `h` input rows. */
+    public int64 outH(int64 h) { return Window.extent("rows", h, this.th, this.sh, this.ph, this.dh); }
+
+    /** Output columns over `wd` input columns. */
+    public int64 outW(int64 wd) { return Window.extent("columns", wd, this.tw, this.sw, this.pw, this.dw); }
+
+    /** A copy. */
+    public #Window copy() {
+        Window g #= heap Window();
+        g.th = this.th;
+        g.tw = this.tw;
+        g.sh = this.sh;
+        g.sw = this.sw;
+        g.ph = this.ph;
+        g.pw = this.pw;
+        g.dh = this.dh;
+        g.dw = this.dw;
+        return #g;
+    }
+}
