@@ -69,6 +69,10 @@ public final class LayerPlan {
     KernelBuffer<int32> etab;
     KernelBuffer<int8> xqm;
     KernelBuffer<int32> ectr;
+    KernelBuffer<int32> ectr2;
+    KernelBuffer<float32> nextNorm;
+    KernelBuffer<float32> folded;
+    KernelBuffer<float32> foldedX;
     KernelBuffer<int8> xqe;
     KernelBuffer<float32> yg;
     KernelBuffer<int32> mapE;
@@ -107,6 +111,9 @@ public final class LayerPlan {
         this.fuse = FusedPack.normUsable();
         this.fuseGlu = Device.kernelUsable("gluPack");
         this.last #= "";
+        this.nextNorm = null;
+        this.folded = null;
+        this.foldedX = null;
         this.ecount = d.moeCount;
         this.eused = d.moeUsed;
         this.ewidth = d.moeWidth;
@@ -277,6 +284,8 @@ public final class LayerPlan {
             int32[] zc #= heap int32[4];
             this.ectr #= heap KernelBuffer<int32>((uint64) 4L);
             this.ectr.upload(zc);
+            this.ectr2 #= heap KernelBuffer<int32>((uint64) 4L);
+            this.ectr2.upload(zc);
             this.sb #= heap KernelBuffer<float32>((uint64) (tp * (int64) this.hidden));
         }
         this.cap = tp;
@@ -335,7 +344,10 @@ public final class LayerPlan {
     }
 
     /** `x` (`at.rows` rows of the residual stream) through one layer in place; the rows' keys and values land in `cache`; queued on `s`, the current stream. */
-    public void run(KernelStream s, KernelBuffer<float32> x, Layer l, KvCache c, At at) {
+    public void run(KernelStream s, KernelBuffer<float32> x, Layer l, KvCache c, At at) { this.run(s, x, l, c, at, null); }
+
+    /** {@link #run}, naming the next layer's attention-norm weights `nextNorm` (spec 15.3.11a): where this layer's last step can, it writes the next layer's normed row and pack, and the next run on `x` with those weights skips its norm. */
+    public void run(KernelStream s, KernelBuffer<float32> x, Layer l, KvCache c, At at, ^KernelBuffer<float32> nextNorm) {
         this.check(l, c, at);
         int64 rows = (int64) at.rows;
         this.ensure(l, rows);
@@ -343,7 +355,12 @@ public final class LayerPlan {
         int64 qd = (int64) this.nH * (int64) this.hd;
         int64 f = (int64) this.ffn;
         this.last #= "";
-        this.normFor(s, "attn_norm", x, l.attnNorm, rows, h, l.q, l.k, l.v);
+        boolean prenormed = rows == 1L && this.folded != null && this.folded == l.attnNorm && this.foldedX == x;
+        this.folded = null;
+        this.foldedX = null;
+        this.nextNorm = nextNorm;
+        if (prenormed) { this.note("attn_norm", "folded", false); }
+        else { this.normFor(s, "attn_norm", x, l.attnNorm, rows, h, l.q, l.k, l.v); }
         String three #= Weight.together(l.q, l.k, l.v, rows);
         String pair #= Weight.together(l.q, l.k, null, rows);
         if (three.size() > 0L) {
@@ -583,6 +600,14 @@ public final class LayerPlan {
             this.note("shared", l.sharedGate.kernel(), l.sharedGate.definition());
         }
         if (!this.four && this.eshared == 0) {
+            if (this.nextNorm != null && h <= 2048L && h % 256L == 0L) {
+                MoeId.downCombineTailOn(s, x, l.downBank.bytes, this.xqm, this.eidx, this.ewt, k, h, w, six, this.xn, this.xq,
+                    this.nextNorm, h, this.eps, this.form, this.ectr2);
+                this.folded = this.nextNorm;
+                this.foldedX #= x;
+                this.note("next_attn_norm", "tail", false);
+                return;
+            }
             MoeId.downCombineOn(s, x, l.downBank.bytes, this.xqm, this.eidx, this.ewt, k, h, w, six);
             return;
         }

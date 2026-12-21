@@ -942,4 +942,66 @@ public class PatternLayerTest {
         Assert.isTrue(f4.routeMargin >= 0.001 && f6.routeMargin >= 0.001 && fq.routeMargin >= 0.001);
         ValueCheck.credit(m);
     }
+
+    /** Two decode steps of `fx`'s layer through `p` from `x0`, the first naming the layer's own attention norm as the next one when `hint`; returns the rows and the second step's list in `steps[0]`, the first's in `steps[1]`. */
+    static #float32[] twoSteps(LayerPlan p, LayerFixture fx, int32[] tab, float32[] x0, boolean hint, String[] steps) {
+        float16[] kc #= PatternAttentionTest.plane(LayerFixture.HD, 0L);
+        float16[] vc #= PatternAttentionTest.plane(LayerFixture.HD, 999L);
+        KernelBuffer<float16> kb = heap KernelBuffer<float16>((uint64) kc.count());
+        KernelBuffer<float16> vb = heap KernelBuffer<float16>((uint64) vc.count());
+        KernelBuffer<int32> pt = heap KernelBuffer<int32>((uint64) tab.count());
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) x0.count());
+        kb.upload(kc);
+        vb.upload(vc);
+        pt.upload(tab);
+        x.upload(x0);
+        KvCache c #= KvCache.of(kb, vb, pt);
+        KernelStream s #= KernelStream.current();
+        At a1 #= At.from(2, 250, 1);
+        At a2 #= At.from(2, 251, 1);
+        if (hint) { p.run(s, x, fx.layer, c, a1, fx.layer.attnNorm); } else { p.run(s, x, fx.layer, c, a1); }
+        steps[1] #= p.steps();
+        p.run(s, x, fx.layer, c, a2);
+        steps[0] #= p.steps();
+        s.sync();
+        float32[] got #= heap float32[x0.count()];
+        x.download(got);
+        return #got;
+    }
+
+    /** kernel-patterns plan 9h.2.2.9: with the next layer's attention norm named, one decode row's down and sum write the next layer's normed row and pack, the next run skips its norm, and the rows equal two plain steps. */
+    @Test
+    public void theNextLayersNormFoldsIntoThisLayersTail() {
+        if (!Device.kernelAvailable("idDownCombine")) {
+            DeviceSkip.cannot("llm's id kernels for the experts are the GPU's (kernel-patterns 9h.2.2.9)");
+            return;
+        }
+        float32[] inv #= PatternLayerTest.inverse(10000.0);
+        KernelBuffer<float32> ib #= LayerFixture.on(inv);
+        Rotary rot #= Rotary.of(ib);
+        int32[] tab #= PatternAttentionTest.pageTable(2);
+        Experts mix #= Experts.of(8, 2, 256);
+        mix.normTopk();
+        Decoder dm #= PatternLayerTest.withExperts(2, rot, mix);
+        LayerFixture fx #= heap LayerFixture(2);
+        fx.blocks<Free>();
+        fx.experts<Free>(mix);
+        fx.banks<Free>();
+        float32[] x0 #= PatternPrepTest.rows(LayerFixture.H, 4321L, 1.0f);
+        LayerPlan pa #= Patterns.decoderLayer<Free>(dm);
+        LayerPlan pb #= Patterns.decoderLayer<Free>(dm);
+        String[] sa #= heap String[2];
+        String[] sb #= heap String[2];
+        float32[] ya #= PatternLayerTest.twoSteps(pa, fx, tab, x0, false, sa);
+        float32[] yb #= PatternLayerTest.twoSteps(pb, fx, tab, x0, true, sb);
+        float64[] want #= heap float64[ya.count()];
+        int64 i = 0L;
+        while (i < ya.count()) { want[i] = (float64) ya[i]; i = i + 1L; }
+        float64 rel = PatternLayerTest.relative(yb, want, 0L, ya.count());
+        if (rel > 0.00001) { System.stdout.println("folded norm: rows " + rel + "\n" + sb[1] + "\n" + sb[0]); }
+        Assert.isTrue(rel <= 0.00001);
+        Assert.isTrue(sb[1].contains("\nnext_attn_norm\ttail\n"));
+        Assert.isTrue(sb[0].startsWith("attn_norm\tfolded\n"));
+        Assert.isTrue(sa[0].startsWith("attn_norm\tnormPackRows\n"));
+    }
 }

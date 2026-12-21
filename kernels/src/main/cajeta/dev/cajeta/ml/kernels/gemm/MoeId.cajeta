@@ -826,6 +826,23 @@ public final class MoeId {
             (y, gate, up, xp, sel, (uint32) rowsPerExpert, cols / 256L, 0L, act);
     }
 
+    /** {@link #downCombineOn} with the norm tail: the last workgroup norms the updated `hs` (`dim` at most 2048 in whole blocks) by `nw` into `nOut` and its q8_K pack into `pk`; `counter` one int32 left at zero between launches. Queued on `s`. */
+    public static void downCombineTailOn(KernelStream s, KernelBuffer<float32> hs, KernelBuffer<int8> down, KernelBuffer<int8> xp,
+            KernelBuffer<int32> sel, KernelBuffer<float32> wSel, int64 used, int64 rowsPerExpert, int64 cols, boolean six,
+            KernelBuffer<float32> nOut, KernelBuffer<int8> pk, KernelBuffer<float32> nw, int64 dim, float32 eps, int32 form,
+            KernelBuffer<int32> counter) {
+        uint32 wgs = (uint32) ((rowsPerExpert + 7L) / 8L);
+        if (six) {
+            idDownCombine6.launch(s, grid: [wgs], block: [256])
+                (hs, down, xp, sel, wSel, (uint32) rowsPerExpert, cols / 256L, cols / 256L, (uint32) used,
+                 nOut, pk, nw, (uint32) dim, eps, form, counter, (uint32) 1);
+            return;
+        }
+        idDownCombine.launch(s, grid: [wgs], block: [256])
+            (hs, down, xp, sel, wSel, (uint32) rowsPerExpert, cols / 256L, cols / 256L, (uint32) used,
+             nOut, pk, nw, (uint32) dim, eps, form, counter, (uint32) 1);
+    }
+
     /** The down projection of `used` experts (`six` Q6_K, else Q4_K) of `rowsPerExpert` rows of `cols`, slot `k` of `xp` against expert `sel[k]`, weighted by `wSel` and added onto `hs`. Queued on `s`. */
     public static void downCombineOn(KernelStream s, KernelBuffer<float32> hs, KernelBuffer<int8> down, KernelBuffer<int8> xp,
             KernelBuffer<int32> sel, KernelBuffer<float32> wSel, int64 used, int64 rowsPerExpert, int64 cols, boolean six) {
