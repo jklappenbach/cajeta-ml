@@ -7,11 +7,17 @@ import cajeta.xpu.Device;
  * contract `order` (kernel-patterns spec 4, 5.1). The accumulator is the type `piece.identity()` returns:
  * float32 for a sum, a packed int64 key for a keyed piece (spec 16.6).
  */
-public final class Reduce<piece, layout = Rows, order = Stable, element = float32> {
+public final class Reduce<piece extends ReducePiece<element>, layout = Rows, order = Stable, element = float32> {
     public Reduce() { return; }
 
     /** The plan for the active device. */
     public #ReducePlan<piece, layout, order, element, typeof(piece.identity())> prepare() { return heap ReducePlan<piece, layout, order, element, typeof(piece.identity())>(Device.waveSize()); }
+
+    /** The plan for a piece literal written at the call; a literal's accumulator is the element. */
+    public static #ReducePlan<piece, layout, order, element, typeof(piece.identity())> of(piece p) { return heap ReducePlan<piece, layout, order, element, typeof(piece.identity())>(Device.waveSize()); }
+
+    /** {@link of} as a device whose wave is `waveWidth` lanes would get it. */
+    public static #ReducePlan<piece, layout, order, element, typeof(piece.identity())> ofFor(piece p, int32 waveWidth) { return heap ReducePlan<piece, layout, order, element, typeof(piece.identity())>(waveWidth); }
 
     /** The plan a device whose wave is `waveWidth` lanes would get. */
     public #ReducePlan<piece, layout, order, element, typeof(piece.identity())> prepareFor(int32 waveWidth) { return heap ReducePlan<piece, layout, order, element, typeof(piece.identity())>(waveWidth); }

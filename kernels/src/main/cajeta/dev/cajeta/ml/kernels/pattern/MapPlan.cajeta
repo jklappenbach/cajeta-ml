@@ -7,6 +7,7 @@ import cajeta.xpu.KernelStream;
 /** A prepared {@link Map}: the form chosen for this device. */
 public final class MapPlan<F, V, E> implements UnaryPlan<E> {
     MapItems<F, V, E> items;
+    F piece;
     KernelBuffer<int32> aux;
     KernelBuffer<int32> none;
     uint32 p0;
@@ -16,6 +17,17 @@ public final class MapPlan<F, V, E> implements UnaryPlan<E> {
         this.items #= heap MapItems<F, V, E>();
         this.none #= heap KernelBuffer<int32>((uint64) 1L);
         this.aux = null;
+        this.piece = null;
+        this.p0 = 0;
+        this.p1 = 0;
+    }
+
+    /** A plan that keeps `p`, a piece made at the call with the values it captured. */
+    public MapPlan(F p) {
+        this.items #= heap MapItems<F, V, E>();
+        this.none #= heap KernelBuffer<int32>((uint64) 1L);
+        this.aux = null;
+        this.piece #= p;
         this.p0 = 0;
         this.p1 = 0;
     }
@@ -42,6 +54,6 @@ public final class MapPlan<F, V, E> implements UnaryPlan<E> {
 
     /** `out[i] = F(x[i], c)` for `n` elements, queued on `s`; makes no selection. */
     public void run(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, int64 n, float32 c) {
-        this.items.runOn(s, out, x, this.bound(), this.p0, this.p1, n, c);
+        this.items.runOn(s, out, x, this.bound(), this.p0, this.p1, n, c, this.piece);
     }
 }

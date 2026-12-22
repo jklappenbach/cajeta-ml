@@ -10,16 +10,16 @@ public final class Map2Items<F, E> {
     public Map2Items() { return; }
 
     @Kernel
-    public static void run(KernelBuffer<E> out, KernelBuffer<E> a, KernelBuffer<E> b, uint32 n, float32 c) {
+    public static void run(KernelBuffer<E> out, KernelBuffer<E> a, KernelBuffer<E> b, uint32 n, float32 c, F p) {
         uint32 i = KernelThread.globalIdX();
-        if (i < n) { out[i] = (E) F.apply((float32) a[i], (float32) b[i], c); }
+        if (i < n) { out[i] = (E) p.apply((float32) a[i], (float32) b[i], c); }
     }
 
     public #String kernel() { return "" + run.registeredName(); }
 
     /** `out[i] = F(a[i], b[i], c)` for `n` elements, queued on `s`. */
-    public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> a, KernelBuffer<E> b, int64 n, float32 c) {
+    public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> a, KernelBuffer<E> b, int64 n, float32 c, F p) {
         uint32 un = (uint32) n;
-        run.launch(s, grid: [(un + 255) / 256], block: [256])(out, a, b, un, c);
+        run.launch(s, grid: [(un + 255) / 256], block: [256])(out, a, b, un, c, p);
     }
 }

@@ -1,0 +1,195 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.Cajeta;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.Elementwise;
+import dev.cajeta.ml.kernels.pattern.Exact;
+import dev.cajeta.ml.kernels.pattern.Map;
+import dev.cajeta.ml.kernels.pattern.Map2;
+import dev.cajeta.ml.kernels.pattern.Map2Plan;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.Reduce;
+import dev.cajeta.ml.kernels.pattern.SegmentPlan;
+import dev.cajeta.ml.kernels.pattern.Select;
+import dev.cajeta.ml.kernels.pattern.SplitPlan;
+import dev.cajeta.ml.kernels.pattern.UnaryPlan;
+import dev.cajeta.ml.kernels.pattern.piece.Plus;
+import dev.cajeta.ml.kernels.pattern.piece.Positive;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/**
+ * kernel-patterns 16.8 to 16.25: a lambda or a piece literal at a pattern's `of` gives the bits of
+ * the piece class. Method names are short because each made class carries its method's name into
+ * its kernels' registered names, which the runtime holds to 255 characters.
+ */
+public class PatternLambdaTest {
+    public PatternLambdaTest() { return; }
+
+    static final int64 LEN = 5000L;
+    static final int64 SEGS = 7L;
+
+    /** Asserts `a` and `b` hold the same bits for `n` elements. */
+    static void sameBuffers(String what, KernelBuffer<float32> a, KernelBuffer<float32> b, int64 n) {
+        KernelStream s #= KernelStream.current();
+        s.sync();
+        float32[] u = heap float32[n];
+        float32[] w = heap float32[n];
+        a.download(u);
+        b.download(w);
+        int64 i = 0L;
+        while (i < n) {
+            boolean ok = Cajeta.f32ToBits(u[(int32) i]) == Cajeta.f32ToBits(w[(int32) i]);
+            if (!ok) { System.stdout.println(what + " at " + i + ": got " + u[(int32) i] + " want " + w[(int32) i]); }
+            Assert.isTrue(ok);
+            i = i + 1L;
+        }
+    }
+
+    @Test
+    public void aLambdaMaps() {
+        int64[] m #= ValueCheck.mark();
+        KernelBuffer<float32> x #= PatternMapTest.input();
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) PatternMapTest.N);
+        KernelStream s #= KernelStream.current();
+        UnaryPlan<float32> p #= Map.of((v, c) -> v * c);
+        p.run(s, out, x, PatternMapTest.N, 2.5f);
+        PatternMapTest.same("lambda scale", out, x, Elementwise.SCALE, 2.5f);
+        String k #= p.kernel();
+        Assert.isTrue(k.contains("MapItems"));
+        Assert.isTrue(k.contains("PatternLambdaTest_aLambdaMaps_piece1"));
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void aCaptureIsAnArgument() {
+        int64[] m #= ValueCheck.mark();
+        KernelBuffer<float32> x #= PatternMapTest.input();
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) PatternMapTest.N);
+        KernelStream s #= KernelStream.current();
+        String first = null;
+        int32 round = 0;
+        while (round < 3) {
+            float32 gain = 1.5f + (float32) round;
+            UnaryPlan<float32> p #= Map.of((v) -> v * gain);
+            p.run(s, out, x, PatternMapTest.N, 0.0f);
+            PatternMapTest.same("captured gain", out, x, Elementwise.SCALE, gain);
+            if (round == 0) { first #= p.kernel(); }
+            String k #= p.kernel();
+            Assert.isTrue(k.equals(first));
+            round = round + 1;
+        }
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void aNameIsKept() {
+        int64[] m #= ValueCheck.mark();
+        KernelBuffer<float32> x #= PatternMapTest.input();
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) PatternMapTest.N);
+        KernelStream s #= KernelStream.current();
+        UnaryPlan<float32> p #= Map.of(name: "Tripled", (v) -> v * 3.0f);
+        p.run(s, out, x, PatternMapTest.N, 0.0f);
+        PatternMapTest.same("named", out, x, Elementwise.SCALE, 3.0f);
+        String k #= p.kernel();
+        Assert.isTrue(k.contains("selftest_Tripled_"));
+        Assert.isTrue(!k.contains("_piece"));
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void aLambdaMapsTwo() {
+        int64[] m #= ValueCheck.mark();
+        KernelBuffer<float32> a #= PatternMapTest.input();
+        KernelBuffer<float32> b #= PatternMapTest.input();
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) PatternMapTest.N);
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) PatternMapTest.N);
+        KernelStream s #= KernelStream.current();
+        float32 bias = 0.25f;
+        Map2.of((l, r) -> l + r).run(s, got, a, b, PatternMapTest.N, 0.0f);
+        Map2Plan<Plus, float32> plus = heap Map2Plan<Plus, float32>();
+        plus.run(s, want, a, b, PatternMapTest.N, 0.0f);
+        PatternLambdaTest.sameBuffers("lambda plus", got, want, PatternMapTest.N);
+        Map2.of((l, r) -> l + r + bias).run(s, got, a, b, PatternMapTest.N, 0.0f);
+        s.sync();
+        float32[] u = heap float32[PatternMapTest.N];
+        float32[] w = heap float32[PatternMapTest.N];
+        got.download(u);
+        want.download(w);
+        int64 i = 0L;
+        while (i < PatternMapTest.N) { Assert.isTrue(Cajeta.f32ToBits(u[(int32) i]) == Cajeta.f32ToBits(w[(int32) i] + bias)); i = i + 1L; }
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void aLambdaSelects() {
+        int64[] m #= ValueCheck.mark();
+        int64 segLen = 143L;
+        int64 segments = 7L;
+        KernelBuffer<float32> x #= PatternMapTest.input();
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (segLen * segments));
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (segLen * segments));
+        KernelBuffer<int32> gotCounts = heap KernelBuffer<int32>((uint64) segments);
+        KernelBuffer<int32> wantCounts = heap KernelBuffer<int32>((uint64) segments);
+        KernelStream s #= KernelStream.current();
+        SplitPlan<float32> p #= Select.of((v, i) -> v > 0.0f ? 1 : 0);
+        Select<Positive> named = heap Select<Positive>();
+        SplitPlan<float32> q #= named.prepare();
+        p.run(s, got, gotCounts, x, segLen, segments);
+        q.run(s, want, wantCounts, x, segLen, segments);
+        PatternLambdaTest.sameBuffers("lambda select", got, want, segLen * segments);
+        int32[] gc = heap int32[segments];
+        int32[] wc = heap int32[segments];
+        gotCounts.download(gc);
+        wantCounts.download(wc);
+        int32 g = 0;
+        while (g < (int32) segments) { Assert.isTrue(gc[g] == wc[g]); g = g + 1; }
+        ValueCheck.credit(m);
+    }
+
+    /** A sum written as a literal, as a device of `width` lanes would plan it; one literal, so one class. */
+    static #SegmentPlan<float32, float32> sumOf(int32 width) {
+        return Reduce.ofFor<order: Exact>(piece {
+            identity() => 0.0f;
+            combine(a, b) => a + b;
+            commutative() => 1;
+        }, width);
+    }
+
+    /** A maximum written as a literal, as a device of `width` lanes would plan it. */
+    static #SegmentPlan<float32, float32> peakOf(int32 width) {
+        return Reduce.ofFor(piece {
+            identity() => -3.4e38f;
+            combine(l, r) => l > r ? l : r;
+            commutative() => 1;
+        }, width);
+    }
+
+    @Test
+    public void aLiteralReduces() {
+        int64[] m #= ValueCheck.mark();
+        float32[] src #= PatternReduceTest.values(PatternLambdaTest.LEN * PatternLambdaTest.SEGS);
+        SegmentPlan<float32, float32> sum #= Patterns.sum();
+        SegmentPlan<float32, float32> max #= Patterns.max();
+        float32[] wantSum #= PatternReduceTest.ran(sum, src, PatternLambdaTest.LEN, PatternLambdaTest.SEGS);
+        float32[] wantMax #= PatternReduceTest.ran(max, src, PatternLambdaTest.LEN, PatternLambdaTest.SEGS);
+        int32 width = 32;
+        while (width <= 64) {
+            SegmentPlan<float32, float32> made #= PatternLambdaTest.sumOf(width);
+            SegmentPlan<float32, float32> peak #= PatternLambdaTest.peakOf(width);
+            float32[] a #= PatternReduceTest.ran(made, src, PatternLambdaTest.LEN, PatternLambdaTest.SEGS);
+            float32[] c #= PatternReduceTest.ran(peak, src, PatternLambdaTest.LEN, PatternLambdaTest.SEGS);
+            int32 g = 0;
+            while (g < (int32) PatternLambdaTest.SEGS) {
+                Assert.isTrue(PatternReduceTest.sameBits(a[g], wantSum[g]));
+                Assert.isTrue(PatternReduceTest.sameBits(c[g], wantMax[g]));
+                g = g + 1;
+            }
+            width = width * 2;
+        }
+        ValueCheck.credit(m);
+    }
+}

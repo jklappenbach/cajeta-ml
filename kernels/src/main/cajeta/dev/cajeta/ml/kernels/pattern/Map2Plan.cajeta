@@ -7,13 +7,23 @@ import cajeta.xpu.KernelStream;
 /** A prepared {@link Map2}. */
 public final class Map2Plan<F, E> {
     Map2Items<F, E> items;
+    F piece;
 
-    public Map2Plan() { this.items #= heap Map2Items<F, E>(); }
+    public Map2Plan() {
+        this.items #= heap Map2Items<F, E>();
+        this.piece = null;
+    }
+
+    /** A plan that keeps `p`, a piece made at the call with the values it captured. */
+    public Map2Plan(F p) {
+        this.items #= heap Map2Items<F, E>();
+        this.piece #= p;
+    }
 
     public #String kernel() { return this.items.kernel(); }
 
     /** `out[i] = F(a[i], b[i], c)` for `n` elements, queued on `s`; `out` may be `a` or `b`. */
     public void run(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> a, KernelBuffer<E> b, int64 n, float32 c) {
-        this.items.runOn(s, out, a, b, n, c);
+        this.items.runOn(s, out, a, b, n, c, this.piece);
     }
 }
