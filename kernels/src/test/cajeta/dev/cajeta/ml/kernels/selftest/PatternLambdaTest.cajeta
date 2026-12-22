@@ -150,6 +150,74 @@ public class PatternLambdaTest {
         ValueCheck.credit(m);
     }
 
+    /** A sum of each value times `gain`, which the literal captures, as a device of `width` lanes would plan it. */
+    static #SegmentPlan<float32, float32> scaledOf(int32 width, float32 gain) {
+        return Reduce.ofFor<order: Exact>(piece {
+            identity() => 0.0f;
+            lift(v, int64 i) => v * gain;
+            combine(a, b) => a + b;
+            commutative() => 1;
+        }, width);
+    }
+
+    /** kernel-patterns plan 9a.2.2.4.7: a value captured under Reduce reaches both the first pass and the joins. */
+    @Test
+    public void aLiteralReduceCaptures() {
+        int64[] m #= ValueCheck.mark();
+        float32[] src #= PatternReduceTest.values(PatternLambdaTest.LEN * PatternLambdaTest.SEGS);
+        SegmentPlan<float32, float32> sum #= Patterns.sum();
+        float32[] want #= PatternReduceTest.ran(sum, src, PatternLambdaTest.LEN, PatternLambdaTest.SEGS);
+        int32 width = 32;
+        while (width <= 64) {
+            float32 gain = 2.0f;
+            while (gain <= 4.0f) {
+                SegmentPlan<float32, float32> made #= PatternLambdaTest.scaledOf(width, gain);
+                float32[] got #= PatternReduceTest.ran(made, src, PatternLambdaTest.LEN, PatternLambdaTest.SEGS);
+                int32 g = 0;
+                while (g < (int32) PatternLambdaTest.SEGS) { Assert.isTrue(PatternReduceTest.sameBits(got[g], want[g] * gain)); g = g + 1; }
+                gain = gain * 2.0f;
+            }
+            width = width * 2;
+        }
+        ValueCheck.credit(m);
+    }
+
+    /** kernel-patterns plan 9a.2.2.4.7: a value captured under Select reaches the count and the move. */
+    @Test
+    public void aLambdaSelectCaptures() {
+        int64[] m #= ValueCheck.mark();
+        int64 segLen = 143L;
+        int64 segments = 7L;
+        KernelBuffer<float32> x #= PatternMapTest.input();
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (segLen * segments));
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (segLen * segments));
+        KernelBuffer<int32> gotCounts = heap KernelBuffer<int32>((uint64) segments);
+        KernelBuffer<int32> wantCounts = heap KernelBuffer<int32>((uint64) segments);
+        KernelStream s #= KernelStream.current();
+        Select<Positive> named = heap Select<Positive>();
+        SplitPlan<float32> q #= named.prepare();
+        q.run(s, want, wantCounts, x, segLen, segments);
+        int32[] gc = heap int32[segments];
+        int32[] wc = heap int32[segments];
+        int32 round = 0;
+        while (round < 2) {
+            float32 floor = (float32) round * 100.0f;
+            SplitPlan<float32> p #= Select.of((v, i) -> v > floor ? 1 : 0);
+            p.run(s, got, gotCounts, x, segLen, segments);
+            s.sync();
+            gotCounts.download(gc);
+            wantCounts.download(wc);
+            int32 g = 0;
+            while (g < (int32) segments) {
+                if (round == 0) { Assert.isTrue(gc[g] == wc[g]); } else { Assert.isTrue(gc[g] == 0); }
+                g = g + 1;
+            }
+            if (round == 0) { PatternLambdaTest.sameBuffers("captured floor", got, want, segLen * segments); }
+            round = round + 1;
+        }
+        ValueCheck.credit(m);
+    }
+
     /** A sum written as a literal, as a device of `width` lanes would plan it; one literal, so one class. */
     static #SegmentPlan<float32, float32> sumOf(int32 width) {
         return Reduce.ofFor<order: Exact>(piece {

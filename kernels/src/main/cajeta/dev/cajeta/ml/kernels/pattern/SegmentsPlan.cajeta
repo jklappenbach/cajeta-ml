@@ -14,6 +14,8 @@ public final class SegmentsPlan<R, V, O, E, A> implements Plan {
     ReduceLanes<R, V, Cut, E, A, 32> lanes;
     ReduceRows<Join<R, A>, Same, Cut, A, A> joinRows;
     ReduceLanes<Join<R, A>, Same, Cut, A, A, 32> joinLanes;
+    R piece;
+    Join<R, A> joined;
     boolean byRows;
     KernelBuffer<int32> aux;
     KernelBuffer<int32> none;
@@ -31,6 +33,8 @@ public final class SegmentsPlan<R, V, O, E, A> implements Plan {
         this.lanes #= heap ReduceLanes<R, V, Cut, E, A, 32>();
         this.joinRows #= heap ReduceRows<Join<R, A>, Same, Cut, A, A>();
         this.joinLanes #= heap ReduceLanes<Join<R, A>, Same, Cut, A, A, 32>();
+        this.piece = null;
+        this.joined #= heap Join<R, A>();
         String rk #= this.rows.kernel();
         this.byRows = Raw.serves(rk);
         if (!this.byRows) {
@@ -126,8 +130,8 @@ public final class SegmentsPlan<R, V, O, E, A> implements Plan {
         KernelBuffer<A> dst = this.part;
         if (levels == 1) { dst = out; }
         KernelBuffer<int32> cut = this.cuts.get(0);
-        if (this.byRows) { this.rows.runOn(s, dst, x, this.bound(), this.p0, this.p1, cut, 0, 1, blocks); }
-        else { this.lanes.runOn(s, dst, x, this.bound(), this.p0, this.p1, cut, 0, 1, blocks); }
+        if (this.byRows) { this.rows.runOn(s, dst, x, this.bound(), this.p0, this.p1, cut, 0, 1, blocks, this.piece); }
+        else { this.lanes.runOn(s, dst, x, this.bound(), this.p0, this.p1, cut, 0, 1, blocks, this.piece); }
         int32 k = 1;
         while (k < levels) {
             blocks = (uint32) this.blocksAt.get(k);
@@ -136,8 +140,8 @@ public final class SegmentsPlan<R, V, O, E, A> implements Plan {
             if (k % 2 == 1) { src = this.part; to = this.part2; }
             if (k == levels - 1) { to = out; }
             KernelBuffer<int32> ck = this.cuts.get(k);
-            if (this.byRows) { this.joinRows.runOn(s, to, src, this.none, 0, 0, ck, 0, 1, blocks); }
-            else { this.joinLanes.runOn(s, to, src, this.none, 0, 0, ck, 0, 1, blocks); }
+            if (this.byRows) { this.joinRows.runOn(s, to, src, this.none, 0, 0, ck, 0, 1, blocks, this.joined); }
+            else { this.joinLanes.runOn(s, to, src, this.none, 0, 0, ck, 0, 1, blocks, this.joined); }
             k = k + 1;
         }
     }

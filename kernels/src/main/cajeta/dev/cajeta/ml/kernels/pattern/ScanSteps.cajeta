@@ -19,19 +19,19 @@ public final class ScanSteps<R, V, D, E, A> {
 
     @Kernel
     public static void block(KernelBuffer<A> out, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1,
-                             KernelBuffer<A> sums, KernelBuffer<int32> heads, uint32 n, uint32 segLen, int32 inclusive) {
+                             KernelBuffer<A> sums, KernelBuffer<int32> heads, uint32 n, uint32 segLen, int32 inclusive, R p) {
         Shared<A> tile = shared A[256];
         Shared<int32> flag = shared int32[256];
         uint32 t = KernelThread.x();
         uint32 i = Workgroup.x() * 256 + t;
-        A v = R.identity();
+        A v = p.identity();
         int32 head = 0;
         uint32 at = 0;
         if (i < n) {
             uint32 j = i - (i / segLen) * segLen;
             uint32 e = D.at(j, segLen);
             at = i - j + e;
-            v = R.lift(V.load<E>(x, aux, p0, p1, (int64) at), (int64) e);
+            v = p.lift(V.load<E>(x, aux, p0, p1, (int64) at), (int64) e);
             if (j == 0) { head = 1; }
         }
         tile[t] = v;
@@ -39,18 +39,18 @@ public final class ScanSteps<R, V, D, E, A> {
         Barrier.workgroup();
         uint32 offset = 1;
         while (offset < 256) {
-            A add = R.identity();
+            A add = p.identity();
             int32 f = 0;
             if (t >= offset && flag[t] == 0) { add = tile[t - offset]; f = flag[t - offset]; }
             Barrier.workgroup();
-            tile[t] = R.combine(add, tile[t]);
+            tile[t] = p.combine(add, tile[t]);
             if (f != 0) { flag[t] = 1; }
             Barrier.workgroup();
             offset = offset * 2;
         }
         if (i < n) {
             if (inclusive != 0) { out[at] = tile[t]; }
-            else if (head != 0 || t == 0) { out[at] = R.identity(); }
+            else if (head != 0 || t == 0) { out[at] = p.identity(); }
             else { out[at] = tile[t - 1]; }
         }
         if (t == 255) {
@@ -60,27 +60,27 @@ public final class ScanSteps<R, V, D, E, A> {
     }
 
     @Kernel
-    public static void totals(KernelBuffer<A> carry, KernelBuffer<A> sums, KernelBuffer<int32> heads, uint32 blocks) {
+    public static void totals(KernelBuffer<A> carry, KernelBuffer<A> sums, KernelBuffer<int32> heads, uint32 blocks, R p) {
         if (KernelThread.globalIdX() == 0) {
-            A run = R.identity();
+            A run = p.identity();
             uint32 b = 0;
             while (b < blocks) {
                 carry[b] = run;
-                if (heads[b] != 0) { run = sums[b]; } else { run = R.combine(run, sums[b]); }
+                if (heads[b] != 0) { run = sums[b]; } else { run = p.combine(run, sums[b]); }
                 b = b + 1;
             }
         }
     }
 
     @Kernel
-    public static void carried(KernelBuffer<A> out, KernelBuffer<A> carry, uint32 n, uint32 segLen) {
+    public static void carried(KernelBuffer<A> out, KernelBuffer<A> carry, uint32 n, uint32 segLen, R p) {
         uint32 i = KernelThread.globalIdX();
         if (i < n) {
             uint32 inSeg = i - (i / segLen) * segLen;
             uint32 inBlock = i - (i / 256) * 256;
             if (inSeg > inBlock) {
                 uint32 at = i - inSeg + D.at(inSeg, segLen);
-                out[at] = R.combine(carry[i / 256], out[at]);
+                out[at] = p.combine(carry[i / 256], out[at]);
             }
         }
     }
@@ -89,10 +89,10 @@ public final class ScanSteps<R, V, D, E, A> {
 
     /** The three steps over `n` elements in segments of `segLen`, queued on `s`; `sums`, `carry` and `heads` hold one entry a block. */
     public void runOn(KernelStream s, KernelBuffer<A> out, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1,
-                      KernelBuffer<A> sums, KernelBuffer<A> carry, KernelBuffer<int32> heads, uint32 n, uint32 segLen, int32 inclusive) {
+                      KernelBuffer<A> sums, KernelBuffer<A> carry, KernelBuffer<int32> heads, uint32 n, uint32 segLen, int32 inclusive, R p) {
         uint32 blocks = (n + 255) / 256;
-        block.launch(s, grid: [blocks], block: [256])(out, x, aux, p0, p1, sums, heads, n, segLen, inclusive);
-        totals.launch(s, grid: [1], block: [64])(carry, sums, heads, blocks);
-        carried.launch(s, grid: [blocks], block: [256])(out, carry, n, segLen);
+        block.launch(s, grid: [blocks], block: [256])(out, x, aux, p0, p1, sums, heads, n, segLen, inclusive, p);
+        totals.launch(s, grid: [1], block: [64])(carry, sums, heads, blocks, p);
+        carried.launch(s, grid: [blocks], block: [256])(out, carry, n, segLen, p);
     }
 }

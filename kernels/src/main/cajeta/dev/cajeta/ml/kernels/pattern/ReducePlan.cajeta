@@ -12,6 +12,8 @@ public final class ReducePlan<R, V, O, E, A> implements SegmentPlan<E, A> {
     ReduceRows<Join<R, A>, Same, Even, A, A> joinRows;
     ReduceLanes<Join<R, A>, Same, Even, A, A, 32> join32;
     ReduceLanes<Join<R, A>, Same, Even, A, A, 64> join64;
+    R piece;
+    Join<R, A> joined;
     int32 form;
     KernelBuffer<int32> aux;
     KernelBuffer<int32> none;
@@ -31,6 +33,8 @@ public final class ReducePlan<R, V, O, E, A> implements SegmentPlan<E, A> {
         this.joinRows #= heap ReduceRows<Join<R, A>, Same, Even, A, A>();
         this.join32 #= heap ReduceLanes<Join<R, A>, Same, Even, A, A, 32>();
         this.join64 #= heap ReduceLanes<Join<R, A>, Same, Even, A, A, 64>();
+        this.piece = null;
+        this.joined #= heap Join<R, A>();
         this.virt = false;
         String rk #= this.rows.kernel();
         String k64 #= this.lanes64.kernel();
@@ -90,11 +94,17 @@ public final class ReducePlan<R, V, O, E, A> implements SegmentPlan<E, A> {
         }
     }
 
+    /** Keeps `p`, a piece made at a call with the values it captured; the runs that follow pass it to the kernels. */
+    public void hold(R p) {
+        this.piece #= p;
+        this.joined.over(this.piece);
+    }
+
     /** One level over partials: `dst` gets `chunks` partials for each segment of `len` partials in `src`. */
     void join(KernelStream s, KernelBuffer<A> dst, KernelBuffer<A> src, uint32 len, uint32 chunks, uint32 blocks) {
-        if (this.form == 0) { this.joinRows.runOn(s, dst, src, this.none, 0, 0, this.none, len, chunks, blocks); }
-        else if (this.form == 2) { this.join64.runOn(s, dst, src, this.none, 0, 0, this.none, len, chunks, blocks); }
-        else { this.join32.runOn(s, dst, src, this.none, 0, 0, this.none, len, chunks, blocks); }
+        if (this.form == 0) { this.joinRows.runOn(s, dst, src, this.none, 0, 0, this.none, len, chunks, blocks, this.joined); }
+        else if (this.form == 2) { this.join64.runOn(s, dst, src, this.none, 0, 0, this.none, len, chunks, blocks, this.joined); }
+        else { this.join32.runOn(s, dst, src, this.none, 0, 0, this.none, len, chunks, blocks, this.joined); }
     }
 
     /** `out[g]` = the reduction of segment `g` of `x`, `segments` segments of `segLen` elements; queued on `s`. */
@@ -104,9 +114,9 @@ public final class ReducePlan<R, V, O, E, A> implements SegmentPlan<E, A> {
         uint32 blocks = (uint32) segments * chunks;
         KernelBuffer<A> dst = this.part;
         if (chunks == 1) { dst = out; }
-        if (this.form == 0) { this.rows.runOn(s, dst, x, this.bound(), this.p0, this.p1, this.none, (uint32) segLen, chunks, blocks); }
-        else if (this.form == 2) { this.lanes64.runOn(s, dst, x, this.bound(), this.p0, this.p1, this.none, (uint32) segLen, chunks, blocks); }
-        else { this.lanes32.runOn(s, dst, x, this.bound(), this.p0, this.p1, this.none, (uint32) segLen, chunks, blocks); }
+        if (this.form == 0) { this.rows.runOn(s, dst, x, this.bound(), this.p0, this.p1, this.none, (uint32) segLen, chunks, blocks, this.piece); }
+        else if (this.form == 2) { this.lanes64.runOn(s, dst, x, this.bound(), this.p0, this.p1, this.none, (uint32) segLen, chunks, blocks, this.piece); }
+        else { this.lanes32.runOn(s, dst, x, this.bound(), this.p0, this.p1, this.none, (uint32) segLen, chunks, blocks, this.piece); }
         boolean inFirst = true;
         while (chunks > 1) {
             uint32 len = chunks;

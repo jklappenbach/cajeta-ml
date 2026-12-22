@@ -11,24 +11,24 @@ public final class SelectMoves<P, V, E> {
 
     @Kernel
     public static void counts(KernelBuffer<int32> counts, KernelBuffer<int32> prefix, KernelBuffer<E> x, KernelBuffer<int32> aux,
-                              uint32 p0, uint32 p1, uint32 segLen, uint32 segments) {
+                              uint32 p0, uint32 p1, uint32 segLen, uint32 segments, P p) {
         uint32 g = KernelThread.globalIdX();
         if (g < segments) {
             uint32 last = g * segLen + segLen - 1;
-            counts[g] = prefix[last] + P.keep(V.load<E>(x, aux, p0, p1, (int64) last), (int64) (segLen - 1));
+            counts[g] = prefix[last] + p.keep(V.load<E>(x, aux, p0, p1, (int64) last), (int64) (segLen - 1));
         }
     }
 
     @Kernel
     public static void move(KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1,
-                            KernelBuffer<int32> prefix, KernelBuffer<int32> counts, uint32 n, uint32 segLen) {
+                            KernelBuffer<int32> prefix, KernelBuffer<int32> counts, uint32 n, uint32 segLen, P p) {
         uint32 i = KernelThread.globalIdX();
         if (i < n) {
             uint32 g = i / segLen;
             uint32 j = i - g * segLen;
             float32 v = V.load<E>(x, aux, p0, p1, (int64) i);
             uint32 dst = g * segLen + (uint32) counts[g] + (j - (uint32) prefix[i]);
-            if (P.keep(v, (int64) j) != 0) { dst = g * segLen + (uint32) prefix[i]; }
+            if (p.keep(v, (int64) j) != 0) { dst = g * segLen + (uint32) prefix[i]; }
             out[dst] = (E) v;
         }
     }
@@ -37,9 +37,9 @@ public final class SelectMoves<P, V, E> {
 
     /** Both steps over `segments` segments of `segLen`, given the exclusive kept count `prefix`; queued on `s`. */
     public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<int32> counts, KernelBuffer<E> x, KernelBuffer<int32> aux,
-                      uint32 p0, uint32 p1, KernelBuffer<int32> prefix, uint32 segLen, uint32 segments) {
+                      uint32 p0, uint32 p1, KernelBuffer<int32> prefix, uint32 segLen, uint32 segments, P p) {
         uint32 n = segLen * segments;
-        counts.launch(s, grid: [(segments + 63) / 64], block: [64])(counts, prefix, x, aux, p0, p1, segLen, segments);
-        move.launch(s, grid: [(n + 255) / 256], block: [256])(out, x, aux, p0, p1, prefix, counts, n, segLen);
+        counts.launch(s, grid: [(segments + 63) / 64], block: [64])(counts, prefix, x, aux, p0, p1, segLen, segments, p);
+        move.launch(s, grid: [(n + 255) / 256], block: [256])(out, x, aux, p0, p1, prefix, counts, n, segLen, p);
     }
 }
