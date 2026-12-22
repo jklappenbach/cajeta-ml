@@ -679,6 +679,33 @@ public class PatternLayerTest {
         return #d;
     }
 
+    /** An expert weight of the wrong shape is refused by its index and role. */
+    @Test
+    public void aMisshapenExpertIsRefusedByItsIndexAndRole() {
+        float32[] inv #= PatternLayerTest.inverse(10000.0);
+        KernelBuffer<float32> ib #= LayerFixture.on(inv);
+        Rotary rot #= Rotary.of(ib);
+        Experts made #= Experts.of(8, 2, 256);
+        Experts wanted #= Experts.of(8, 2, 512);
+        Decoder d #= PatternLayerTest.withExperts(2, rot, wanted);
+        LayerPlan p #= Patterns.decoderLayer<Free>(d);
+        LayerFixture fx #= heap LayerFixture(2);
+        fx.blocks<Free>();
+        fx.experts<Free>(made);
+        int32[] tab #= PatternAttentionTest.pageTable(2);
+        At one #= At.from(2, 250, 1);
+        float32[] x0 #= PatternPrepTest.rows(LayerFixture.H, 4321L, 1.0f);
+        float16[] gk #= PatternAttentionTest.plane(LayerFixture.HD, 0L);
+        float16[] gv #= PatternAttentionTest.plane(LayerFixture.HD, 999L);
+        boolean named = false;
+        try {
+            float32[] got #= PatternLayerTest.run(p, fx, one, tab, x0, gk, gv);
+        } catch (XpuLaunchException e) {
+            named = e.getMessage().contains("expert 0 gate is 256 by") && e.getMessage().contains("needs 512 by");
+        }
+        Assert.isTrue(named);
+    }
+
     /** kernel-patterns plan 9h.1.2: a layer with experts equals the host at prefill and decode: 8 experts top 2 renormalized (Mixtral, also with k and v as Q8_0), 6 top 3 with a shared expert (Qwen MoE), and sigmoid gating scaled; under Stable and under Free against a host that packs as it does. */
     @Test
     public void aLayerWithExpertsEqualsTheHost() {

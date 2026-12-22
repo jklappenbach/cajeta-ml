@@ -135,6 +135,9 @@ public final class LayerPlan {
         }
     }
 
+    /** Whether `w` is there and `rows` by `cols`. */
+    static boolean fits(Weight w, int64 rows, int64 cols) { return w != null && w.rows == rows && w.cols == cols; }
+
     /** Refuses a missing norm weight a setting needs. */
     static void needs(String setting, KernelBuffer<float32> a, KernelBuffer<float32> b) {
         if (a == null || b == null) { throw heap XpuLaunchException("decoderLayer: " + setting + " is set but the layer has no " + setting + " weights"); }
@@ -181,9 +184,9 @@ public final class LayerPlan {
         }
         int32 e = 0;
         while (e < this.ecount) {
-            LayerPlan.shape("expert " + e + " gate", l.gates[(int64) e], w, h);
-            LayerPlan.shape("expert " + e + " up", l.ups[(int64) e], w, h);
-            LayerPlan.shape("expert " + e + " down", l.downs[(int64) e], h, w);
+            if (!LayerPlan.fits(l.gates[(int64) e], w, h)) { LayerPlan.shape("expert " + e + " gate", l.gates[(int64) e], w, h); }
+            if (!LayerPlan.fits(l.ups[(int64) e], w, h)) { LayerPlan.shape("expert " + e + " up", l.ups[(int64) e], w, h); }
+            if (!LayerPlan.fits(l.downs[(int64) e], h, w)) { LayerPlan.shape("expert " + e + " down", l.downs[(int64) e], h, w); }
             e = e + 1;
         }
         if (l.gateBank != null || l.upBank != null || l.downBank != null) {
