@@ -54,10 +54,10 @@ public class PatternSpellingTest {
     public void aNamedEntryPointRunsTheGenericKernel() {
         int64[] m #= ValueCheck.mark();
         float32[] src #= PatternReduceTest.values(PatternSpellingTest.LEN * PatternSpellingTest.SEGS);
-        Reduce<Sum, Rows, Exact, float32> rs = heap Reduce<Sum, Rows, Exact, float32>();
-        Reduce<SumSq, Rows, Exact, float32> rq = heap Reduce<SumSq, Rows, Exact, float32>();
-        Reduce<Max, Rows, Exact, float32> rx = heap Reduce<Max, Rows, Exact, float32>();
-        Reduce<Min, Rows, Exact, float32> rn = heap Reduce<Min, Rows, Exact, float32>();
+        Reduce<piece: Sum, order: Exact> rs = heap Reduce<piece: Sum, order: Exact>();
+        Reduce<piece: SumSq, order: Exact> rq = heap Reduce<piece: SumSq, order: Exact>();
+        Reduce<piece: Max, order: Exact> rx = heap Reduce<piece: Max, order: Exact>();
+        Reduce<piece: Min, order: Exact> rn = heap Reduce<piece: Min, order: Exact>();
         SegmentPlan<float32, float32> gs #= rs.prepare();
         SegmentPlan<float32, float32> gq #= rq.prepare();
         SegmentPlan<float32, float32> gx #= rx.prepare();
@@ -71,29 +71,29 @@ public class PatternSpellingTest {
         PatternSpellingTest.sameReduce("max", nx, gx, src);
         PatternSpellingTest.sameReduce("min", nn, gn, src);
 
-        Reduce<ArgMaxKey, Rows, Exact, float32> ra = heap Reduce<ArgMaxKey, Rows, Exact, float32>();
+        Reduce<piece: ArgMaxKey, order: Exact> ra = heap Reduce<piece: ArgMaxKey, order: Exact>();
         SegmentPlan<float32, int64> ga #= ra.prepare();
         SegmentPlan<float32, int64> na #= Patterns.argMax();
         String ka #= na.kernel();
         String kb #= ga.kernel();
         Assert.isTrue(ka.equals(kb));
 
-        Map<Scale, Rows, float32> ms = heap Map<Scale, Rows, float32>();
+        Map<Scale> ms = heap Map<Scale>();
         UnaryPlan<float32> gm #= ms.prepare();
         UnaryPlan<float32> nm #= Patterns.scale();
         String km #= nm.kernel();
         String kg #= gm.kernel();
         Assert.isTrue(km.equals(kg));
 
-        RowChain<SumSq, RmsScale, Rows, Stable, float32> cr = heap RowChain<SumSq, RmsScale, Rows, Stable, float32>();
+        RowChain<reduce: SumSq, map: RmsScale> cr = heap RowChain<reduce: SumSq, map: RmsScale>();
         RowPlan<float32> gr #= cr.prepare();
         RowPlan<float32> nr #= Patterns.rmsNorm();
         String kr #= nr.kernel();
         String kh #= gr.kernel();
         Assert.isTrue(kr.equals(kh));
 
-        RowChain2<Max, ExpSum, SoftmaxOut, Rows, Stable, float32> cs = heap RowChain2<Max, ExpSum, SoftmaxOut, Rows, Stable, float32>();
-        RowChain2<Max, ExpSum, LogSoftmaxOut, Rows, Stable, float32> cl = heap RowChain2<Max, ExpSum, LogSoftmaxOut, Rows, Stable, float32>();
+        RowChain2<first: Max, second: ExpSum, map: SoftmaxOut> cs = heap RowChain2<first: Max, second: ExpSum, map: SoftmaxOut>();
+        RowChain2<first: Max, second: ExpSum, map: LogSoftmaxOut> cl = heap RowChain2<first: Max, second: ExpSum, map: LogSoftmaxOut>();
         RowsPlan<float32> gsm #= cs.prepare();
         RowsPlan<float32> glm #= cl.prepare();
         RowsPlan<float32> nsm #= Patterns.softmax();
@@ -107,6 +107,30 @@ public class PatternSpellingTest {
         PatternChainTest.softCase(nsm, false, 64L, 1000L, 0.00002f);
         PatternChainTest.softCase(nlm, true, 64L, 1000L, 0.00002f);
         ValueCheck.credit(m);
+    }
+
+    /** kernel-patterns 16.3, 16.5: a named or defaulted spelling is the positional pattern, with one kernel. */
+    @Test
+    public void aNamedSpellingIsThePositionalPattern() {
+        Reduce<Sum, Rows, Exact, float32> a = heap Reduce<order: Exact, piece: Sum>();
+        Reduce<piece: Max> b = heap Reduce<Max, Rows, Stable, float32>();
+        Reduce<Max, layout: Rows> c = b;
+        RowChain<SumSq, RmsScale, element: float32> d = heap RowChain<map: RmsScale, reduce: SumSq>();
+        SegmentPlan<float32, float32> pa #= a.prepare();
+        SegmentPlan<float32, float32> pn #= Patterns.sum();
+        SegmentPlan<float32, float32> pb #= b.prepare();
+        SegmentPlan<float32, float32> pc #= c.prepare();
+        RowPlan<float32> pd #= d.prepare();
+        RowPlan<float32> pr #= Patterns.rmsNorm();
+        String ka #= pa.kernel();
+        String kn #= pn.kernel();
+        String kb #= pb.kernel();
+        String kc #= pc.kernel();
+        String kd #= pd.kernel();
+        String kr #= pr.kernel();
+        Assert.isTrue(ka.equals(kn));
+        Assert.isTrue(kb.equals(kc));
+        Assert.isTrue(kd.equals(kr));
     }
 
     @Test
