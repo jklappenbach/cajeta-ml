@@ -1,17 +1,56 @@
 package dev.cajeta.ml.grad;
 
 import cajeta.math.Tensor;
+import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import dev.cajeta.ml.MlException;
+import dev.cajeta.ml.kernels.Elementwise;
+import dev.cajeta.ml.kernels.nn.Act;
 import dev.cajeta.ml.kernels.pattern.ConvPlan;
 import dev.cajeta.ml.kernels.pattern.Patterns;
 import dev.cajeta.ml.kernels.pattern.PoolPlan;
 import dev.cajeta.ml.kernels.pattern.Stable;
 import dev.cajeta.ml.kernels.pattern.Window;
 
-/** The device forms of convolution and pooling through the kernel pattern plans (kernel-patterns spec 15.4.3). The plans are float32; each operation's float64 overload refuses. */
+/**
+ * The device forms of ml's operations through the kernel pattern plans (kernel-patterns spec 12, 15.4.3). The plans
+ * are float32: a float64 overload refuses, or runs the hand kernel where the operation took float64 before.
+ */
 public final class DevicePlans {
+    static int64 ran;
+
     public DevicePlans() { return; }
+
+    /** How many operations have run through a pattern plan. */
+    public static int64 runs() { return DevicePlans.ran; }
+
+    /** `out[i]` = the map `kind` (Elementwise's codes) of `x[i]` with scalar `c`, for `n` elements. */
+    public static void map(KernelBuffer<float32> out, KernelBuffer<float32> x, int64 n, int32 kind, float32 c) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        if (kind == Elementwise.NEG) { Patterns.neg(s, out, x, n); return; }
+        if (kind == Elementwise.EXP) { Patterns.exp(s, out, x, n); return; }
+        if (kind == Elementwise.LOG) { Patterns.log(s, out, x, n); return; }
+        if (kind == Elementwise.SQRT) { Patterns.sqrt(s, out, x, n); return; }
+        if (kind == Elementwise.POW) { Patterns.pow(s, out, x, n, c); return; }
+        if (kind == Elementwise.RECIP) { Patterns.recip(s, out, x, n); return; }
+        Patterns.scale(s, out, x, n, c);
+    }
+
+    public static void map(KernelBuffer<float64> out, KernelBuffer<float64> x, int64 n, int32 kind, float32 c) { Elementwise.map<float64>(out, x, n, kind, c); }
+
+    /** `out` = the softmax of each of `rows` rows of `cols` in `x`, or its logarithm when `logForm`. */
+    public static void softmax(KernelBuffer<float32> out, KernelBuffer<float32> x, int64 rows, int64 cols, boolean logForm) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        if (logForm) { Patterns.logSoftmax(s, out, x, rows, cols); return; }
+        Patterns.softmax(s, out, x, rows, cols);
+    }
+
+    public static void softmax(KernelBuffer<float64> out, KernelBuffer<float64> x, int64 rows, int64 cols, boolean logForm) {
+        if (logForm) { Act.logSoftmaxRows<float64>(out, x, rows, cols); return; }
+        Act.softmaxRows<float64>(out, x, rows, cols);
+    }
 
     /** A window of `kh` by `kw` taps with one stride and one padding for both axes. */
     static #Window window(int64 kh, int64 kw, int32 stride, int32 pad) {

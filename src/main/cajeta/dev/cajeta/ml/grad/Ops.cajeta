@@ -139,13 +139,13 @@ public final class Ops {
         if (op == Op.TANH)       { Act.apply<E>(xo, xi, n, Act.TANH); return #out; }
         if (op == Op.SIGMOID)    { Act.apply<E>(xo, xi, n, Act.SIGMOID); return #out; }
         if (op == Op.GELU)       { Act.apply<E>(xo, xi, n, Act.GELU_ERF); return #out; }
-        if (op == Op.NEG)        { Elementwise.map<E>(xo, xi, n, Elementwise.NEG, 0.0f); return #out; }
-        if (op == Op.EXP)        { Elementwise.map<E>(xo, xi, n, Elementwise.EXP, 0.0f); return #out; }
-        if (op == Op.LOG)        { Elementwise.map<E>(xo, xi, n, Elementwise.LOG, 0.0f); return #out; }
-        if (op == Op.SQRT)       { Elementwise.map<E>(xo, xi, n, Elementwise.SQRT, 0.0f); return #out; }
-        if (op == Op.POWS)       { Elementwise.map<E>(xo, xi, n, Elementwise.POW, (float32) c); return #out; }
-        if (op == Op.SOFTMAX)    { Act.softmaxRows<E>(xo, xi, n / cols, cols); return #out; }
-        if (op == Op.LOGSOFTMAX) { Act.logSoftmaxRows<E>(xo, xi, n / cols, cols); return #out; }
+        if (op == Op.NEG)        { DevicePlans.map(xo, xi, n, Elementwise.NEG, 0.0f); return #out; }
+        if (op == Op.EXP)        { DevicePlans.map(xo, xi, n, Elementwise.EXP, 0.0f); return #out; }
+        if (op == Op.LOG)        { DevicePlans.map(xo, xi, n, Elementwise.LOG, 0.0f); return #out; }
+        if (op == Op.SQRT)       { DevicePlans.map(xo, xi, n, Elementwise.SQRT, 0.0f); return #out; }
+        if (op == Op.POWS)       { DevicePlans.map(xo, xi, n, Elementwise.POW, (float32) c); return #out; }
+        if (op == Op.SOFTMAX)    { DevicePlans.softmax(xo, xi, n / cols, cols, false); return #out; }
+        if (op == Op.LOGSOFTMAX) { DevicePlans.softmax(xo, xi, n / cols, cols, true); return #out; }
         if (op == Op.ROWNORM)    { Norm.l2rows<E>(xo, xi, n / cols, cols, 0.00000001f); return #out; }
         throw heap MlException("ml.grad: '" + name + "' has no GPU kernel");
     }
@@ -158,7 +158,7 @@ public final class Ops {
         KernelBuffer<float32> f = heap KernelBuffer<float32>(1);
         Reduce.segments<E>(f, a.deviceView(name), n, 1L, Reduce.SUM);
         Convert.into<float32, E>(out.deviceView(name), f, 1L);
-        if (mean) { Elementwise.map<E>(out.deviceView(name), out.deviceView(name), 1L, Elementwise.SCALE, 1.0f / (float32) n); }
+        if (mean) { DevicePlans.map(out.deviceView(name), out.deviceView(name), 1L, Elementwise.SCALE, 1.0f / (float32) n); }
         return #out;
     }
 
@@ -569,9 +569,9 @@ public final class Ops {
     static void blendInto<E extends Floating>(Tensor<E> running, Tensor<E> batch, float64 m, float64 scale) {
         String name = "batchNorm2d.runningStats";
         int64 n = running.size();
-        Elementwise.map<E>(running.deviceView(name), running.deviceView(name), n, Elementwise.SCALE, (float32) (1.0 - m));
+        DevicePlans.map(running.deviceView(name), running.deviceView(name), n, Elementwise.SCALE, (float32) (1.0 - m));
         Tensor<E> tmp #= Ewise.deviceLike<E>(batch);
-        Elementwise.map<E>(tmp.deviceView(name), batch.deviceView(name), n, Elementwise.SCALE, (float32) (m * scale));
+        DevicePlans.map(tmp.deviceView(name), batch.deviceView(name), n, Elementwise.SCALE, (float32) (m * scale));
         Ewise.arithInto<E>(name, running, running, tmp, 0);
     }
 
@@ -590,7 +590,7 @@ public final class Ops {
         if (t.isOnGpu()) {
             Ops.requireF32<E>("scale");
             Tensor<E> out #= Ewise.deviceLike<E>(t);
-            Elementwise.map<E>(out.deviceView("scale"), t.deviceView("scale"), t.size(), Elementwise.SCALE, (float32) s);
+            DevicePlans.map(out.deviceView("scale"), t.deviceView("scale"), t.size(), Elementwise.SCALE, (float32) s);
             return #out;
         }
         return Tensor.mulScalar<E>(t, s);
@@ -1965,7 +1965,7 @@ public final class Ops {
     static #Tensor<E> powScalarK<E extends Floating>(Tensor<E> a, E c) {
         if (a.isOnGpu()) {
             Tensor<E> dv #= Ewise.deviceLike<E>(a);
-            Elementwise.map<E>(dv.deviceView("powScalar"), a.deviceView("powScalar"), a.size(), Elementwise.POW, (float32) c);
+            DevicePlans.map(dv.deviceView("powScalar"), a.deviceView("powScalar"), a.size(), Elementwise.POW, (float32) c);
             return #dv;
         }
         Tensor<E> out #= a.copy();

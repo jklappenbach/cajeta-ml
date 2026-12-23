@@ -37,6 +37,13 @@ public final class Patterns {
     static RowsPlan<float32> softmaxPlan;
     static RowsPlan<float32> logSoftmaxPlan;
     static RowPlan<float32> rmsNormPlan;
+    static UnaryPlan<float32> negPlan;
+    static UnaryPlan<float32> scalePlan;
+    static UnaryPlan<float32> recipPlan;
+    static UnaryPlan<float32> sqrtPlan;
+    static UnaryPlan<float32> expPlan;
+    static UnaryPlan<float32> logPlan;
+    static UnaryPlan<float32> powPlan;
     static int64 made;
 
     /** How many plans the one-step forms have prepared. */
@@ -117,23 +124,65 @@ public final class Patterns {
     /** Each element through `Neg.apply(value, c)`. */
     public static #UnaryPlan<float32> neg() { return heap MapPlan<Neg, Rows, float32>(); }
 
+    /** `out[i]` = minus `x[i]` for `n` elements, queued on `s`. */
+    public static void neg(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 n) {
+        if (Patterns.negPlan == null) { Patterns.negPlan #= Patterns.neg(); Patterns.made = Patterns.made + 1L; }
+        Patterns.negPlan.run(s, out, x, n, 0.0f);
+    }
+
     /** Each element through `Scale.apply(value, c)`. */
     public static #UnaryPlan<float32> scale() { return heap MapPlan<Scale, Rows, float32>(); }
+
+    /** `out[i]` = `x[i]` times `c` for `n` elements, queued on `s`. */
+    public static void scale(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 n, float32 c) {
+        if (Patterns.scalePlan == null) { Patterns.scalePlan #= Patterns.scale(); Patterns.made = Patterns.made + 1L; }
+        Patterns.scalePlan.run(s, out, x, n, c);
+    }
 
     /** Each element through `Recip.apply(value, c)`. */
     public static #UnaryPlan<float32> recip() { return heap MapPlan<Recip, Rows, float32>(); }
 
+    /** `out[i]` = one over `x[i]` for `n` elements, queued on `s`. */
+    public static void recip(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 n) {
+        if (Patterns.recipPlan == null) { Patterns.recipPlan #= Patterns.recip(); Patterns.made = Patterns.made + 1L; }
+        Patterns.recipPlan.run(s, out, x, n, 0.0f);
+    }
+
     /** Each element through `Sqrt.apply(value, c)`. */
     public static #UnaryPlan<float32> sqrt() { return heap MapPlan<Sqrt, Rows, float32>(); }
+
+    /** `out[i]` = the square root of `x[i]` for `n` elements, queued on `s`. */
+    public static void sqrt(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 n) {
+        if (Patterns.sqrtPlan == null) { Patterns.sqrtPlan #= Patterns.sqrt(); Patterns.made = Patterns.made + 1L; }
+        Patterns.sqrtPlan.run(s, out, x, n, 0.0f);
+    }
 
     /** Each element through `Exp.apply(value, c)`. */
     public static #UnaryPlan<float32> exp() { return heap MapPlan<Exp, Rows, float32>(); }
 
+    /** `out[i]` = e to the `x[i]` for `n` elements, queued on `s`. */
+    public static void exp(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 n) {
+        if (Patterns.expPlan == null) { Patterns.expPlan #= Patterns.exp(); Patterns.made = Patterns.made + 1L; }
+        Patterns.expPlan.run(s, out, x, n, 0.0f);
+    }
+
     /** Each element through `Log.apply(value, c)`. */
     public static #UnaryPlan<float32> log() { return heap MapPlan<Log, Rows, float32>(); }
 
+    /** `out[i]` = the natural logarithm of `x[i]` for `n` elements, queued on `s`. */
+    public static void log(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 n) {
+        if (Patterns.logPlan == null) { Patterns.logPlan #= Patterns.log(); Patterns.made = Patterns.made + 1L; }
+        Patterns.logPlan.run(s, out, x, n, 0.0f);
+    }
+
     /** Each element through `Pow.apply(value, c)`. */
     public static #UnaryPlan<float32> pow() { return heap MapPlan<Pow, Rows, float32>(); }
+
+    /** `out[i]` = `x[i]` to the power `c`, with the host sign rule for `n` elements, queued on `s`. */
+    public static void pow(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 n, float32 c) {
+        if (Patterns.powPlan == null) { Patterns.powPlan #= Patterns.pow(); Patterns.made = Patterns.made + 1L; }
+        Patterns.powPlan.run(s, out, x, n, c);
+    }
 
     /** `y[t][r]` = the sum over `k` of `w[r][k] * x[t][k]`, the weight stored row by row (out x in); the same bits on every device. */
     public static #ContractPlan<float32, float32> matVec() { Contract<Rows, Rows, AddMul, Stable, float32, float32> c = heap Contract<Rows, Rows, AddMul, Stable, float32, float32>(); return c.prepare(); }

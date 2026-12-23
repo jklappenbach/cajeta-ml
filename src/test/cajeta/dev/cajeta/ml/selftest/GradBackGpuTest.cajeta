@@ -14,6 +14,7 @@ import dev.cajeta.ml.kernels.pattern.PoolPlan;
 import dev.cajeta.ml.kernels.Gemm;
 import dev.cajeta.unit.Assert;
 import dev.cajeta.ml.MlException;
+import dev.cajeta.ml.grad.DevicePlans;
 import dev.cajeta.ml.grad.GradTape;
 import dev.cajeta.ml.grad.GradTensor;
 import dev.cajeta.ml.grad.Op;
@@ -1002,5 +1003,32 @@ public class GradBackGpuTest {
         Assert.isTrue(pk.contains("maxBack"));
         Assert.isTrue(hk.contains("adaptiveBack"));
         conv.unbindParameters();
+    }
+
+    @Test
+    public void unaryMapsAndSoftmaxRunThroughThePatternPlans() {
+        int64[] xs = [6L, 40L];
+        Tensor<float32> x #= GradBackGpuTest.fill(xs, 3L, true);
+        Tensor<float32> xd #= GradBackGpuTest.onDevice(x);
+        GradTape<float32> t = heap GradTape<float32>();
+        GradTensor a = t.leaf(xd, false);
+        int64 before = DevicePlans.runs();
+        GradTensor e = t.exp(a);
+        GradTensor l = t.log(a);
+        GradTensor q = t.sqrt(a);
+        GradTensor n = t.neg(a);
+        GradTensor p = t.powScalar(a, 1.5f);
+        GradTensor sm = t.softmax(a);
+        GradTensor ls = t.logSoftmax(a);
+        Assert.equals(before + 7L, DevicePlans.runs());
+        GradTape<float32> h = heap GradTape<float32>();
+        GradTensor b = h.leaf(x, false);
+        GradBackGpuTest.sameGrad("exp", h.valueOf(h.exp(b)), t.valueOf(e));
+        GradBackGpuTest.sameGrad("log", h.valueOf(h.log(b)), t.valueOf(l));
+        GradBackGpuTest.sameGrad("sqrt", h.valueOf(h.sqrt(b)), t.valueOf(q));
+        GradBackGpuTest.sameGrad("neg", h.valueOf(h.neg(b)), t.valueOf(n));
+        GradBackGpuTest.sameGrad("powScalar", h.valueOf(h.powScalar(b, 1.5f)), t.valueOf(p));
+        GradBackGpuTest.sameGrad("softmax", h.valueOf(h.softmax(b)), t.valueOf(sm));
+        GradBackGpuTest.sameGrad("logSoftmax", h.valueOf(h.logSoftmax(b)), t.valueOf(ls));
     }
 }

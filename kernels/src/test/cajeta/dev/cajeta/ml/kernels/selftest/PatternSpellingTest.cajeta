@@ -6,6 +6,7 @@ import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.XpuLaunchException;
 import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.Elementwise;
 import dev.cajeta.ml.kernels.pattern.Exact;
 import dev.cajeta.ml.kernels.pattern.Map;
 import dev.cajeta.ml.kernels.pattern.Patterns;
@@ -167,6 +168,56 @@ public class PatternSpellingTest {
         out.download(h);
         int32 g = 0;
         while (g < (int32) PatternSpellingTest.SEGS) { Assert.isTrue(PatternReduceTest.sameBits(h[g], want[g])); g = g + 1; }
+        ValueCheck.credit(m);
+    }
+
+    /** Runs the facade's one-step map `kind` and the hand kernel on `src`; true when every element has the same bits. */
+    static boolean mapMatches(int32 kind, float32[] src, int64 n, float32 c) {
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) n);
+        x.upload(src);
+        KernelStream s #= KernelStream.current();
+        if (kind == Elementwise.NEG) { Patterns.neg(s, got, x, n); }
+        if (kind == Elementwise.EXP) { Patterns.exp(s, got, x, n); }
+        if (kind == Elementwise.LOG) { Patterns.log(s, got, x, n); }
+        if (kind == Elementwise.SQRT) { Patterns.sqrt(s, got, x, n); }
+        if (kind == Elementwise.POW) { Patterns.pow(s, got, x, n, c); }
+        if (kind == Elementwise.RECIP) { Patterns.recip(s, got, x, n); }
+        if (kind == Elementwise.SCALE) { Patterns.scale(s, got, x, n, c); }
+        Elementwise.mapOn<float32>(s, want, x, n, kind, c);
+        s.sync();
+        float32[] g = heap float32[n];
+        float32[] w = heap float32[n];
+        got.download(g);
+        want.download(w);
+        int32 i = 0;
+        while (i < (int32) n) {
+            if (!PatternReduceTest.sameBits(g[i], w[i])) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    @Test
+    public void theOneStepMapsGiveTheHandKernelsBitsAndSelectOnce() {
+        int64[] m #= ValueCheck.mark();
+        int64 n = 4099L;
+        float32[] src = heap float32[n];
+        int32 i = 0;
+        while (i < (int32) n) { src[i] = 0.25f + (float32) (i - (i / 97) * 97) * 0.125f; i = i + 1; }
+        int32 kind = 0;
+        while (kind <= Elementwise.SCALE) {
+            Assert.isTrue(PatternSpellingTest.mapMatches(kind, src, n, 1.5f));
+            kind = kind + 1;
+        }
+        int64 after = Patterns.selections();
+        kind = 0;
+        while (kind <= Elementwise.SCALE) {
+            Assert.isTrue(PatternSpellingTest.mapMatches(kind, src, n, 3.0f));
+            kind = kind + 1;
+        }
+        Assert.equals(after, Patterns.selections());
         ValueCheck.credit(m);
     }
 }
