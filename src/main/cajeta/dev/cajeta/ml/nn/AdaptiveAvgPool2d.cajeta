@@ -1,7 +1,9 @@
 package dev.cajeta.ml.nn;
 
+import dev.cajeta.ml.grad.DevicePlans;
 import dev.cajeta.ml.grad.GradTape;
 import dev.cajeta.ml.grad.GradTensor;
+import dev.cajeta.ml.kernels.pattern.PoolPlan;
 
 /**
  * Average pooling to a FIXED output extent, whatever the input size —
@@ -13,14 +15,21 @@ import dev.cajeta.ml.grad.GradTensor;
 public class AdaptiveAvgPool2d extends Module {
     int32 outH;
     int32 outW;
+    PoolPlan<float32> poolPlan;
 
     public AdaptiveAvgPool2d(int32 outH, int32 outW) {
         this.outH = outH;
         this.outW = outW;
+        this.poolPlan #= DevicePlans.adaptivePlan((int64) outH, (int64) outW);
         return;
     }
 
+    /** The module's pooling plan on the device. */
+    public PoolPlan<float32> plan() {
+        return this.poolPlan;
+    }
+
     public GradTensor forward(GradTape<float32> tape, GradTensor x) {
-        return tape.adaptiveAvgPool2d(x, this.outH, this.outW);
+        return tape.adaptiveAvgPool2d(x, this.outH, this.outW, this.poolPlan);
     }
 }

@@ -1,8 +1,10 @@
 package dev.cajeta.ml.nn;
 
 import cajeta.math.Tensor;
+import dev.cajeta.ml.grad.DevicePlans;
 import dev.cajeta.ml.grad.GradTape;
 import dev.cajeta.ml.grad.GradTensor;
+import dev.cajeta.ml.kernels.pattern.ConvPlan;
 
 /**
  * 2-D convolution over NCHW input. Weight is `(outChannels, inChannels,
@@ -17,6 +19,7 @@ public class Conv2d extends Module {
     Parameter bias;
     int32 stride;
     int32 padding;
+    ConvPlan<float32> convPlan;
 
     public Conv2d(int64 inChannels, int64 outChannels, int32 kernel,
                   int32 stride, int32 padding, uint64 seed) {
@@ -32,7 +35,13 @@ public class Conv2d extends Module {
         this.bias = heap Parameter(Tensor.zeros<float32>(bs));
         this.stride = stride;
         this.padding = padding;
+        this.convPlan #= DevicePlans.convPlan(inChannels, outChannels, (int64) kernel, (int64) kernel, stride, padding);
         return;
+    }
+
+    /** The module's convolution plan on the device: its route choices and scratch live with the module. */
+    public ConvPlan<float32> plan() {
+        return this.convPlan;
     }
 
     public Parameter weightParam() {
@@ -45,6 +54,6 @@ public class Conv2d extends Module {
 
     public GradTensor forward(GradTape<float32> tape, GradTensor x) {
         return tape.conv2d(x, this.weight.node(), this.bias.node(),
-                           this.stride, this.padding);
+                           this.stride, this.padding, this.convPlan);
     }
 }

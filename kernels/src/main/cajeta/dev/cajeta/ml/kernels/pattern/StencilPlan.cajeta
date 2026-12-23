@@ -114,6 +114,29 @@ public final class StencilPlan<W, E> implements WindowPlan<E>, PoolPlan<E> {
         PoolForms.maxArgOn<E>(s, y, arg, x, planes, h, wd, this.outH(h), this.outW(wd), this.g, this.adaptive());
     }
 
+    /** Refuses the element-position forms for anything but max pooling over a plain window. */
+    void flatOnly() {
+        if (this.kind != PoolForms.MAX || !PoolForms.plain(this.g)) {
+            throw heap XpuLaunchException("Pool: positions as elements are max pooling's over a square window with one stride and padding and no dilation");
+        }
+    }
+
+    public void forwardFlat(KernelStream s, KernelBuffer<E> y, KernelBuffer<E> arg, KernelBuffer<E> x, int64 planes, int64 h, int64 wd) {
+        this.flatOnly();
+        this.limits(planes, h, wd);
+        Window w = this.g;
+        this.last #= "max2d_float32";
+        Pool.max<E>(y, arg, x, 1L, planes, h, wd, w.outH(h), w.outW(wd), w.kh(), w.strideH(), w.padH());
+    }
+
+    public void backFlat(KernelStream s, KernelBuffer<E> dx, KernelBuffer<E> dy, KernelBuffer<E> arg, int64 planes, int64 h, int64 wd) {
+        this.flatOnly();
+        this.limits(planes, h, wd);
+        Window w = this.g;
+        this.last #= "maxBack_float32";
+        Pool.maxBackward<E>(dx, dy, arg, 1L, planes, h, wd, w.outH(h), w.outW(wd), w.kh(), w.strideH(), w.padH());
+    }
+
     public void back(KernelStream s, KernelBuffer<E> dx, KernelBuffer<E> dy, KernelBuffer<int32> arg, int64 planes, int64 h, int64 wd) {
         this.limits(planes, h, wd);
         if (this.kind == PoolForms.PIECE) { throw heap XpuLaunchException("Pool: a caller's window piece runs forward only"); }

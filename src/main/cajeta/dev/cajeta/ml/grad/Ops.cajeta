@@ -24,6 +24,8 @@ import dev.cajeta.ml.kernels.nn.Embed;
 import dev.cajeta.ml.kernels.nn.Loss;
 import dev.cajeta.ml.kernels.nn.Norm;
 import dev.cajeta.ml.kernels.nn.Pool;
+import dev.cajeta.ml.kernels.pattern.ConvPlan;
+import dev.cajeta.ml.kernels.pattern.PoolPlan;
 
 /**
  * The op dispatch layer — THE device seam (spec §3.3, designed in from
@@ -1119,6 +1121,17 @@ public final class Ops {
     public static #Tensor<E> conv2d<E extends Floating>(Tensor<E> x, Tensor<E> w,
                                                         Tensor<E> b, int32 stride,
                                                         int32 pad) {
+        if (!x.isOnGpu()) { return Ops.conv2d<E>(x, w, b, stride, pad, null); }
+        ConvPlan<float32> p #= DevicePlans.convPlan(x.shapeAt(1), w.shapeAt(0), w.shapeAt(2), w.shapeAt(3), stride, pad);
+        p.untimed();
+        return Ops.conv2d<E>(x, w, b, stride, pad, p);
+    }
+
+    /** {@link #conv2d} through `plan` on the device: a module's own plan, which keeps its route choices; unread on the host. */
+    public static #Tensor<E> conv2d<E extends Floating>(Tensor<E> x, Tensor<E> w,
+                                                        Tensor<E> b, int32 stride,
+                                                        int32 pad, ConvPlan<float32> plan) {
+        if (plan == null && x.isOnGpu()) { return Ops.conv2d<E>(x, w, b, stride, pad); }
         Ops.requireSame<E>("conv2d", x, w);
         Ops.requireSame<E>("conv2d", x, b);
         if (x.isOnGpu()) {
@@ -1137,8 +1150,7 @@ public final class Ops {
             int64 ow = StructKernels.outExtent(wd, (int32) kw, stride, pad);
             int64[] osh = [n, oc, oh, ow];
             Tensor<E> out #= Ewise.deviceOf<E>(osh);
-            Conv.forward<E>(out.deviceView("conv2d"), x.deviceView("conv2d"), w.deviceView("conv2d"), b.deviceView("conv2d"),
-                n, c, h, wd, oc, kh, kw, oh, ow, stride, pad);
+            DevicePlans.conv(out, x, w, b, plan);
             return #out;
         }
         return StructKernels.conv2d<E>(x, w, b, stride, pad);
@@ -1147,12 +1159,22 @@ public final class Ops {
     public static #Tensor<E> conv2dBackIn<E extends Floating>(Tensor<E> g, Tensor<E> x,
                                                               Tensor<E> w, int32 stride,
                                                               int32 pad) {
+        if (!g.isOnGpu()) { return Ops.conv2dBackIn<E>(g, x, w, stride, pad, null); }
+        ConvPlan<float32> p #= DevicePlans.convPlan(x.shapeAt(1), w.shapeAt(0), w.shapeAt(2), w.shapeAt(3), stride, pad);
+        p.untimed();
+        return Ops.conv2dBackIn<E>(g, x, w, stride, pad, p);
+    }
+
+    /** {@link #conv2dBackIn} through `plan` on the device. */
+    public static #Tensor<E> conv2dBackIn<E extends Floating>(Tensor<E> g, Tensor<E> x,
+                                                              Tensor<E> w, int32 stride,
+                                                              int32 pad, ConvPlan<float32> plan) {
+        if (plan == null && g.isOnGpu()) { return Ops.conv2dBackIn<E>(g, x, w, stride, pad); }
         Ops.requireSame<E>("conv2d.backward", g, x);
         if (g.isOnGpu()) {
             Ops.requireF32<E>("conv2d.backward");
             Tensor<E> dx #= Ewise.deviceLike<E>(x);
-            Conv.backwardInput<E>(dx.deviceView("conv2d.backward"), g.deviceView("conv2d.backward"), w.deviceView("conv2d.backward"),
-                x.shapeAt(0), x.shapeAt(1), x.shapeAt(2), x.shapeAt(3), w.shapeAt(0), w.shapeAt(2), w.shapeAt(3), g.shapeAt(2), g.shapeAt(3), stride, pad);
+            DevicePlans.convBackIn(dx, g, x, w, plan);
             return #dx;
         }
         return StructKernels.conv2dBackIn<E>(g, x, w, stride, pad);
@@ -1163,12 +1185,24 @@ public final class Ops {
                                                                   Tensor<E> w,
                                                                   int32 stride,
                                                                   int32 pad) {
+        if (!g.isOnGpu()) { return Ops.conv2dBackWeight<E>(g, x, w, stride, pad, null); }
+        ConvPlan<float32> p #= DevicePlans.convPlan(x.shapeAt(1), w.shapeAt(0), w.shapeAt(2), w.shapeAt(3), stride, pad);
+        p.untimed();
+        return Ops.conv2dBackWeight<E>(g, x, w, stride, pad, p);
+    }
+
+    /** {@link #conv2dBackWeight} through `plan` on the device. */
+    public static #Tensor<E> conv2dBackWeight<E extends Floating>(Tensor<E> g,
+                                                                  Tensor<E> x,
+                                                                  Tensor<E> w,
+                                                                  int32 stride,
+                                                                  int32 pad, ConvPlan<float32> plan) {
+        if (plan == null && g.isOnGpu()) { return Ops.conv2dBackWeight<E>(g, x, w, stride, pad); }
         Ops.requireSame<E>("conv2d.backward", g, x);
         if (g.isOnGpu()) {
             Ops.requireF32<E>("conv2d.backward");
             Tensor<E> dw #= Ewise.deviceLike<E>(w);
-            Conv.backwardWeight<E>(dw.deviceView("conv2d.backward"), g.deviceView("conv2d.backward"), x.deviceView("conv2d.backward"),
-                x.shapeAt(0), x.shapeAt(1), x.shapeAt(2), x.shapeAt(3), w.shapeAt(0), w.shapeAt(2), w.shapeAt(3), g.shapeAt(2), g.shapeAt(3), stride, pad);
+            DevicePlans.convBackWeight(dw, g, x, plan);
             return #dw;
         }
         return StructKernels.conv2dBackWeight<E>(g, x, w, stride, pad);
@@ -1191,13 +1225,22 @@ public final class Ops {
     public static #Tensor<E> maxPool2d<E extends Floating>(Tensor<E> x, int32 k,
                                                            int32 stride, int32 pad,
                                                            Tensor<E> argmax) {
+        if (!x.isOnGpu()) { return Ops.maxPool2d<E>(x, k, stride, pad, argmax, null); }
+        PoolPlan<float32> p #= DevicePlans.maxPlan(k, stride, pad);
+        return Ops.maxPool2d<E>(x, k, stride, pad, argmax, p);
+    }
+
+    /** {@link #maxPool2d} through `plan` on the device. */
+    public static #Tensor<E> maxPool2d<E extends Floating>(Tensor<E> x, int32 k,
+                                                           int32 stride, int32 pad,
+                                                           Tensor<E> argmax, PoolPlan<float32> plan) {
+        if (plan == null && x.isOnGpu()) { return Ops.maxPool2d<E>(x, k, stride, pad, argmax); }
         if (x.isOnGpu()) {
             Ops.requireF32<E>("maxPool2d");
             Ops.requireSame<E>("maxPool2d", x, argmax);
             int64[] osh #= Ops.poolShape<E>(x, k, stride, pad);
             Tensor<E> out #= Ewise.deviceOf<E>(osh);
-            Pool.max<E>(out.deviceView("maxPool2d"), argmax.deviceView("maxPool2d"), x.deviceView("maxPool2d"),
-                x.shapeAt(0), x.shapeAt(1), x.shapeAt(2), x.shapeAt(3), osh[2], osh[3], k, stride, pad);
+            DevicePlans.maxPool(out, argmax, x, plan);
             return #out;
         }
         return StructKernels.maxPool2d<E>(x, k, stride, pad, argmax);
@@ -1206,12 +1249,21 @@ public final class Ops {
     public static #Tensor<E> maxPool2dBack<E extends Floating>(Tensor<E> g, Tensor<E> x,
                                                                Tensor<E> argmax, int32 k,
                                                                int32 stride, int32 pad) {
+        if (!g.isOnGpu()) { return Ops.maxPool2dBack<E>(g, x, argmax, k, stride, pad, null); }
+        PoolPlan<float32> p #= DevicePlans.maxPlan(k, stride, pad);
+        return Ops.maxPool2dBack<E>(g, x, argmax, k, stride, pad, p);
+    }
+
+    /** {@link #maxPool2dBack} through `plan` on the device. */
+    public static #Tensor<E> maxPool2dBack<E extends Floating>(Tensor<E> g, Tensor<E> x,
+                                                               Tensor<E> argmax, int32 k,
+                                                               int32 stride, int32 pad, PoolPlan<float32> plan) {
+        if (plan == null && g.isOnGpu()) { return Ops.maxPool2dBack<E>(g, x, argmax, k, stride, pad); }
         Ops.requireSame<E>("maxPool2d.backward", g, x);
         if (g.isOnGpu()) {
             Ops.requireF32<E>("maxPool2d.backward");
             Tensor<E> dx #= Ewise.deviceLike<E>(x);
-            Pool.maxBackward<E>(dx.deviceView("maxPool2d.backward"), g.deviceView("maxPool2d.backward"), argmax.deviceView("maxPool2d.backward"),
-                x.shapeAt(0), x.shapeAt(1), x.shapeAt(2), x.shapeAt(3), g.shapeAt(2), g.shapeAt(3), k, stride, pad);
+            DevicePlans.maxPoolBack(dx, g, argmax, x, plan);
             return #dx;
         }
         return StructKernels.maxPool2dBack<E>(g, x, argmax);
@@ -1219,12 +1271,20 @@ public final class Ops {
 
     public static #Tensor<E> avgPool2d<E extends Floating>(Tensor<E> x, int32 k,
                                                            int32 stride, int32 pad) {
+        if (!x.isOnGpu()) { return Ops.avgPool2d<E>(x, k, stride, pad, null); }
+        PoolPlan<float32> p #= DevicePlans.avgPlan(k, stride, pad);
+        return Ops.avgPool2d<E>(x, k, stride, pad, p);
+    }
+
+    /** {@link #avgPool2d} through `plan` on the device. */
+    public static #Tensor<E> avgPool2d<E extends Floating>(Tensor<E> x, int32 k,
+                                                           int32 stride, int32 pad, PoolPlan<float32> plan) {
+        if (plan == null && x.isOnGpu()) { return Ops.avgPool2d<E>(x, k, stride, pad); }
         if (x.isOnGpu()) {
             Ops.requireF32<E>("avgPool2d");
             int64[] osh #= Ops.poolShape<E>(x, k, stride, pad);
             Tensor<E> out #= Ewise.deviceOf<E>(osh);
-            Pool.avg<E>(out.deviceView("avgPool2d"), x.deviceView("avgPool2d"),
-                x.shapeAt(0), x.shapeAt(1), x.shapeAt(2), x.shapeAt(3), osh[2], osh[3], k, stride, pad);
+            DevicePlans.pool("avgPool2d", out, x, plan);
             return #out;
         }
         return StructKernels.avgPool2d<E>(x, k, stride, pad);
@@ -1233,12 +1293,21 @@ public final class Ops {
     public static #Tensor<E> avgPool2dBack<E extends Floating>(Tensor<E> g, Tensor<E> x,
                                                                int32 k, int32 stride,
                                                                int32 pad) {
+        if (!g.isOnGpu()) { return Ops.avgPool2dBack<E>(g, x, k, stride, pad, null); }
+        PoolPlan<float32> p #= DevicePlans.avgPlan(k, stride, pad);
+        return Ops.avgPool2dBack<E>(g, x, k, stride, pad, p);
+    }
+
+    /** {@link #avgPool2dBack} through `plan` on the device. */
+    public static #Tensor<E> avgPool2dBack<E extends Floating>(Tensor<E> g, Tensor<E> x,
+                                                               int32 k, int32 stride,
+                                                               int32 pad, PoolPlan<float32> plan) {
+        if (plan == null && g.isOnGpu()) { return Ops.avgPool2dBack<E>(g, x, k, stride, pad); }
         Ops.requireSame<E>("avgPool2d.backward", g, x);
         if (g.isOnGpu()) {
             Ops.requireF32<E>("avgPool2d.backward");
             Tensor<E> dx #= Ewise.deviceLike<E>(x);
-            Pool.avgBackward<E>(dx.deviceView("avgPool2d.backward"), g.deviceView("avgPool2d.backward"),
-                x.shapeAt(0), x.shapeAt(1), x.shapeAt(2), x.shapeAt(3), g.shapeAt(2), g.shapeAt(3), k, stride, pad);
+            DevicePlans.poolBack("avgPool2d.backward", dx, g, x, plan);
             return #dx;
         }
         return StructKernels.avgPool2dBack<E>(g, x, k, stride, pad);
@@ -1247,12 +1316,21 @@ public final class Ops {
     public static #Tensor<E> adaptiveAvgPool2d<E extends Floating>(Tensor<E> x,
                                                                    int32 outH,
                                                                    int32 outW) {
+        if (!x.isOnGpu()) { return Ops.adaptiveAvgPool2d<E>(x, outH, outW, null); }
+        PoolPlan<float32> p #= DevicePlans.adaptivePlan((int64) outH, (int64) outW);
+        return Ops.adaptiveAvgPool2d<E>(x, outH, outW, p);
+    }
+
+    /** {@link #adaptiveAvgPool2d} through `plan` on the device. */
+    public static #Tensor<E> adaptiveAvgPool2d<E extends Floating>(Tensor<E> x,
+                                                                   int32 outH,
+                                                                   int32 outW, PoolPlan<float32> plan) {
+        if (plan == null && x.isOnGpu()) { return Ops.adaptiveAvgPool2d<E>(x, outH, outW); }
         if (x.isOnGpu()) {
             Ops.requireF32<E>("adaptiveAvgPool2d");
             int64[] osh = [x.shapeAt(0), x.shapeAt(1), (int64) outH, (int64) outW];
             Tensor<E> out #= Ewise.deviceOf<E>(osh);
-            Pool.adaptive<E>(out.deviceView("adaptiveAvgPool2d"), x.deviceView("adaptiveAvgPool2d"),
-                x.shapeAt(0), x.shapeAt(1), x.shapeAt(2), x.shapeAt(3), osh[2], osh[3]);
+            DevicePlans.pool("adaptiveAvgPool2d", out, x, plan);
             return #out;
         }
         return StructKernels.adaptiveAvgPool2d<E>(x, outH, outW);
@@ -1260,12 +1338,20 @@ public final class Ops {
 
     public static #Tensor<E> adaptiveAvgPool2dBack<E extends Floating>(Tensor<E> g,
                                                                        Tensor<E> x) {
+        if (!g.isOnGpu()) { return Ops.adaptiveAvgPool2dBack<E>(g, x, null); }
+        PoolPlan<float32> p #= DevicePlans.adaptivePlan(g.shapeAt(2), g.shapeAt(3));
+        return Ops.adaptiveAvgPool2dBack<E>(g, x, p);
+    }
+
+    /** {@link #adaptiveAvgPool2dBack} through `plan` on the device. */
+    public static #Tensor<E> adaptiveAvgPool2dBack<E extends Floating>(Tensor<E> g,
+                                                                       Tensor<E> x, PoolPlan<float32> plan) {
+        if (plan == null && g.isOnGpu()) { return Ops.adaptiveAvgPool2dBack<E>(g, x); }
         Ops.requireSame<E>("adaptiveAvgPool2d.backward", g, x);
         if (g.isOnGpu()) {
             Ops.requireF32<E>("adaptiveAvgPool2d.backward");
             Tensor<E> dx #= Ewise.deviceLike<E>(x);
-            Pool.adaptiveBackward<E>(dx.deviceView("adaptiveAvgPool2d.backward"), g.deviceView("adaptiveAvgPool2d.backward"),
-                x.shapeAt(0), x.shapeAt(1), x.shapeAt(2), x.shapeAt(3), g.shapeAt(2), g.shapeAt(3));
+            DevicePlans.poolBack("adaptiveAvgPool2d.backward", dx, g, x, plan);
             return #dx;
         }
         return StructKernels.adaptiveAvgPool2dBack<E>(g, x);

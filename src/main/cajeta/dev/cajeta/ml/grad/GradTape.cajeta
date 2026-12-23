@@ -4,6 +4,8 @@ import cajeta.collection.ArrayList;
 import cajeta.math.Tensor;
 import cajeta.math.stats.Stats;
 import dev.cajeta.ml.MlException;
+import dev.cajeta.ml.kernels.pattern.ConvPlan;
+import dev.cajeta.ml.kernels.pattern.PoolPlan;
 
 /**
  * Define-by-run reverse-mode differentiation over `Tensor<E>` for
@@ -43,6 +45,8 @@ public final class GradTape<E extends Floating> {
     boolean[] reached;                   // the node's cotangent holds a contribution (sized in backward)
     boolean[] carried;                   // the node's cotangent was carried into its consumer's product, never formed (sized in backward)
     ArrayList<Tensor<E>> auxT;           // saved forward state (owned)
+    ArrayList<ConvPlan<float32>> convPlans;   // modules' convolution plans (borrowed); a node's is pay slot 3, less one
+    ArrayList<PoolPlan<float32>> poolPlans;   // modules' pooling plans (borrowed); a node's is pay slot 3, less one
     int32[] ops;                         // Op.* per node
     int32[] ain;                         // first-input node idx (-1 = none)
     int32[] bin;                         // second-input node idx (-1 = none)
@@ -64,6 +68,8 @@ public final class GradTape<E extends Floating> {
         this.values = heap ArrayList<Tensor<E>>();
         this.grads = heap ArrayList<Tensor<E>>();
         this.auxT = heap ArrayList<Tensor<E>>();
+        this.convPlans = heap ArrayList<ConvPlan<float32>>();
+        this.poolPlans = heap ArrayList<PoolPlan<float32>>();
         this.payStride = 4;
         this.cap = 64;
         this.ops = heap int32[this.cap];
@@ -385,44 +391,86 @@ public final class GradTape<E extends Floating> {
     /** 2-D convolution over NCHW input with an (O,C,KH,KW) kernel. */
     public GradTensor conv2d(GradTensor x, GradTensor w, GradTensor b,
                              int32 stride, int32 pad) {
+        return this.conv2d(x, w, b, stride, pad, null);
+    }
+
+    /** {@link #conv2d} through `plan`, its module's own, kept by reference for the backward pass; null takes a plan a call. */
+    public GradTensor conv2d(GradTensor x, GradTensor w, GradTensor b,
+                             int32 stride, int32 pad, ^ConvPlan<float32> plan) {
         Tensor<E> v #= Ops.conv2d<E>(this.values.get(x.idx), this.values.get(w.idx),
-                                    this.values.get(b.idx), stride, pad);
+                                    this.values.get(b.idx), stride, pad, plan);
         GradTensor t = this.push(Op.CONV2D, x.idx, w.idx, 0, 0.0, #v);
         this.linkThird(t.idx, b.idx);
         this.setPay(t.idx, 0, stride);
         this.setPay(t.idx, 1, pad);
+        if (plan != null) {
+            this.convPlans.add(plan);
+            this.setPay(t.idx, 3, (int32) this.convPlans.count());
+        }
         return t;
     }
 
+    /** Records `plan` as node `node`'s pooling plan. */
+    void keepPool(int32 node, ^PoolPlan<float32> plan) {
+        if (plan == null) { return; }
+        this.poolPlans.add(plan);
+        this.setPay(node, 3, (int32) this.poolPlans.count());
+    }
+
+    /** Node `node`'s pooling plan, null when it has none. */
+    PoolPlan<float32> poolOf(int32 node) {
+        int32 at = this.getPay(node, 3);
+        if (at <= 0) { return null; }
+        return this.poolPlans.get(at - 1);
+    }
+
     public GradTensor maxPool2d(GradTensor x, int32 k, int32 stride, int32 pad) {
+        return this.maxPool2d(x, k, stride, pad, null);
+    }
+
+    /** {@link #maxPool2d} through `plan`, its module's own, kept by reference for the backward pass. */
+    public GradTensor maxPool2d(GradTensor x, int32 k, int32 stride, int32 pad, ^PoolPlan<float32> plan) {
         Tensor<E> xv = this.values.get(x.idx);
         int64 oh = StructKernels.outExtent(xv.shapeAt(2), k, stride, pad);
         int64 ow = StructKernels.outExtent(xv.shapeAt(3), k, stride, pad);
         int64[] osh #= StructKernels.shape4(xv.shapeAt(0), xv.shapeAt(1), oh, ow);
         Tensor<E> argmax #= Ops.zerosOn<E>(osh, xv);
-        Tensor<E> v #= Ops.maxPool2d<E>(xv, k, stride, pad, argmax);
+        Tensor<E> v #= Ops.maxPool2d<E>(xv, k, stride, pad, argmax, plan);
         GradTensor t = this.push(Op.MAXPOOL2D, x.idx, -1, 0, 0.0, #v);
         this.setPay(t.idx, 0, k);
         this.setPay(t.idx, 1, stride);
         this.setPay(t.idx, 2, pad);
+        this.keepPool(t.idx, plan);
         this.aux0[t.idx] = this.addAux(#argmax);
         return t;
     }
 
     public GradTensor avgPool2d(GradTensor x, int32 k, int32 stride, int32 pad) {
-        Tensor<E> v #= Ops.avgPool2d<E>(this.values.get(x.idx), k, stride, pad);
+        return this.avgPool2d(x, k, stride, pad, null);
+    }
+
+    /** {@link #avgPool2d} through `plan`, its module's own, kept by reference for the backward pass. */
+    public GradTensor avgPool2d(GradTensor x, int32 k, int32 stride, int32 pad, ^PoolPlan<float32> plan) {
+        Tensor<E> v #= Ops.avgPool2d<E>(this.values.get(x.idx), k, stride, pad, plan);
         GradTensor t = this.push(Op.AVGPOOL2D, x.idx, -1, 0, 0.0, #v);
         this.setPay(t.idx, 0, k);
         this.setPay(t.idx, 1, stride);
         this.setPay(t.idx, 2, pad);
+        this.keepPool(t.idx, plan);
         return t;
     }
 
     public GradTensor adaptiveAvgPool2d(GradTensor x, int32 outH, int32 outW) {
-        Tensor<E> v #= Ops.adaptiveAvgPool2d<E>(this.values.get(x.idx), outH, outW);
+        return this.adaptiveAvgPool2d(x, outH, outW, null);
+    }
+
+    /** {@link #adaptiveAvgPool2d} through `plan`, its module's own, kept by reference for the backward pass. */
+    public GradTensor adaptiveAvgPool2d(GradTensor x, int32 outH, int32 outW, ^PoolPlan<float32> plan) {
+        Tensor<E> v #= Ops.adaptiveAvgPool2d<E>(this.values.get(x.idx), outH, outW, plan);
         GradTensor t = this.push(Op.ADAPTAVGPOOL2D, x.idx, -1, 0, 0.0, #v);
         this.setPay(t.idx, 0, outH);
         this.setPay(t.idx, 1, outW);
+        this.keepPool(t.idx, plan);
         return t;
     }
 
@@ -941,11 +989,14 @@ public final class GradTape<E extends Floating> {
             int32 stride = this.getPay(i, 0);
             int32 pad = this.getPay(i, 1);
             Tensor<E> vb = this.values.get(b);
+            int32 cp = this.getPay(i, 3);
+            ConvPlan<float32> plan = null;
+            if (cp > 0) { plan = this.convPlans.get(cp - 1); }
             if (this.needsGrad[a]) {
-                this.accum(a, Ops.conv2dBackIn<E>(g, va, vb, stride, pad));
+                this.accum(a, Ops.conv2dBackIn<E>(g, va, vb, stride, pad, plan));
             }
             if (this.needsGrad[b]) {
-                this.accum(b, Ops.conv2dBackWeight<E>(g, va, vb, stride, pad));
+                this.accum(b, Ops.conv2dBackWeight<E>(g, va, vb, stride, pad, plan));
             }
             int32 c = this.cin[i];
             if (c >= 0 && this.needsGrad[c]) {
@@ -956,16 +1007,16 @@ public final class GradTape<E extends Floating> {
         if (op == Op.MAXPOOL2D) {
             Tensor<E> argmax = this.auxT.get(this.aux0[i]);
             this.accum(a, Ops.maxPool2dBack<E>(g, va, argmax, this.getPay(i, 0),
-                                               this.getPay(i, 1), this.getPay(i, 2)));
+                                               this.getPay(i, 1), this.getPay(i, 2), this.poolOf(i)));
             return;
         }
         if (op == Op.AVGPOOL2D) {
             this.accum(a, Ops.avgPool2dBack<E>(g, va, this.getPay(i, 0),
-                                               this.getPay(i, 1), this.getPay(i, 2)));
+                                               this.getPay(i, 1), this.getPay(i, 2), this.poolOf(i)));
             return;
         }
         if (op == Op.ADAPTAVGPOOL2D) {
-            this.accum(a, Ops.adaptiveAvgPool2dBack<E>(g, va));
+            this.accum(a, Ops.adaptiveAvgPool2dBack<E>(g, va, this.poolOf(i)));
             return;
         }
         if (op == Op.BATCHNORM2D) {

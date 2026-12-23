@@ -1,10 +1,14 @@
 package dev.cajeta.ml.kernels.pattern;
 
+import cajeta.lang.String;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 
 /** A prepared pooling over planes of `h` by `wd` (kernel-patterns spec 15.2.12 to 15.2.15): each output from a window of one plane. */
 public interface PoolPlan<E> extends Plan {
+    /** The kernel the last run launched ({@link Plan#kernel}, declared here too). */
+    #String kernel();
+
     /** Output rows over `h` input rows. */
     int64 outH(int64 h);
 
@@ -16,6 +20,12 @@ public interface PoolPlan<E> extends Plan {
 
     /** {@link #forward} for max pooling, with `arg` the winning input's position in its plane (`row * wd + column`, -1 for a window with no tap inside). Queued on `s`. */
     void forwardArg(KernelStream s, KernelBuffer<E> y, KernelBuffer<int32> arg, KernelBuffer<E> x, int64 planes, int64 h, int64 wd);
+
+    /** {@link #forwardArg} with each winner's position over all the planes (`plane * h * wd + row * wd + column`) as an element of `arg`, the form cajeta-ml's autograd keeps; a square window with one stride and padding and no dilation. Queued on `s`. */
+    void forwardFlat(KernelStream s, KernelBuffer<E> y, KernelBuffer<E> arg, KernelBuffer<E> x, int64 planes, int64 h, int64 wd);
+
+    /** Max pooling's {@link #back} from the positions {@link #forwardFlat} wrote. Queued on `s`. */
+    void backFlat(KernelStream s, KernelBuffer<E> dx, KernelBuffer<E> dy, KernelBuffer<E> arg, int64 planes, int64 h, int64 wd);
 
     /** `dx` (planes, h, wd) from the output's gradient `dy`: to each max's winning input by `arg`, or spread over each average's taps (`arg` unread). Queued on `s`. */
     void back(KernelStream s, KernelBuffer<E> dx, KernelBuffer<E> dy, KernelBuffer<int32> arg, int64 planes, int64 h, int64 wd);

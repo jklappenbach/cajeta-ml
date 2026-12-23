@@ -1,5 +1,6 @@
 package dev.cajeta.ml.kernels.selftest;
 
+import cajeta.lang.Math;
 import cajeta.lang.String;
 import cajeta.lang.System;
 import cajeta.xpu.KernelBuffer;
@@ -199,6 +200,74 @@ public class PatternPoolTest {
             while (i < ga.count()) { Assert.isTrue(ga[i] == ha[i]); i = i + 1L; }
         }
         PatternPoolTest.check(what + " back", dx, PatternPoolTest.hostBack(hy, ha, kind, planes, h, wd, oh, ow, g), max);
+    }
+
+    /** kernel-patterns plan 10.4, spec 15.4.3: max pooling with its positions as elements over all the planes gives the int32 form's outputs, positions and gradient, and refuses a window that is not plain. */
+    @Test
+    public void maxPoolingWithElementPositionsEqualsTheInt32Form() {
+        int64[] m #= ValueCheck.mark();
+        Window g #= Window.of(3, 3);
+        g.stride(2, 2);
+        g.pad(1, 1);
+        int64 planes = 6L;
+        int64 h = 17L;
+        int64 wd = 19L;
+        PoolPlan<float32> p #= Patterns.maxPool(g);
+        int64 oh = p.outH(h);
+        int64 ow = p.outW(wd);
+        float32[] hx #= PatternPrepTest.rows(planes * h * wd, 31L, 1.0f);
+        float32[] hy #= PatternPrepTest.rows(planes * oh * ow, 32L, 1.0f);
+        KernelBuffer<float32> x #= LayerFixture.on(hx);
+        KernelBuffer<float32> dy #= LayerFixture.on(hy);
+        KernelBuffer<float32> y = heap KernelBuffer<float32>((uint64) (planes * oh * ow));
+        KernelBuffer<float32> yf = heap KernelBuffer<float32>((uint64) (planes * oh * ow));
+        KernelBuffer<int32> ai = heap KernelBuffer<int32>((uint64) (planes * oh * ow));
+        KernelBuffer<float32> af = heap KernelBuffer<float32>((uint64) (planes * oh * ow));
+        KernelBuffer<float32> dx = heap KernelBuffer<float32>((uint64) (planes * h * wd));
+        KernelBuffer<float32> dxf = heap KernelBuffer<float32>((uint64) (planes * h * wd));
+        KernelStream s #= KernelStream.current();
+        p.forwardArg(s, y, ai, x, planes, h, wd);
+        p.forwardFlat(s, yf, af, x, planes, h, wd);
+        p.back(s, dx, dy, ai, planes, h, wd);
+        p.backFlat(s, dxf, dy, af, planes, h, wd);
+        s.sync();
+        float32[] gy #= heap float32[planes * oh * ow];
+        float32[] gyf #= heap float32[planes * oh * ow];
+        int32[] gi #= heap int32[planes * oh * ow];
+        float32[] gf #= heap float32[planes * oh * ow];
+        y.download(gy);
+        yf.download(gyf);
+        ai.download(gi);
+        af.download(gf);
+        int64 i = 0L;
+        while (i < planes * oh * ow) {
+            Assert.isTrue(gy[i] == gyf[i]);
+            int64 plane = i / (oh * ow);
+            Assert.isTrue(gi[i] >= 0 && (int64) gf[i] == plane * h * wd + (int64) gi[i]);
+            i = i + 1L;
+        }
+        float32[] gd #= heap float32[planes * h * wd];
+        float32[] gdf #= heap float32[planes * h * wd];
+        dx.download(gd);
+        dxf.download(gdf);
+        float64 moved = 0.0;
+        i = 0L;
+        while (i < planes * h * wd) {
+            Assert.isTrue(gd[i] == gdf[i]);
+            moved = moved + Math.abs((float64) gd[i]);
+            i = i + 1L;
+        }
+        Assert.isTrue(moved > 0.0);
+        Window gd2 #= Window.of(3, 2);
+        PoolPlan<float32> q #= Patterns.maxPool(gd2);
+        boolean refused = false;
+        try {
+            q.forwardFlat(s, yf, af, x, planes, h, wd);
+        } catch (XpuLaunchException e) {
+            refused = e.getMessage().contains("positions as elements are max pooling's over a square window");
+        }
+        Assert.isTrue(refused);
+        ValueCheck.credit(m);
     }
 
     @Test

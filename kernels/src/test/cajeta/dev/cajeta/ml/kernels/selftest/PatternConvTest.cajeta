@@ -186,4 +186,35 @@ public class PatternConvTest {
         }
         Assert.isTrue(refused);
     }
+
+    /** kernel-patterns plan 10.4: an untimed plan runs a 1x1 convolution over two images by its shape's form, not the GEMM route, and equals the exact form. */
+    @Test
+    public void anUntimedPlanTakesTheShapesForm() {
+        int64[] m #= ValueCheck.mark();
+        Window one #= Window.of(1, 1);
+        int64 n = 2L;
+        int64 c = 8L;
+        int64 oc = 12L;
+        int64 h = 7L;
+        int64 wd = 9L;
+        float32[] hx #= PatternPrepTest.rows(n * c * h * wd, 3L, 1.0f);
+        float32[] hw #= PatternPrepTest.rows(oc * c, 4L, 0.5f);
+        float32[] hb #= PatternPrepTest.rows(oc, 5L, 0.5f);
+        KernelBuffer<float32> x #= LayerFixture.on(hx);
+        KernelBuffer<float32> wt #= LayerFixture.on(hw);
+        KernelBuffer<float32> bias #= LayerFixture.on(hb);
+        KernelBuffer<float32> ye = heap KernelBuffer<float32>((uint64) (n * oc * h * wd));
+        KernelBuffer<float32> ys = heap KernelBuffer<float32>((uint64) (n * oc * h * wd));
+        ConvPlan<float32> pe #= Patterns.conv<Exact>(one, c, oc, 1L);
+        ConvPlan<float32> ps #= Patterns.conv<Stable>(one, c, oc, 1L);
+        ps.untimed();
+        KernelStream s #= KernelStream.current();
+        pe.forward(s, ye, x, wt, bias, n, h, wd);
+        ps.forward(s, ys, x, wt, bias, n, h, wd);
+        s.sync();
+        PatternContractTest.close("untimed 1x1", ys, ye, n * oc * h * wd);
+        String k #= ps.kernel();
+        Assert.isTrue(!k.contains("convPatches") && !k.contains("convScatter"));
+        ValueCheck.credit(m);
+    }
 }

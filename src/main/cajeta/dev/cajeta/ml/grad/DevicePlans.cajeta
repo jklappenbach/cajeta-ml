@@ -1,0 +1,104 @@
+package dev.cajeta.ml.grad;
+
+import cajeta.math.Tensor;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.MlException;
+import dev.cajeta.ml.kernels.pattern.ConvPlan;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.PoolPlan;
+import dev.cajeta.ml.kernels.pattern.Stable;
+import dev.cajeta.ml.kernels.pattern.Window;
+
+/** The device forms of convolution and pooling through the kernel pattern plans (kernel-patterns spec 15.4.3). The plans are float32; each operation's float64 overload refuses. */
+public final class DevicePlans {
+    public DevicePlans() { return; }
+
+    /** A window of `kh` by `kw` taps with one stride and one padding for both axes. */
+    static #Window window(int64 kh, int64 kw, int32 stride, int32 pad) {
+        Window wn #= Window.of((int32) kh, (int32) kw);
+        wn.stride(stride, stride);
+        wn.pad(pad, pad);
+        return #wn;
+    }
+
+    /** A convolution plan for `c` input and `oc` output channels over `kh` by `kw` taps. */
+    public static #ConvPlan<float32> convPlan(int64 c, int64 oc, int64 kh, int64 kw, int32 stride, int32 pad) {
+        Window wn #= DevicePlans.window(kh, kw, stride, pad);
+        return Patterns.conv<Stable>(wn, c, oc, 1L);
+    }
+
+    /** A max pooling plan over a `k` by `k` window. */
+    public static #PoolPlan<float32> maxPlan(int32 k, int32 stride, int32 pad) {
+        Window wn #= DevicePlans.window((int64) k, (int64) k, stride, pad);
+        return Patterns.maxPool(wn);
+    }
+
+    /** An average pooling plan over a `k` by `k` window, padding counted. */
+    public static #PoolPlan<float32> avgPlan(int32 k, int32 stride, int32 pad) {
+        Window wn #= DevicePlans.window((int64) k, (int64) k, stride, pad);
+        return Patterns.avgPool(wn, true);
+    }
+
+    /** An adaptive average pooling plan to `oh` by `ow` outputs. */
+    public static #PoolPlan<float32> adaptivePlan(int64 oh, int64 ow) { return Patterns.adaptiveAvgPool(oh, ow); }
+
+    static void refuse(String op) {
+        throw heap MlException("ml.grad: '" + op + "' on the device runs at float32 only; keep float64 tensors on the host");
+    }
+
+    /** The convolution of `x` by `w` plus `b` into `out`, through `p`. */
+    public static void conv(Tensor<float32> out, Tensor<float32> x, Tensor<float32> w, Tensor<float32> b, ConvPlan<float32> p) {
+        KernelStream s #= KernelStream.current();
+        p.forward(s, out.deviceView("conv2d"), x.deviceView("conv2d"), w.deviceView("conv2d"), b.deviceView("conv2d"), x.shapeAt(0), x.shapeAt(2), x.shapeAt(3));
+    }
+
+    public static void conv(Tensor<float64> out, Tensor<float64> x, Tensor<float64> w, Tensor<float64> b, ConvPlan<float32> p) { DevicePlans.refuse("conv2d"); }
+
+    /** The input's gradient `dx` of a convolution from the output's `g`, through `p`. */
+    public static void convBackIn(Tensor<float32> dx, Tensor<float32> g, Tensor<float32> x, Tensor<float32> w, ConvPlan<float32> p) {
+        KernelStream s #= KernelStream.current();
+        p.backInput(s, dx.deviceView("conv2d.backward"), g.deviceView("conv2d.backward"), w.deviceView("conv2d.backward"), x.shapeAt(0), x.shapeAt(2), x.shapeAt(3));
+    }
+
+    public static void convBackIn(Tensor<float64> dx, Tensor<float64> g, Tensor<float64> x, Tensor<float64> w, ConvPlan<float32> p) { DevicePlans.refuse("conv2d.backward"); }
+
+    /** The weight's gradient `dw` of a convolution from the input `x` and the output's `g`, through `p`. */
+    public static void convBackWeight(Tensor<float32> dw, Tensor<float32> g, Tensor<float32> x, ConvPlan<float32> p) {
+        KernelStream s #= KernelStream.current();
+        p.backWeight(s, dw.deviceView("conv2d.backward"), x.deviceView("conv2d.backward"), g.deviceView("conv2d.backward"), x.shapeAt(0), x.shapeAt(2), x.shapeAt(3));
+    }
+
+    public static void convBackWeight(Tensor<float64> dw, Tensor<float64> g, Tensor<float64> x, ConvPlan<float32> p) { DevicePlans.refuse("conv2d.backward"); }
+
+    /** Max pooling of `x` into `out` through `p`; `argmax` takes each winner's position over all the planes, as the host form writes it. */
+    public static void maxPool(Tensor<float32> out, Tensor<float32> argmax, Tensor<float32> x, PoolPlan<float32> p) {
+        KernelStream s #= KernelStream.current();
+        p.forwardFlat(s, out.deviceView("maxPool2d"), argmax.deviceView("maxPool2d"), x.deviceView("maxPool2d"), x.shapeAt(0) * x.shapeAt(1), x.shapeAt(2), x.shapeAt(3));
+    }
+
+    public static void maxPool(Tensor<float64> out, Tensor<float64> argmax, Tensor<float64> x, PoolPlan<float32> p) { DevicePlans.refuse("maxPool2d"); }
+
+    /** Max pooling's gradient through `p`: `g` routed to the positions {@link #maxPool} wrote. */
+    public static void maxPoolBack(Tensor<float32> dx, Tensor<float32> g, Tensor<float32> argmax, Tensor<float32> x, PoolPlan<float32> p) {
+        KernelStream s #= KernelStream.current();
+        p.backFlat(s, dx.deviceView("maxPool2d.backward"), g.deviceView("maxPool2d.backward"), argmax.deviceView("maxPool2d.backward"), x.shapeAt(0) * x.shapeAt(1), x.shapeAt(2), x.shapeAt(3));
+    }
+
+    public static void maxPoolBack(Tensor<float64> dx, Tensor<float64> g, Tensor<float64> argmax, Tensor<float64> x, PoolPlan<float32> p) { DevicePlans.refuse("maxPool2d.backward"); }
+
+    /** An average or adaptive average pooling of `x` into `out`, through `p`; `op` names the operation. */
+    public static void pool(String op, Tensor<float32> out, Tensor<float32> x, PoolPlan<float32> p) {
+        KernelStream s #= KernelStream.current();
+        p.forward(s, out.deviceView(op), x.deviceView(op), x.shapeAt(0) * x.shapeAt(1), x.shapeAt(2), x.shapeAt(3));
+    }
+
+    public static void pool(String op, Tensor<float64> out, Tensor<float64> x, PoolPlan<float32> p) { DevicePlans.refuse(op); }
+
+    /** The gradient of {@link #pool}, through `p`. */
+    public static void poolBack(String op, Tensor<float32> dx, Tensor<float32> g, Tensor<float32> x, PoolPlan<float32> p) {
+        KernelStream s #= KernelStream.current();
+        p.back(s, dx.deviceView(op), g.deviceView(op), null, x.shapeAt(0) * x.shapeAt(1), x.shapeAt(2), x.shapeAt(3));
+    }
+
+    public static void poolBack(String op, Tensor<float64> dx, Tensor<float64> g, Tensor<float64> x, PoolPlan<float32> p) { DevicePlans.refuse(op); }
+}

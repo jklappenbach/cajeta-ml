@@ -7,6 +7,10 @@ import cajeta.time.Clock;
 import cajeta.xpu.Device;
 import cajeta.xpu.KernelFacts;
 import cajeta.xpu.ShapeChoice;
+import dev.cajeta.ml.nn.MaxPool2d;
+import dev.cajeta.ml.nn.Conv2d;
+import dev.cajeta.ml.nn.AdaptiveAvgPool2d;
+import dev.cajeta.ml.kernels.pattern.PoolPlan;
 import dev.cajeta.ml.kernels.Gemm;
 import dev.cajeta.unit.Assert;
 import dev.cajeta.ml.MlException;
@@ -968,5 +972,35 @@ public class GradBackGpuTest {
             k = k + 1;
         }
         dev.unbindParameters();
+    }
+
+    /** kernel-patterns plan 10.4: on the device a Conv2d and the pooling modules run their own plans, forward and backward. */
+    @Test
+    public void convAndPoolModulesRunTheirOwnPlans() {
+        Conv2d conv = heap Conv2d(2, 3, 3, 1, 1, 31L);
+        MaxPool2d pool = heap MaxPool2d(2, 2, 0);
+        AdaptiveAvgPool2d head = heap AdaptiveAvgPool2d(1, 1);
+        conv.toDevice();
+        int64[] xs = [2L, 2L, 8L, 8L];
+        Tensor<float32> x #= GradBackGpuTest.fill(xs, 5L, false);
+        Tensor<float32> xd #= GradBackGpuTest.onDevice(x);
+        GradTape<float32> t = heap GradTape<float32>();
+        conv.bindParameters(t);
+        GradTensor h = conv.forward(t, t.leaf(xd, false));
+        h = pool.forward(t, h);
+        h = head.forward(t, h);
+        GradTensor loss = t.sum(h);
+        String before #= conv.plan().backKernel();
+        Assert.isTrue(before.isEmpty());
+        t.backward(loss);
+        String cb #= conv.plan().backKernel();
+        PoolPlan<float32> pp = pool.plan();
+        PoolPlan<float32> hp = head.plan();
+        String pk #= pp.kernel();
+        String hk #= hp.kernel();
+        Assert.isTrue(cb.contains("convBack"));
+        Assert.isTrue(pk.contains("maxBack"));
+        Assert.isTrue(hk.contains("adaptiveBack"));
+        conv.unbindParameters();
     }
 }
