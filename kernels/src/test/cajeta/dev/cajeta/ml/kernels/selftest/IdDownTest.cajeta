@@ -1,0 +1,30 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.xpu.Device;
+import dev.cajeta.ml.kernels.gemm.Block32IdDown;
+import dev.cajeta.ml.kernels.quant.Q40Block;
+import dev.cajeta.ml.kernels.quant.Q50Block;
+import dev.cajeta.ml.kernels.quant.Q80Block;
+import dev.cajeta.ml.kernels.testing.DeviceSkip;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 9h.2.2.3.4: the GPU's selected-expert down projection over banks of 32-value blocks. */
+public class IdDownTest {
+    public IdDownTest() { return; }
+
+    /** Over Q8_0, Q5_0 and Q4_0 banks the launch adds, onto each row, every selection's own mat-vec times its weight. */
+    @Test
+    public void theSelectedExpertDownAddsEachExpertsWeightedMatVec() {
+        Block32IdDown<Q80Block> probe = heap Block32IdDown<Q80Block>();
+        String name #= probe.kernel();
+        if (!Device.kernelAvailable(name)) {
+            DeviceSkip.cannot("the selected-expert down over 32-value blocks is the GPU's (kernel-patterns 9h.2.2.3.4)");
+            return;
+        }
+        int64[] m #= ValueCheck.mark();
+        heap Block32IdDownCheck<Q80Block>().check();
+        heap Block32IdDownCheck<Q50Block>().check();
+        heap Block32IdDownCheck<Q40Block>().check();
+        ValueCheck.credit(m);
+    }
+}

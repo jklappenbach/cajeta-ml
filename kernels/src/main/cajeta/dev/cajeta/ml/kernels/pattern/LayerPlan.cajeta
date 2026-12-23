@@ -619,13 +619,27 @@ public final class LayerPlan {
             && this.hidden % 256 == 0 && Device.kernelUsable("normRouteHalf");
     }
 
-    /** Whether one row of `l` takes llm's id kernels: banks of Q4_K gate and up and Q4_K or Q6_K down on the device's decode route, widths of whole q8_K blocks. */
+    /** Whether one row of `l` takes llm's id kernels: banks of Q4_K gate and up on the device's decode route, with Q4_K or Q6_K down at widths of whole q8_K blocks, or a down of 32-value blocks with its own selected-expert kernel. */
     boolean viaId(Layer l, int64 rows) {
         if (rows != 1L || l.gateBank == null || l.upBank == null || l.downBank == null) { return false; }
-        if (!Device.kernelUsable("idGateUpGlu") || this.ewidth % 256 != 0 || this.hidden % 256 != 0) { return false; }
-        int32 df = l.downBank.packed == null ? 0 : l.downBank.packed.operandForm(1L);
-        return l.gateBank.packs() && l.upBank.packs() && l.gateBank.packed.operandForm(1L) == 1 && l.upBank.packed.operandForm(1L) == 1
-            && (df == 1 || df == 2);
+        if (!Device.kernelUsable("idGateUpGlu") || this.hidden % 256 != 0 || l.downBank.packed == null) { return false; }
+        if (!l.gateBank.packs() || !l.upBank.packs() || l.gateBank.packed.operandForm(1L) != 1 || l.upBank.packed.operandForm(1L) != 1) { return false; }
+        int32 df = l.downBank.packed.operandForm(1L);
+        if (df == 1 || df == 2) { return this.ewidth % 256 == 0; }
+        String sk #= l.downBank.packed.idDownKernel();
+        return !sk.isEmpty() && this.ewidth % 32 == 0;
+    }
+
+    /** The chosen experts' down projections, weighted and added onto `into`: llm's kernels for Q4_K and Q6_K (`six`), the format's own for 32-value blocks (`sym`). */
+    void downById(KernelStream s, Layer l, KernelBuffer<float32> into, boolean six, boolean sym) {
+        int64 h = (int64) this.hidden;
+        int64 k = (int64) this.eused;
+        int64 w = (int64) this.ewidth;
+        if (sym) {
+            l.downBank.packed.runIdDown(s, into, l.downBank.bytes, this.xqm, this.eidx, this.ewt, h, w, k, ((w + 255L) / 256L) * 320L);
+            return;
+        }
+        MoeId.downCombineOn(s, into, l.downBank.bytes, this.xqm, this.eidx, this.ewt, k, h, w, six);
     }
 
     /** One row's experts through llm's id kernels, the experts read from the device: gate, up and the GLU in one launch, the q8_K pack, the shared expert, and the down projection with the weighted sum added onto the residual or the post-norm's input. */
@@ -633,19 +647,26 @@ public final class LayerPlan {
         int64 h = (int64) this.hidden;
         int64 k = (int64) this.eused;
         int64 w = (int64) this.ewidth;
-        boolean six = l.downBank.packed.operandForm(1L) == 2;
+        int32 df = l.downBank.packed.operandForm(1L);
+        boolean six = df == 2;
+        boolean sym = df != 1 && df != 2;
         MoeId.gateUpGluOn(s, this.ge, l.gateBank.bytes, l.upBank.bytes, this.xq, this.eidx, k, w, h, this.glu == Glu.GELU_TANH);
         PackQ8K.rows(this.xqm, this.ge, k, w);
-        String dk = "idDownCombine";
-        if (six) { dk = "idDownCombine6"; }
-        this.note("experts", "idGateUpGlu+" + dk, false);
+        if (sym) {
+            String sk #= l.downBank.packed.idDownKernel();
+            this.note("experts", "idGateUpGlu+" + sk, false);
+        } else {
+            String dk = "idDownCombine";
+            if (six) { dk = "idDownCombine6"; }
+            this.note("experts", "idGateUpGlu+" + dk, false);
+        }
         if (this.eshared > 0) {
             this.glu3(s, l.sharedGate, l.sharedUp, l.sharedDown, this.xn, this.sb, 1L, (int64) this.eshared);
             this.note("shared", l.sharedGate.kernel(), l.sharedGate.definition());
             this.gateShared(s, l, 1L);
         }
         if (!this.four && this.eshared == 0) {
-            if (this.nextNorm != null && h <= 2048L && h % 256L == 0L) {
+            if (!sym && this.nextNorm != null && h <= 2048L && h % 256L == 0L) {
                 MoeId.downCombineTailOn(s, x, l.downBank.bytes, this.xqm, this.eidx, this.ewt, k, h, w, six, this.xn, this.xq,
                     this.nextNorm, h, this.eps, this.form, this.ectr2);
                 this.folded = this.nextNorm;
@@ -653,7 +674,7 @@ public final class LayerPlan {
                 this.note("next_attn_norm", "tail", false);
                 return;
             }
-            MoeId.downCombineOn(s, x, l.downBank.bytes, this.xqm, this.eidx, this.ewt, k, h, w, six);
+            this.downById(s, l, x, six, sym);
             return;
         }
         KernelBuffer<float32> into = this.sb;
@@ -661,7 +682,7 @@ public final class LayerPlan {
             Moe.combineOn(s, this.ob, this.ybig, this.ewt, 1L, 0L, h);
             into = this.ob;
         }
-        MoeId.downCombineOn(s, into, l.downBank.bytes, this.xqm, this.eidx, this.ewt, k, h, w, six);
+        this.downById(s, l, into, six, sym);
         if (this.four) {
             this.norm.run(s, into, into, l.postFfnNorm, 1L, h, this.eps);
             this.note("post_ffn_norm", this.norm.kernel(), false);

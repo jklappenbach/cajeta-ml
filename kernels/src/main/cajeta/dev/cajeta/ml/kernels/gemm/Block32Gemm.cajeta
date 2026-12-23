@@ -18,6 +18,7 @@ import dev.cajeta.ml.kernels.tune.TileFamily;
  */
 public final class Block32Gemm<P> implements QuantGemm {
     Block32GemmRows8<P> rows;
+    Block32IdDown<P> down;
     TileFamily<BlockTileMember> tiles;
     KernelBuffer<float32> part;
     int64 partCap;
@@ -27,6 +28,7 @@ public final class Block32Gemm<P> implements QuantGemm {
 
     public Block32Gemm() {
         this.rows #= heap Block32GemmRows8<P>();
+        this.down #= heap Block32IdDown<P>();
         this.tiles #= heap TileFamily<BlockTileMember>("block32GemmTile");
         this.tiles.add(#heap Block32GemmTile<P, 128, 128, 32, 64, 128>());
         this.tiles.add(#heap Block32GemmTile<P, 64, 64, 32, 32, 128>());
@@ -164,6 +166,19 @@ public final class Block32Gemm<P> implements QuantGemm {
     }
 
     public #String idKernel() { return "".clone(); }
+
+    public #String idDownKernel() {
+        if (this.byRows()) { return "".clone(); }
+        String k #= this.down.kernel();
+        if (!Device.kernelUsable(k)) { return "".clone(); }
+        return #k;
+    }
+
+    /** The GPU's selected-expert down over a bank loaded here, its rows of whole 256s. */
+    public void runIdDown(KernelStream s, KernelBuffer<float32> hs, KernelBuffer<int8> w, KernelBuffer<int8> xp, KernelBuffer<int32> sel,
+            KernelBuffer<float32> wSel, int64 rows, int64 cols, int64 used, int64 xpStride) {
+        this.down.runOn(s, hs, w, xp, sel, wSel, rows, this.whole(cols) / 32L, used, xpStride, 4L, (int64) Device.waveSize());
+    }
 
     public #String idVecKernel() {
         if (!this.byRows()) { return "".clone(); }

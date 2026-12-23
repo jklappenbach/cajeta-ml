@@ -1115,6 +1115,49 @@ public class PatternLayerTest {
         ValueCheck.credit(m);
     }
 
+    /** kernel-patterns plan 9h.2.2.3.4: on a GPU one decode row of experts 384 wide with Q8_0 and Q5_0 down, with and without a gated shared expert, runs llm's gate, up and GLU kernel and the selected-expert down, the experts read on the device. */
+    @Test
+    public void oneGpuDecodeRowOfWideExpertsRunsTheIdKernels() {
+        if (!Device.kernelAvailable("idGateUpGlu")) {
+            DeviceSkip.cannot("llm's id kernels for the experts are the GPU's (kernel-patterns 9h.2.2.3.4)");
+            return;
+        }
+        int64[] m #= ValueCheck.mark();
+        float32[] inv #= PatternLayerTest.inverse(10000.0);
+        KernelBuffer<float32> ib #= LayerFixture.on(inv);
+        Rotary rot #= Rotary.of(ib);
+        int32[] tab #= PatternAttentionTest.pageTable(2);
+        PatternLayerTest.wideId(8, true, rot, tab, inv);
+        PatternLayerTest.wideId(5, true, rot, tab, inv);
+        PatternLayerTest.wideId(8, false, rot, tab, inv);
+        ValueCheck.credit(m);
+    }
+
+    /** One GPU decode row of experts 384 wide, down as Q8_0 (`form` 8) or Q5_0 (5), a gated shared expert when `shared`: against the host, by the id kernels, before and after a prefill. */
+    static void wideId(int32 form, boolean shared, Rotary rot, int32[] tab, float32[] inv) {
+        At prefill #= At.from(2, 100, 37);
+        At decode #= At.from(2, 250, 1);
+        Experts qw #= Experts.of(6, 3, 384);
+        if (shared) {
+            qw.shared(256);
+            qw.sharedGate();
+        }
+        Decoder dq #= PatternLayerTest.withExperts(2, rot, qw);
+        LayerPlan pq #= Patterns.decoderLayer<Free>(dq);
+        LayerFixture fw #= heap LayerFixture(2);
+        fw.blocks<Free>();
+        fw.experts32<Free>(qw, form);
+        fw.banks<Free>();
+        fw.freeHost = 7;
+        PatternLayerTest.check(dq, pq, fw, decode, tab, inv, 0.005);
+        String sw #= pq.steps();
+        Assert.isTrue(sw.contains("\nexperts\tidGateUpGlu+Block32IdDown_") && !sw.contains("\nexpert "));
+        PatternLayerTest.check(dq, pq, fw, prefill, tab, inv, PatternLayerTest.F16_PREFILL);
+        PatternLayerTest.check(dq, pq, fw, decode, tab, inv, 0.005);
+        String again #= pq.steps();
+        Assert.isTrue(again.contains("Block32IdDown_") && !again.contains("\nexpert "));
+    }
+
     /** kernel-patterns plan 9h.2.2.3.4: experts 384 wide with a gated shared expert and Q8_0 (`form` 8) or Q5_0 (5) down run one decode row as selected-expert mat-vecs, before and after a prefill has used the plan's buffers. */
     static void wideIdVec(int32 form, Rotary rot, int32[] tab, float32[] inv) {
         At prefill #= At.from(2, 100, 37);

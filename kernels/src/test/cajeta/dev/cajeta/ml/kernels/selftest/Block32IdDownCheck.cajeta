@@ -1,0 +1,84 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.Math;
+import cajeta.lang.System;
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.gemm.Block32GemvWave;
+import dev.cajeta.ml.kernels.gemm.Block32IdDown;
+
+/** {@link IdDownTest}'s check over one 32-value piece `P`: three experts of 21 rows of 24 blocks, four selections, each weighted and summed onto a row. */
+public final class Block32IdDownCheck<P> {
+    public Block32IdDownCheck() { return; }
+
+    public void check() {
+        int64 rows = 21L;
+        int64 nb = 24L;
+        int64 spans = 3L;
+        int64 experts = 3L;
+        Block32Check<P> gen = heap Block32Check<P>();
+        int8[] file #= gen.weight(experts * rows * nb);
+        Block32GemvWave<P, 1> lay = heap Block32GemvWave<P, 1>();
+        int64 rb = lay.rowBytes(nb);
+        int8[] packed #= heap int8[experts * rows * rb + 32L];
+        lay.pack(file, 0L, experts * rows, nb, packed, 0L);
+        KernelBuffer<int8> w = heap KernelBuffer<int8>((uint64) (experts * rows * rb + 32L));
+        w.upload(packed);
+        int8[] hx #= gen.acts(4L * spans);
+        KernelBuffer<int8> xp = heap KernelBuffer<int8>((uint64) (4L * spans * 320L));
+        xp.upload(hx);
+        KernelBuffer<int32> sel #= IdVecTest.sel();
+        int32[] pick = heap int32[4];
+        pick[0] = 2;
+        pick[1] = 0;
+        pick[2] = 2;
+        pick[3] = 1;
+        float32[] wh #= heap float32[4];
+        wh[0] = 0.5f;
+        wh[1] = -1.25f;
+        wh[2] = 2.0f;
+        wh[3] = 0.75f;
+        KernelBuffer<float32> wSel = heap KernelBuffer<float32>((uint64) 4L);
+        wSel.upload(wh);
+        float32[] h0 #= heap float32[rows];
+        int64 r = 0L;
+        while (r < rows) { h0[r] = (float32) r * 0.25f - 1.0f; r = r + 1L; }
+        KernelBuffer<float32> hs = heap KernelBuffer<float32>((uint64) rows);
+        hs.upload(h0);
+        KernelStream st #= KernelStream.current();
+        int64 wv = (int64) Device.waveSize();
+        Block32IdDown<P> drv = heap Block32IdDown<P>();
+        drv.runOn(st, hs, w, xp, sel, wSel, rows, nb, 4L, spans * 320L, 2L, wv);
+        st.sync();
+        float32[] got #= heap float32[rows];
+        hs.download(got);
+        float64[] want #= heap float64[rows];
+        r = 0L;
+        while (r < rows) { want[r] = (float64) h0[r]; r = r + 1L; }
+        KernelBuffer<float32> yr = heap KernelBuffer<float32>((uint64) rows);
+        float32[] one #= heap float32[rows];
+        int64 k = 0L;
+        while (k < 4L) {
+            KernelBuffer<int8> we #= w.slice((uint64) ((int64) pick[k] * rows * rb), (uint64) (rows * rb));
+            KernelBuffer<int8> xk #= xp.slice((uint64) (k * spans * 320L), (uint64) (spans * 320L));
+            lay.runOn(st, yr, we, xk, rows, nb, 0L, false, 1L, wv);
+            st.sync();
+            yr.download(one);
+            r = 0L;
+            while (r < rows) { want[r] = want[r] + (float64) wh[k] * (float64) one[r]; r = r + 1L; }
+            k = k + 1L;
+        }
+        float64 sq = 0.0;
+        r = 0L;
+        while (r < rows) {
+            sq = sq + want[r] * want[r];
+            float64 e = Math.abs((float64) got[r] - want[r]);
+            if (e > 0.0001 * (1.0 + Math.abs(want[r]))) { System.stdout.println("idDown: row " + r + " " + got[r] + " against " + want[r]); }
+            Assert.isTrue(e <= 0.0001 * (1.0 + Math.abs(want[r])));
+            r = r + 1L;
+        }
+        Assert.isTrue(sq > 0.0);
+    }
+}
