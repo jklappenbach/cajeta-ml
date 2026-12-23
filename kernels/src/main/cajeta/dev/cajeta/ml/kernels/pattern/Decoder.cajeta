@@ -26,6 +26,8 @@ public final class Decoder {
     public boolean moeNorm;
     public float32 moeScale;
     public int32 moeShared;
+    public boolean moeGated;
+    public boolean biased;
 
     public Decoder(Heads h, int32 hidden, int32 ffn) {
         this.nH = h.nH;
@@ -49,6 +51,8 @@ public final class Decoder {
         this.moeNorm = false;
         this.moeScale = 1.0f;
         this.moeShared = 0;
+        this.moeGated = false;
+        this.biased = false;
     }
 
     /** Refuses a hidden or feed-forward width below 1. */
@@ -92,6 +96,9 @@ public final class Decoder {
         return this;
     }
 
+    /** The query, key and value projections each add a bias (spec 15.3.9b). */
+    public Decoder biases() { this.biased = true; return this; }
+
     /** A mixture of experts in place of the feed-forward. */
     public Decoder moe(Experts e) {
         this.moeCount = e.count;
@@ -101,6 +108,7 @@ public final class Decoder {
         this.moeNorm = e.renorm;
         this.moeScale = e.routeScale;
         this.moeShared = e.sharedWidth;
+        this.moeGated = e.gatedShared;
         return this;
     }
 }

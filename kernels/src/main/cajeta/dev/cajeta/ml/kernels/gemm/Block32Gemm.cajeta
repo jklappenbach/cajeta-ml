@@ -80,7 +80,10 @@ public final class Block32Gemm<P> implements QuantGemm {
 
     public boolean splitsRows() { return !this.byRows(); }
 
-    /** The weight on the device in this device's packing, from `rows` rows of `cols / 32` file blocks at `file[off ..)`; on a GPU with the tile's tail bytes. */
+    /** `cols` raised to whole 256s: a GPU's members read whole q8_K blocks, so its loaded rows end in zero blocks. */
+    int64 whole(int64 cols) { return (cols + 255L) / 256L * 256L; }
+
+    /** The weight on the device in this device's packing, from `rows` rows of `cols / 32` file blocks at `file[off ..)`; on a GPU each row padded to whole 256s, with the tile's tail bytes. */
     public #KernelBuffer<int8> load(int8[] file, int64 off, int64 rows, int64 cols) {
         int64 nb = cols / 32L;
         if (this.byRows()) {
@@ -92,9 +95,22 @@ public final class Block32Gemm<P> implements QuantGemm {
             return #w;
         }
         Block32GemvWave<P, 1> lay = heap Block32GemvWave<P, 1>();
-        int64 n = rows * lay.rowBytes(nb) + 32L;
+        int64 np = this.whole(cols) / 32L;
+        int64 n = rows * lay.rowBytes(np) + 32L;
         int8[] split #= heap int8[n];
-        lay.pack(file, off, rows, nb, split, 0L);
+        if (np == nb) {
+            lay.pack(file, off, rows, nb, split, 0L);
+        } else {
+            int64 bb = (int64) P.blockBytes();
+            int8[] padded #= heap int8[rows * np * bb];
+            int64 r = 0L;
+            while (r < rows) {
+                int64 i = 0L;
+                while (i < nb * bb) { padded[r * np * bb + i] = file[off + r * nb * bb + i]; i = i + 1L; }
+                r = r + 1L;
+            }
+            lay.pack(padded, 0L, rows, np, split, 0L);
+        }
         KernelBuffer<int8> w #= heap KernelBuffer<int8>((uint64) n);
         w.upload(split);
         return #w;
@@ -106,7 +122,7 @@ public final class Block32Gemm<P> implements QuantGemm {
         int64 t = this.tokensFor(1L);
         int64 i = 0L;
         while (i < this.tiles.shapes().count()) {
-            if (this.tiles.shapes().get(i).fits(t, outDim, cols)) { return true; }
+            if (this.tiles.shapes().get(i).fits(t, outDim, this.whole(cols))) { return true; }
             i = i + 1L;
         }
         return false;
@@ -121,8 +137,9 @@ public final class Block32Gemm<P> implements QuantGemm {
     public #String kernelFor(int64 tokens, int64 outDim, int64 cols) {
         if (this.byRows()) { return this.rows.kernel(); }
         int64 t = this.tokensFor(tokens);
-        ShapeFilter f #= this.tiles.filterFor(t, outDim, cols);
-        int32 idx = this.tiles.chooseUntimed("", f, t, outDim, cols);
+        int64 pc = this.whole(cols);
+        ShapeFilter f #= this.tiles.filterFor(t, outDim, pc);
+        int32 idx = this.tiles.chooseUntimed("", f, t, outDim, pc);
         if (idx < 0) { idx = 0; }
         return this.tiles.shapes().get(idx).kernel();
     }
@@ -142,7 +159,7 @@ public final class Block32Gemm<P> implements QuantGemm {
 
     public void prewarm(KernelStream s, KernelBuffer<int8> w, KernelBuffer<int8> xp, int64 tokens, int64 outDim, int64 cols) {
         if (this.byRows()) { return; }
-        int32 idx = this.chooseFor(s, w, xp, this.tokensFor(tokens), outDim, cols);
+        int32 idx = this.chooseFor(s, w, xp, this.tokensFor(tokens), outDim, this.whole(cols));
         if (idx < 0) { return; }
     }
 
@@ -193,13 +210,14 @@ public final class Block32Gemm<P> implements QuantGemm {
             return;
         }
         int64 t = this.tokensFor(tokens);
-        int32 idx = this.chooseFor(s, w, xp, t, outDim, cols);
+        int64 pc = this.whole(cols);
+        int32 idx = this.chooseFor(s, w, xp, t, outDim, pc);
         BlockTileMember sh = this.tiles.shapes().get(idx);
         int64 tile = (int64) sh.tileM();
         int64 tiles = (t / tile) * (outDim / (int64) sh.tileN());
-        int64 sp = TileSplitFixup.splitsFor(tiles, cols / 256L);
+        int64 sp = TileSplitFixup.splitsFor(tiles, pc / 256L);
         if (sp > 1L) { this.ensurePart(t, outDim); }
-        sh.runLayoutOn(s, y, w, xp, t, outDim, cols, this.part, sp, accum ? 1 : 0, 1);
+        sh.runLayoutOn(s, y, w, xp, t, outDim, pc, this.part, sp, accum ? 1 : 0, 1);
         if (sp > 1L) { TileSplitFixup.runOn(s, y, this.part, t, outDim, tile, sp, accum); }
     }
 }

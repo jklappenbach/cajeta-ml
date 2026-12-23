@@ -11,6 +11,7 @@ import dev.cajeta.ml.kernels.pattern.Layer;
 import dev.cajeta.ml.kernels.pattern.Norm;
 import dev.cajeta.ml.kernels.pattern.Weight;
 import dev.cajeta.ml.kernels.quant.Q4kBlock;
+import dev.cajeta.ml.kernels.quant.Q50Block;
 import dev.cajeta.ml.kernels.quant.Q80Block;
 import dev.cajeta.ml.kernels.quant.Q6kBlock;
 
@@ -104,6 +105,16 @@ public class LayerFixture {
     public float64 routeMargin;
     public boolean[] chosenExperts;
     boolean downSix;
+    int32 down32;
+    float32[] bq;
+    float32[] bk;
+    float32[] bv;
+    KernelBuffer<float32> dBq;
+    KernelBuffer<float32> dBk;
+    KernelBuffer<float32> dBv;
+    boolean egate;
+    float32[] sgv;
+    KernelBuffer<float32> dSgv;
 
     /** Q4_K bytes for `rows` by `cols` with small scales, and the matrix they decode to in `into`. */
     static #int8[] q4k(int64 rows, int64 cols, int64 seed, float64[] into) {
@@ -219,6 +230,7 @@ public class LayerFixture {
         this.freeHost = 0;
         this.ecount = 0L;
         this.routeMargin = 1.0e300;
+        this.down32 = 0;
     }
 
     /** Q8_0 bytes for `rows` by `cols` with scales of 2^-9 and 1.25 times it, and the matrix they decode to in `into`. */
@@ -249,6 +261,41 @@ public class LayerFixture {
         return #raw;
     }
 
+    /** Q5_0 bytes for `rows` by `cols` with scales of 2^-6 and 1.25 times it, and the matrix they decode to in `into`. */
+    static #int8[] q50(int64 rows, int64 cols, int64 seed, float64[] into) {
+        int64 bpr = cols / 32L;
+        int64 blocks = rows * bpr;
+        int8[] raw #= heap int8[blocks * 22L];
+        int64 s = seed;
+        int64 i = 0L;
+        while (i < blocks * 22L) {
+            s = (s * 1103515245L + 12345L) % 2147483648L;
+            raw[i] = (int8) ((s >> 16) % 256L);
+            i = i + 1L;
+        }
+        int64 b = 0L;
+        while (b < blocks) {
+            raw[b * 22L] = (int8) 0;
+            raw[b * 22L + 1L] = (int8) (36 + (int32) (b % 2L));
+            float64 d = 0.015625;
+            if (b % 2L == 1L) { d = 0.01953125; }
+            int64 t = 0L;
+            while (t < 32L) {
+                int64 lo = (int64) raw[b * 22L + 6L + t % 16L];
+                if (lo < 0L) { lo = lo + 256L; }
+                if (t >= 16L) { lo = lo / 16L; }
+                lo = lo % 16L;
+                int64 hb = (int64) raw[b * 22L + 2L + t / 8L];
+                if (hb < 0L) { hb = hb + 256L; }
+                int64 bit = (hb >> (t % 8L)) % 2L;
+                into[(b / bpr) * cols + (b % bpr) * 32L + t] = d * (float64) (lo + 16L * bit - 16L);
+                t = t + 1L;
+            }
+            b = b + 1L;
+        }
+        return #raw;
+    }
+
     /** After {@link #blocks}: k and v as Q8_0, as Mixtral's Q4_K_M has them, loaded for order `O`. */
     public final void q80kv<O>() {
         this.fk #= LayerFixture.q80(this.kvd, LayerFixture.H, 202L, this.wk);
@@ -261,6 +308,12 @@ public class LayerFixture {
     /** After {@link #blocks}: a float16 router over `e`'s experts, each a Q4_K GLU of its width loaded for order `O`, with `e`'s router settings, and its shared expert when set. */
     public final void experts<O>(Experts e) { this.expertsOf<O>(e, false); }
 
+    /** {@link #experts} with each expert's down projection as Q8_0 (`form` 8) or Q5_0 (5), its width whole 32s. */
+    public final void experts32<O>(Experts e, int32 form) {
+        this.down32 = form;
+        this.expertsOf<O>(e, false);
+    }
+
     /** {@link #experts} with each expert's down projection as Q6_K. */
     public final void expertsSix<O>(Experts e) { this.expertsOf<O>(e, true); }
 
@@ -270,8 +323,12 @@ public class LayerFixture {
         int64 w = this.ewidth;
         this.bg #= Weight.blocks<Q4kBlock, O>(this.feg, 0L, this.ecount * w, h);
         this.bu #= Weight.blocks<Q4kBlock, O>(this.feu, 0L, this.ecount * w, h);
-        if (this.downSix) { this.bd #= Weight.blocks<Q6kBlock, O>(this.fed, 0L, this.ecount * h, w); }
-        else { this.bd #= Weight.blocks<Q4kBlock, O>(this.fed, 0L, this.ecount * h, w); }
+        if (this.down32 == 8) { this.bd #= Weight.blocks32<Q80Block, O>(this.fed, 0L, this.ecount * h, w); }
+        if (this.down32 == 5) { this.bd #= Weight.blocks32<Q50Block, O>(this.fed, 0L, this.ecount * h, w); }
+        if (this.down32 == 0) {
+            if (this.downSix) { this.bd #= Weight.blocks<Q6kBlock, O>(this.fed, 0L, this.ecount * h, w); }
+            else { this.bd #= Weight.blocks<Q4kBlock, O>(this.fed, 0L, this.ecount * h, w); }
+        }
         this.layer.banks(this.bg, this.bu, this.bd);
     }
 
@@ -283,6 +340,7 @@ public class LayerFixture {
         this.eused = (int64) e.used;
         this.ewidth = (int64) e.width;
         this.eshared = (int64) e.sharedWidth;
+        this.egate = e.gatedShared;
         this.egating = e.gatingForm;
         this.enorm = e.renorm;
         this.escale = (float64) e.routeScale;
@@ -296,8 +354,12 @@ public class LayerFixture {
         this.wed #= heap float64[this.ecount * h * w];
         this.feg #= LayerFixture.q4k(this.ecount * w, h, 1101L, this.weg);
         this.feu #= LayerFixture.q4k(this.ecount * w, h, 1202L, this.weu);
-        if (six) { this.fed #= LayerFixture.q6k(this.ecount * h, w, 1303L, this.wed); }
-        else { this.fed #= LayerFixture.q4k(this.ecount * h, w, 1303L, this.wed); }
+        if (this.down32 == 8) { this.fed #= LayerFixture.q80(this.ecount * h, w, 1303L, this.wed); }
+        if (this.down32 == 5) { this.fed #= LayerFixture.q50(this.ecount * h, w, 1303L, this.wed); }
+        if (this.down32 == 0) {
+            if (six) { this.fed #= LayerFixture.q6k(this.ecount * h, w, 1303L, this.wed); }
+            else { this.fed #= LayerFixture.q4k(this.ecount * h, w, 1303L, this.wed); }
+        }
         this.eg #= heap Weight[this.ecount];
         this.eu #= heap Weight[this.ecount];
         this.ed #= heap Weight[this.ecount];
@@ -305,8 +367,12 @@ public class LayerFixture {
         while (x < this.ecount) {
             this.eg[x] #= Weight.blocks<Q4kBlock, O>(this.feg, x * w * (h / 256L) * 144L, w, h);
             this.eu[x] #= Weight.blocks<Q4kBlock, O>(this.feu, x * w * (h / 256L) * 144L, w, h);
-            if (six) { this.ed[x] #= Weight.blocks<Q6kBlock, O>(this.fed, x * h * (w / 256L) * 210L, h, w); }
-            else { this.ed[x] #= Weight.blocks<Q4kBlock, O>(this.fed, x * h * (w / 256L) * 144L, h, w); }
+            if (this.down32 == 8) { this.ed[x] #= Weight.blocks32<Q80Block, O>(this.fed, x * h * (w / 32L) * 34L, h, w); }
+            if (this.down32 == 5) { this.ed[x] #= Weight.blocks32<Q50Block, O>(this.fed, x * h * (w / 32L) * 22L, h, w); }
+            if (this.down32 == 0) {
+                if (six) { this.ed[x] #= Weight.blocks<Q6kBlock, O>(this.fed, x * h * (w / 256L) * 210L, h, w); }
+                else { this.ed[x] #= Weight.blocks<Q4kBlock, O>(this.fed, x * h * (w / 256L) * 144L, h, w); }
+            }
             x = x + 1L;
         }
         this.layer.moe(this.router, this.eg, this.eu, this.ed);
@@ -322,6 +388,11 @@ public class LayerFixture {
             this.su #= Weight.blocks<Q4kBlock, O>(this.fsu, 0L, sw, h);
             this.sd #= Weight.blocks<Q4kBlock, O>(this.fsd, 0L, h, sw);
             this.layer.shared(this.sg, this.su, this.sd);
+            if (this.egate) {
+                this.sgv #= PatternPrepTest.rows(h, 1707L, 0.2f);
+                this.dSgv #= LayerFixture.on(this.sgv);
+                this.layer.sharedGated(this.dSgv);
+            }
         }
     }
 
@@ -355,6 +426,11 @@ public class LayerFixture {
         int64 h = LayerFixture.H;
         float64[] lgts #= heap float64[this.ecount];
         LayerFixture.product(lgts, 0L, this.wr, this.ecount, h, xn, 0L);
+        float64 sz = 0.0;
+        if (this.egate) {
+            int64 gi = 0L;
+            while (gi < h) { sz = sz + xn[gi] * (float64) this.sgv[gi]; gi = gi + 1L; }
+        }
         this.packed(xn, 0L, h, 1);
         int32[] pick #= heap int32[this.eused];
         float64[] pw #= heap float64[this.eused];
@@ -373,8 +449,10 @@ public class LayerFixture {
         }
         if (this.eshared > 0L) {
             this.glu(d, this.wsg, this.wsu, 0L, this.wsd, 0L, this.eshared, xn, ya);
+            float64 open = 1.0;
+            if (this.egate) { open = 1.0 / (1.0 + Math.exp(0.0 - sz)); }
             int64 i = 0L;
-            while (i < h) { acc[i] = acc[i] + ya[i]; i = i + 1L; }
+            while (i < h) { acc[i] = acc[i] + open * ya[i]; i = i + 1L; }
         }
         if (d.four) { LayerFixture.norm(acc, 0L, h, this.postFfn, d.eps, d.form); }
         int64 i = 0L;
@@ -441,6 +519,17 @@ public class LayerFixture {
         this.bind();
     }
 
+    /** Biases for the bound layer's q, k and v. */
+    public void biases() {
+        this.bq #= PatternPrepTest.rows(this.qd, 71L, 0.5f);
+        this.bk #= PatternPrepTest.rows(this.kvd, 72L, 0.5f);
+        this.bv #= PatternPrepTest.rows(this.kvd, 73L, 0.5f);
+        this.dBq #= LayerFixture.on(this.bq);
+        this.dBk #= LayerFixture.on(this.bk);
+        this.dBv #= LayerFixture.on(this.bv);
+        this.layer.biases(this.dBq, this.dBk, this.dBv);
+    }
+
     void bind() {
         this.layer #= Layer.of(this.dAttnNorm, this.dFfnNorm, this.q, this.k, this.v, this.o, this.gate, this.up, this.down);
         this.layer.qkNorm(this.dQNorm, this.dKNorm);
@@ -503,7 +592,7 @@ public class LayerFixture {
         while (b < n) {
             float32 amax = 0.0f;
             int64 i = 0L;
-            while (i < 256L) {
+            while (i < 256L && b + i < n) {
                 float32 a = (float32) v[o + b + i];
                 if (a < 0.0f) { a = 0.0f - a; }
                 if (a > amax) { amax = a; }
@@ -513,7 +602,7 @@ public class LayerFixture {
             if (amax > 0.0f) { inv = 127.0f / amax; }
             float32 dq = amax / 127.0f;
             i = 0L;
-            while (i < 256L) {
+            while (i < 256L && b + i < n) {
                 int32 qv = (int32) Math.round((float32) v[o + b + i] * inv);
                 v[o + b + i] = (float64) qv * (float64) dq;
                 i = i + 1L;
@@ -543,6 +632,12 @@ public class LayerFixture {
             LayerFixture.product(qs, r * this.qd, this.wq, this.qd, h, xn, 0L);
             LayerFixture.product(kr, 0L, this.wk, this.kvd, h, xn, 0L);
             LayerFixture.product(vr, 0L, this.wv, this.kvd, h, xn, 0L);
+            if (d.biased) {
+                i = 0L;
+                while (i < this.qd) { qs[r * this.qd + i] = qs[r * this.qd + i] + (float64) this.bq[i]; i = i + 1L; }
+                i = 0L;
+                while (i < this.kvd) { kr[i] = kr[i] + (float64) this.bk[i]; vr[i] = vr[i] + (float64) this.bv[i]; i = i + 1L; }
+            }
             int32 pos = at.position((int32) r);
             int64 hh = 0L;
             while (hh < this.nH) {

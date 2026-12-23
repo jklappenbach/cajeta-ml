@@ -27,6 +27,7 @@ public final class LayerPlan {
     boolean qk;
     boolean four;
     boolean sub;
+    boolean biased;
     int32 window;
     int32 glu;
     int32 order;
@@ -53,6 +54,7 @@ public final class LayerPlan {
     int32 eused;
     int32 ewidth;
     int32 eshared;
+    boolean egate;
     int32 egating;
     boolean enorm;
     float32 escale;
@@ -95,6 +97,7 @@ public final class LayerPlan {
         this.qk = d.qk;
         this.four = d.four;
         this.sub = d.sub;
+        this.biased = d.biased;
         this.window = d.window;
         this.glu = d.glu;
         this.order = order;
@@ -118,6 +121,7 @@ public final class LayerPlan {
         this.eused = d.moeUsed;
         this.ewidth = d.moeWidth;
         this.eshared = d.moeShared;
+        this.egate = d.moeGated;
         this.egating = d.moeGating;
         this.enorm = d.moeNorm;
         this.escale = d.moeScale;
@@ -160,6 +164,10 @@ public final class LayerPlan {
         if (this.qk) { LayerPlan.needs("qkNorm", l.qNorm, l.kNorm); }
         if (this.four) { LayerPlan.needs("fourNorm", l.postAttnNorm, l.postFfnNorm); }
         if (this.sub) { LayerPlan.needs("subNorm", l.attnSubNorm, l.ffnSubNorm); }
+        if (this.biased) {
+            LayerPlan.needs("biases", l.qBias, l.kBias);
+            LayerPlan.needs("biases", l.vBias, l.vBias);
+        }
         if (this.order == 1 && (l.q.packs() || l.k.packs() || l.v.packs() || l.o.packs() || l.gate.packs() || l.up.packs() || l.down.packs())) {
             throw heap XpuLaunchException("decoderLayer: a weight was loaded for Free, which rounds activations; this plan is Stable");
         }
@@ -199,6 +207,7 @@ public final class LayerPlan {
             LayerPlan.shape("shared gate", l.sharedGate, (int64) this.eshared, h);
             LayerPlan.shape("shared up", l.sharedUp, (int64) this.eshared, h);
             LayerPlan.shape("shared down", l.sharedDown, h, (int64) this.eshared);
+            if (this.egate) { LayerPlan.needs("sharedGate", l.sharedVec, l.sharedVec); }
         }
     }
 
@@ -382,6 +391,13 @@ public final class LayerPlan {
             l.v.run(s, this.vb, this.xn, this.xq, rows);
             this.note("v", l.v.kernel(), l.v.definition());
         }
+        if (this.biased) {
+            int64 kvd = (int64) this.nKv * (int64) this.hd;
+            RowBias.run(s, this.qb, l.qBias, rows, qd);
+            RowBias.run(s, this.kb, l.kBias, rows, kvd);
+            RowBias.run(s, this.vb, l.vBias, rows, kvd);
+            this.note("q,k,v bias", "biasRows", false);
+        }
         if (this.qk) { this.prep.norm(l.qNorm, l.kNorm, this.eps, this.form); } else { this.prep.noNorm(); }
         this.prep.run(s, this.qb, this.kb, this.vb, c.keys, c.values, c.pages, at);
         this.note("prep", this.prep.kernelFor(at), this.prep.definitionFor(at));
@@ -436,6 +452,13 @@ public final class LayerPlan {
             this.pack(this.gb, rows, f, l.down, null, null);
         }
         this.project(s, "down", l.down, this.gb, x, l.postFfnNorm, rows);
+    }
+
+    /** The shared expert's `rows` rows scaled by its gate, where the layer has one. */
+    void gateShared(KernelStream s, Layer l, int64 rows) {
+        if (!this.egate) { return; }
+        SharedGate.run(s, this.sb, this.xn, l.sharedVec, rows, (int64) this.hidden);
+        this.note("shared_gate", "sharedGateRows", false);
     }
 
     /** `n` rows of `in` (packed in the plan's q8_K buffer where `g` or `u` reads it) through `down(act(g) * u)` of `width` into `out`. */
@@ -495,6 +518,7 @@ public final class LayerPlan {
         if (this.eshared > 0) {
             this.glu3(s, l.sharedGate, l.sharedUp, l.sharedDown, this.xn, this.sb, 1L, (int64) this.eshared);
             this.note("shared", l.sharedGate.kernel(), l.sharedGate.definition());
+            this.gateShared(s, l, 1L);
         }
         l.downBank.packed.runIdVec(s, this.yg, l.downBank.bytes, this.xqm, this.eidx, h, w, k, (w / 256L) * 320L, h);
         String vk #= l.gateBank.packed.idVecKernel();
@@ -601,6 +625,7 @@ public final class LayerPlan {
         if (this.eshared > 0) {
             this.glu3(s, l.sharedGate, l.sharedUp, l.sharedDown, this.xn, this.sb, 1L, (int64) this.eshared);
             this.note("shared", l.sharedGate.kernel(), l.sharedGate.definition());
+            this.gateShared(s, l, 1L);
         }
         if (!this.four && this.eshared == 0) {
             if (this.nextNorm != null && h <= 2048L && h % 256L == 0L) {
@@ -658,6 +683,7 @@ public final class LayerPlan {
         if (this.eshared > 0) {
             this.glu3(s, l.sharedGate, l.sharedUp, l.sharedDown, this.xn, this.sb, rows, (int64) this.eshared);
             this.note("shared", l.sharedGate.kernel(), l.sharedGate.definition());
+            this.gateShared(s, l, rows);
         }
         s.sync();
         int32[] chosen #= heap int32[slots];

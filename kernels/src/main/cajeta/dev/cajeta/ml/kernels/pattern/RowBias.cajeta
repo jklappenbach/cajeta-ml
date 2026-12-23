@@ -1,0 +1,23 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+
+/** A bias added to every row of a buffer (kernel-patterns spec 15.3.9b). */
+public final class RowBias {
+    public RowBias() { return; }
+
+    /** `x[i] += b[i % cols]` for `n` values. */
+    @Kernel
+    public static void biasRows(KernelBuffer<float32> x, KernelBuffer<float32> b, uint32 n, uint32 cols) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < n) { x[i] = x[i] + b[i % cols]; }
+    }
+
+    /** Adds `b` (`cols` long) to each of `rows` rows of `x`; queued on `s`. */
+    public static void run(KernelStream s, KernelBuffer<float32> x, KernelBuffer<float32> b, int64 rows, int64 cols) {
+        uint32 n = (uint32) (rows * cols);
+        biasRows.launch(s, grid: [(n + 255) / 256], block: [256])(x, b, n, (uint32) cols);
+    }
+}

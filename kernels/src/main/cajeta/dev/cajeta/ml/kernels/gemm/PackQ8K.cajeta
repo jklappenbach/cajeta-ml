@@ -27,9 +27,10 @@ public final class PackQ8K {
         if (blk < blocks) {
             uint32 row = blk / nbRow;
             uint32 bb = blk - row * nbRow;
-            uint32 xi = row * cols + bb * 256 + lane;
+            uint32 e = bb * 256 + lane;
             uint32 ob = blk * 320;
-            float32 v = x[xi];
+            float32 v = 0.0f;
+            if (e < cols) { v = x[row * cols + e]; }
             float32 av = v;
             if (v < 0.0f) { av = 0.0f - v; }
             float32 bmax = Workgroup.reduce(GroupOp.Max, av);
@@ -115,9 +116,9 @@ public final class PackQ8K {
         pack32.launch(s, grid: [(blocks + blk - 1) / blk], block: [blk])(out, x, blocks, nbRow, n);
     }
 
-    /** `out` = the q8_K pack of `rows` rows of `cols` floats (cols a multiple of 256), 320 bytes a block; queued on the current stream. */
+    /** `out` = the q8_K pack of `rows` rows of `cols` floats, 320 bytes a block, a row's last block zero past `cols`; queued on the current stream. */
     public static void rows(KernelBuffer<int8> out, KernelBuffer<float32> x, int64 rows, int64 cols) {
-        uint32 nbRow = (uint32) (cols / 256L);
+        uint32 nbRow = (uint32) ((cols + 255L) / 256L);
         uint32 blocks = (uint32) rows * nbRow;
         KernelStream s #= KernelStream.current();
         packQ8K.launch(s, grid: [blocks], block: [256])(out, x, blocks, nbRow, (uint32) cols);

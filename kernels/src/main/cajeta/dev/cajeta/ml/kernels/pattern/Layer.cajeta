@@ -29,6 +29,10 @@ public final class Layer {
     public Weight gateBank;
     public Weight upBank;
     public Weight downBank;
+    public KernelBuffer<float32> qBias;
+    public KernelBuffer<float32> kBias;
+    public KernelBuffer<float32> vBias;
+    public KernelBuffer<float32> sharedVec;
 
     public Layer(^KernelBuffer<float32> attnNorm, ^KernelBuffer<float32> ffnNorm, ^Weight q, ^Weight k, ^Weight v, ^Weight o,
             ^Weight gate, ^Weight up, ^Weight down) {
@@ -57,6 +61,10 @@ public final class Layer {
         this.gateBank = null;
         this.upBank = null;
         this.downBank = null;
+        this.qBias = null;
+        this.kBias = null;
+        this.vBias = null;
+        this.sharedVec = null;
     }
 
     public static #Layer of(^KernelBuffer<float32> attnNorm, ^KernelBuffer<float32> ffnNorm, ^Weight q, ^Weight k, ^Weight v,
@@ -81,8 +89,14 @@ public final class Layer {
     /** The experts stacked as one weight each, gate and up `count * width` by `hidden`, down `count * hidden` by `width`: the one-row decode reads them with the experts chosen on the device. */
     public void banks(^Weight gate, ^Weight up, ^Weight down) { this.gateBank = gate; this.upBank = up; this.downBank = down; }
 
+    /** The query, key and value biases: `nH * headSize`, then `nKv * headSize` each. */
+    public void biases(^KernelBuffer<float32> qb, ^KernelBuffer<float32> kb, ^KernelBuffer<float32> vb) { this.qBias = qb; this.kBias = kb; this.vBias = vb; }
+
     /** The expert every row runs. */
     public void shared(^Weight g, ^Weight u, ^Weight d) { this.sharedGate = g; this.sharedUp = u; this.sharedDown = d; }
+
+    /** The shared expert's gate vector, `hidden` long. */
+    public void sharedGated(^KernelBuffer<float32> vec) { this.sharedVec = vec; }
 
     /** The norms before the output projection (`nH * headSize`) and the down projection (`ffn`). */
     public void subNorm(^KernelBuffer<float32> attnSub, ^KernelBuffer<float32> ffnSub) { this.attnSubNorm = attnSub; this.ffnSubNorm = ffnSub; }

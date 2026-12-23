@@ -1,0 +1,34 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.Math;
+import cajeta.xpu.GroupOp;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Workgroup;
+
+/** The shared expert's gate (kernel-patterns spec 15.3.9a). */
+public final class SharedGate {
+    public SharedGate() { return; }
+
+    /** A workgroup of 256 a row: `y`'s row times the sigmoid of `x`'s row against `g`, `cols` values a row. */
+    @Kernel
+    public static void sharedGateRows(KernelBuffer<float32> y, KernelBuffer<float32> x, KernelBuffer<float32> g, uint32 rows, uint32 cols) {
+        uint32 lane = KernelThread.x();
+        uint32 row = Workgroup.x();
+        if (row < rows) {
+            float32 part = 0.0f;
+            uint32 c = lane;
+            while (c < cols) { part = part + x[row * cols + c] * g[c]; c = c + 256; }
+            float32 z = Workgroup.reduce(GroupOp.Add, part);
+            float32 open = 1.0f / (1.0f + Math.exp(0.0f - z));
+            c = lane;
+            while (c < cols) { y[row * cols + c] = y[row * cols + c] * open; c = c + 256; }
+        }
+    }
+
+    /** Scales each of `rows` rows of `y` by the sigmoid of the same row of `x` against `g` (`cols` long); queued on `s`. */
+    public static void run(KernelStream s, KernelBuffer<float32> y, KernelBuffer<float32> x, KernelBuffer<float32> g, int64 rows, int64 cols) {
+        sharedGateRows.launch(s, grid: [(uint32) rows], block: [256])(y, x, g, (uint32) rows, (uint32) cols);
+    }
+}

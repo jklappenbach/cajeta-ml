@@ -7,7 +7,7 @@ import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import dev.cajeta.ml.kernels.gemm.Block32GemvWave;
 
-/** The decode mat-vec members for the 32-value format `P` on the layout its GEMM loads on a GPU: rows a wave 1, 2 or 4 by waves a workgroup 1, 2 or 4, one chosen per shape from a cold cache (kernel-patterns 9h.2.2). */
+/** The decode mat-vec members for the 32-value format `P` on the layout its GEMM loads on a GPU (rows of whole 256s): rows a wave 1, 2 or 4 by waves a workgroup 1, 2 or 4, one chosen per shape from a cold cache (kernel-patterns 9h.2.2). */
 public final class Block32Decode<P> implements QuantGemv {
     Block32GemvWave<P, 1> m1;
     Block32GemvWave<P, 2> m2;
@@ -37,9 +37,9 @@ public final class Block32Decode<P> implements QuantGemv {
         int64 wv = (int64) Device.waveSize();
         int64 wpb = 1L;
         if (m >= 6) { wpb = 4L; } else if (m >= 3) { wpb = 2L; }
-        int64 nb = cols / 32L;
+        int64 nb = (cols + 255L) / 256L * 8L;
         if (tokens > 1L) {
-            this.m1.runColsOn(s, y, w, xp, rows, nb, 0L, tokens, rows, cols / 256L * 320L, accum, wpb, wv);
+            this.m1.runColsOn(s, y, w, xp, rows, nb, 0L, tokens, rows, nb / 8L * 320L, accum, wpb, wv);
             return;
         }
         int32 r = m % 3;
@@ -50,7 +50,7 @@ public final class Block32Decode<P> implements QuantGemv {
 
     public void evict(KernelStream s, KernelBuffer<int8> xp, int64 cols) {
         int64 wv = (int64) Device.waveSize();
-        int64 nb = cols / 32L;
+        int64 nb = (cols + 255L) / 256L * 8L;
         int64 rows = DecodeChoice.EVICT / (this.m1.rowBytes(nb) + 4L);
         KernelBuffer<float32> out = DecodeChoice.evictOut(rows);
         KernelBuffer<int8> w = DecodeChoice.evict();
