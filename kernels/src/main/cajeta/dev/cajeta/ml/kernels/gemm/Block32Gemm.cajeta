@@ -19,6 +19,7 @@ import dev.cajeta.ml.kernels.tune.TileFamily;
 public final class Block32Gemm<P> implements QuantGemm {
     Block32GemmRows8<P> rows;
     Block32IdDown<P> down;
+    Block32GemmTile<P, 64, 64, 32, 32, 128> idt;
     TileFamily<BlockTileMember> tiles;
     KernelBuffer<float32> part;
     int64 partCap;
@@ -29,6 +30,7 @@ public final class Block32Gemm<P> implements QuantGemm {
     public Block32Gemm() {
         this.rows #= heap Block32GemmRows8<P>();
         this.down #= heap Block32IdDown<P>();
+        this.idt #= heap Block32GemmTile<P, 64, 64, 32, 32, 128>();
         this.tiles #= heap TileFamily<BlockTileMember>("block32GemmTile");
         this.tiles.add(#heap Block32GemmTile<P, 128, 128, 32, 64, 128>());
         this.tiles.add(#heap Block32GemmTile<P, 64, 64, 32, 32, 128>());
@@ -165,7 +167,12 @@ public final class Block32Gemm<P> implements QuantGemm {
         if (idx < 0) { return; }
     }
 
-    public #String idKernel() { return "".clone(); }
+    public #String idKernel() {
+        if (this.byRows()) { return "".clone(); }
+        String k #= this.idt.idKernel();
+        if (!Device.kernelUsable(k)) { return "".clone(); }
+        return #k;
+    }
 
     public #String idDownKernel() {
         if (this.byRows()) { return "".clone(); }
@@ -196,11 +203,11 @@ public final class Block32Gemm<P> implements QuantGemm {
             this.per32 ? 4L : 0L, Block32Gemm.rowsBlock());
     }
 
-    /** Not offered for the 32-value formats: refuses. */
+    /** The GPU's grouped-expert tile over a bank loaded here, its rows of whole 256s. */
     public void runId(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp, KernelBuffer<int32> mapE,
             KernelBuffer<int32> mapT0, KernelBuffer<int32> mapM1, KernelBuffer<int32> meta, int64 nChunks, int64 outDim, int64 cols,
             int64 rowsPerExpert) {
-        throw heap XpuLaunchException("Block32Gemm: no grouped-expert kernel");
+        this.idt.runIdOn(s, y, w, xp, mapE, mapT0, mapM1, meta, nChunks, outDim, this.whole(cols), rowsPerExpert);
     }
 
     public #String kernel3() {

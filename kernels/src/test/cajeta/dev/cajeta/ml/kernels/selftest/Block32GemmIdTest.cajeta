@@ -1,0 +1,30 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.String;
+import cajeta.xpu.Device;
+import dev.cajeta.ml.kernels.gemm.Block32GemmTile;
+import dev.cajeta.ml.kernels.quant.Q40Block;
+import dev.cajeta.ml.kernels.quant.Q50Block;
+import dev.cajeta.ml.kernels.quant.Q80Block;
+import dev.cajeta.ml.kernels.testing.DeviceSkip;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 9h.2.2.3.4: the 32-value tile's MoE Id kernel, each expert's rows against the reference GEMM on that expert's slice. */
+public class Block32GemmIdTest {
+    public Block32GemmIdTest() { return; }
+
+    @Test
+    public void theIdTileEqualsTheReferencePerExpertForEveryFormat() {
+        Block32GemmTile<Q80Block, 64, 64, 32, 32, 128> probe = heap Block32GemmTile<Q80Block, 64, 64, 32, 32, 128>();
+        String k #= probe.idKernel();
+        if (!Device.kernelUsable(k)) {
+            DeviceSkip.noKernel(k, "the tensor-core tile is the GPU's (kernel-patterns 9h.2.2.3.4)");
+            return;
+        }
+        int64[] m #= ValueCheck.mark();
+        heap Block32IdTileCheck<Q80Block>().check();
+        heap Block32IdTileCheck<Q50Block>().check();
+        heap Block32IdTileCheck<Q40Block>().check();
+        ValueCheck.credit(m);
+    }
+}

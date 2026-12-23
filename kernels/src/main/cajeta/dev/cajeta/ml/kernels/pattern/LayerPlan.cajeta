@@ -554,11 +554,11 @@ public final class LayerPlan {
         this.note("residual", this.add.kernel(), true);
     }
 
-    /** Whether the rows' experts run as grouped tiles: banks whose formats all have the grouped-expert kernel here, widths of whole q8_K blocks. */
+    /** Whether the rows' experts run as grouped tiles: banks whose formats all have the grouped-expert kernel here, an expert width of whole tiles (64) and a hidden width of whole q8_K blocks. */
     boolean viaTiles(Layer l) {
         if (l.gateBank == null || l.upBank == null || l.downBank == null) { return false; }
         if (!l.gateBank.packs() || !l.upBank.packs() || !l.downBank.packs()) { return false; }
-        if (this.ewidth % 256 != 0 || this.hidden % 256 != 0) { return false; }
+        if (this.ewidth % 64 != 0 || this.hidden % 256 != 0) { return false; }
         String a #= l.gateBank.packed.idKernel();
         String b #= l.upBank.packed.idKernel();
         String c #= l.downBank.packed.idKernel();
@@ -599,7 +599,7 @@ public final class LayerPlan {
         PackQ8K.rows(this.xqe, this.xe, slots, h);
         l.gateBank.packed.runId(s, this.ge, l.gateBank.bytes, this.xqe, this.mapE, this.mapT0, this.mapM1, this.mapMeta, n, w, h, w);
         l.upBank.packed.runId(s, this.ue, l.upBank.bytes, this.xqe, this.mapE, this.mapT0, this.mapM1, this.mapMeta, n, w, h, w);
-        if (this.fuseGlu) {
+        if (this.fuseGlu && w % 256L == 0L) {
             FusedPack.gluPackOn(s, this.ge, this.xqe, this.ge, this.ue, slots * w, this.glu == Glu.GELU_TANH);
         } else {
             if (this.glu == Glu.SILU) { this.silu.run(s, this.ge, this.ge, this.ue, slots * w, 0.0f); }

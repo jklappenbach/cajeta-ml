@@ -1068,6 +1068,43 @@ public class PatternLayerTest {
         ValueCheck.credit(m);
     }
 
+    /** kernel-patterns plan 9h.2.2.3.4: prefill with banks of experts 384 wide, down as Q8_0 and Q5_0, with a gated shared expert, runs the experts as grouped tiles; each equals the host. */
+    @Test
+    public void prefillOfWideExpertsRunsTheGroupedTiles() {
+        if (!Device.kernelAvailable("BlockGemmTile_dev_cajeta_ml_kernels_quant_Q4kBlock_64_64_32_32_128_idTile")) {
+            DeviceSkip.cannot("the grouped-expert tile is the GPU's (kernel-patterns 9h.2.2.3.4)");
+            return;
+        }
+        int64[] m #= ValueCheck.mark();
+        float32[] inv #= PatternLayerTest.inverse(10000.0);
+        KernelBuffer<float32> ib #= LayerFixture.on(inv);
+        Rotary rot #= Rotary.of(ib);
+        int32[] tab #= PatternAttentionTest.pageTable(2);
+        At prefill #= At.from(2, 100, 37);
+        Experts qw #= Experts.of(6, 3, 384);
+        qw.shared(256);
+        qw.sharedGate();
+        Decoder dq #= PatternLayerTest.withExperts(2, rot, qw);
+        LayerPlan pq #= Patterns.decoderLayer<Free>(dq);
+        LayerFixture f8 #= heap LayerFixture(2);
+        f8.blocks<Free>();
+        f8.experts32<Free>(qw, 8);
+        f8.banks<Free>();
+        f8.freeHost = 7;
+        PatternLayerTest.check(dq, pq, f8, prefill, tab, inv, PatternLayerTest.F16_PREFILL);
+        String s8 #= pq.steps();
+        Assert.isTrue(s8.contains("\nexperts\tBlockGemmTile_") && s8.contains("idTile") && !s8.contains("\nexpert "));
+        LayerFixture f5 #= heap LayerFixture(2);
+        f5.blocks<Free>();
+        f5.experts32<Free>(qw, 5);
+        f5.banks<Free>();
+        f5.freeHost = 7;
+        PatternLayerTest.check(dq, pq, f5, prefill, tab, inv, PatternLayerTest.F16_PREFILL);
+        String s5 #= pq.steps();
+        Assert.isTrue(s5.contains("idTile") && !s5.contains("\nexpert "));
+        ValueCheck.credit(m);
+    }
+
     /** kernel-patterns plan 9h.2.2.7: on the cpu one decode row with expert banks runs the row driver's selected-expert mat-vecs, the experts read on the device: Q4_K and Q6_K down, with a shared expert; each equals the host. */
     @Test
     public void oneCpuDecodeRowWithBanksRunsTheSelectedExpertMatVecs() {
