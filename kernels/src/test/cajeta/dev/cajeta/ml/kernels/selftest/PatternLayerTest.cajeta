@@ -1110,7 +1110,32 @@ public class PatternLayerTest {
         fq.freeHost = 7;
         PatternLayerTest.check(dq, pq, fq, decode, tab, inv, 0.005);
         Assert.isTrue(f4.routeMargin >= 0.001 && f6.routeMargin >= 0.001 && fq.routeMargin >= 0.001);
+        PatternLayerTest.wideIdVec(8, rot, tab, inv);
+        PatternLayerTest.wideIdVec(5, rot, tab, inv);
         ValueCheck.credit(m);
+    }
+
+    /** kernel-patterns plan 9h.2.2.3.4: experts 384 wide with a gated shared expert and Q8_0 (`form` 8) or Q5_0 (5) down run one decode row as selected-expert mat-vecs, before and after a prefill has used the plan's buffers. */
+    static void wideIdVec(int32 form, Rotary rot, int32[] tab, float32[] inv) {
+        At prefill #= At.from(2, 100, 37);
+        At decode #= At.from(2, 250, 1);
+        Experts qw #= Experts.of(6, 3, 384);
+        qw.shared(256);
+        qw.sharedGate();
+        Decoder dq #= PatternLayerTest.withExperts(2, rot, qw);
+        LayerPlan pq #= Patterns.decoderLayer<Free>(dq);
+        LayerFixture fw #= heap LayerFixture(2);
+        fw.blocks<Free>();
+        fw.experts32<Free>(qw, form);
+        fw.banks<Free>();
+        fw.freeHost = 7;
+        PatternLayerTest.check(dq, pq, fw, decode, tab, inv, 0.005);
+        String sw #= pq.steps();
+        Assert.isTrue(sw.contains("\nexperts\tBlockGemmRows8_") && sw.contains("idVec") && !sw.contains("\nexpert "));
+        PatternLayerTest.check(dq, pq, fw, prefill, tab, inv, PatternLayerTest.F16_PREFILL);
+        PatternLayerTest.check(dq, pq, fw, decode, tab, inv, 0.005);
+        String again #= pq.steps();
+        Assert.isTrue(again.contains("idVec") && !again.contains("\nexpert "));
     }
 
     /** Two decode steps of `fx`'s layer through `p` from `x0`, the first naming the layer's own attention norm as the next one when `hint`; returns the rows and the second step's list in `steps[0]`, the first's in `steps[1]`. */

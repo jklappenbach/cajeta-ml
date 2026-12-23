@@ -65,6 +65,8 @@ public final class LayerPlan {
     KernelBuffer<float32> ybig;
     KernelBuffer<float32> xe;
     KernelBuffer<float32> ge;
+    KernelBuffer<float32> gw;
+    KernelBuffer<float32> uw;
     KernelBuffer<float32> ue;
     KernelBuffer<float32> sb;
     KernelBuffer<int32> eidx;
@@ -293,6 +295,14 @@ public final class LayerPlan {
             this.ge #= heap KernelBuffer<float32>((uint64) (er * ew));
             this.ue #= heap KernelBuffer<float32>((uint64) (er * ew));
             this.xqm #= heap KernelBuffer<int8>((uint64) ((int64) this.eused * ((ew + 255L) / 256L) * 320L));
+            int64 wp = ((int64) this.ewidth + 255L) / 256L * 256L;
+            if (wp != (int64) this.ewidth) {
+                float32[] zw #= heap float32[(int64) this.eused * wp];
+                this.gw #= heap KernelBuffer<float32>((uint64) ((int64) this.eused * wp));
+                this.uw #= heap KernelBuffer<float32>((uint64) ((int64) this.eused * wp));
+                this.gw.upload(zw);
+                this.uw.upload(zw);
+            }
             int32[] zc #= heap int32[4];
             this.ectr #= heap KernelBuffer<int32>((uint64) 4L);
             this.ectr.upload(zc);
@@ -494,33 +504,40 @@ public final class LayerPlan {
     boolean viaIdVec(Layer l, int64 rows) {
         if (rows != 1L || l.gateBank == null || l.upBank == null || l.downBank == null) { return false; }
         if (!l.gateBank.packs() || !l.upBank.packs() || !l.downBank.packs()) { return false; }
-        if (this.ewidth % 256 != 0 || this.hidden % 256 != 0) { return false; }
+        if (this.ewidth % 32 != 0 || this.hidden % 256 != 0) { return false; }
         String a #= l.gateBank.packed.idVecKernel();
         String b #= l.upBank.packed.idVecKernel();
         String c #= l.downBank.packed.idVecKernel();
         return !a.isEmpty() && !b.isEmpty() && !c.isEmpty();
     }
 
-    /** One row's experts as selected-expert mat-vecs over the banks, the experts read on the device: gate and up against the row's pack, the GLU and its pack, the shared expert, down against each slot's pack, the weighted sum. */
+    /** One row's experts as selected-expert mat-vecs over the banks, the experts read on the device: gate and up against the row's pack (a width that is not whole 256s into rows kept zero past it), the GLU and its pack, the shared expert, down against each slot's pack, the weighted sum. */
     void expertsByIdVec(KernelStream s, Layer l, KernelBuffer<float32> x) {
         int64 h = (int64) this.hidden;
         int64 k = (int64) this.eused;
         int64 w = (int64) this.ewidth;
-        l.gateBank.packed.runIdVec(s, this.ge, l.gateBank.bytes, this.xq, this.eidx, w, h, k, 0L, w);
-        l.upBank.packed.runIdVec(s, this.ue, l.upBank.bytes, this.xq, this.eidx, w, h, k, 0L, w);
+        int64 wp = (w + 255L) / 256L * 256L;
+        KernelBuffer<float32> gs = this.ge;
+        KernelBuffer<float32> us = this.ue;
+        if (wp != w) {
+            gs = this.gw;
+            us = this.uw;
+        }
+        l.gateBank.packed.runIdVec(s, gs, l.gateBank.bytes, this.xq, this.eidx, w, h, k, 0L, wp);
+        l.upBank.packed.runIdVec(s, us, l.upBank.bytes, this.xq, this.eidx, w, h, k, 0L, wp);
         if (this.fuseGlu) {
-            FusedPack.gluPackOn(s, this.ge, this.xqm, this.ge, this.ue, k * w, this.glu == Glu.GELU_TANH);
+            FusedPack.gluPackOn(s, gs, this.xqm, gs, us, k * wp, this.glu == Glu.GELU_TANH);
         } else {
-            if (this.glu == Glu.SILU) { this.silu.run(s, this.ge, this.ge, this.ue, k * w, 0.0f); }
-            else { this.gelu.run(s, this.ge, this.ge, this.ue, k * w, 0.0f); }
-            PackQ8K.rows(this.xqm, this.ge, k, w);
+            if (this.glu == Glu.SILU) { this.silu.run(s, gs, gs, us, k * wp, 0.0f); }
+            else { this.gelu.run(s, gs, gs, us, k * wp, 0.0f); }
+            PackQ8K.rows(this.xqm, gs, k, wp);
         }
         if (this.eshared > 0) {
             this.glu3(s, l.sharedGate, l.sharedUp, l.sharedDown, this.xn, this.sb, 1L, (int64) this.eshared);
             this.note("shared", l.sharedGate.kernel(), l.sharedGate.definition());
             this.gateShared(s, l, 1L);
         }
-        l.downBank.packed.runIdVec(s, this.yg, l.downBank.bytes, this.xqm, this.eidx, h, w, k, (w / 256L) * 320L, h);
+        l.downBank.packed.runIdVec(s, this.yg, l.downBank.bytes, this.xqm, this.eidx, h, w, k, (wp / 256L) * 320L, h);
         String vk #= l.gateBank.packed.idVecKernel();
         this.note("experts", vk, false);
         Moe.combineOn(s, this.ob, this.yg, this.ewt, 1L, k, h);

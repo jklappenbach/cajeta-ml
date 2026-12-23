@@ -165,12 +165,20 @@ public final class Block32Gemm<P> implements QuantGemm {
 
     public #String idKernel() { return "".clone(); }
 
-    public #String idVecKernel() { return "".clone(); }
+    public #String idVecKernel() {
+        if (!this.byRows()) { return "".clone(); }
+        String k #= this.rows.idKernel();
+        if (!Device.kernelUsable(k)) { return "".clone(); }
+        return #k;
+    }
 
-    /** Not offered for the 32-value formats here: refuses. */
+    /** The row driver's selected-expert mat-vec over a bank of `rowsPerExpert` by `cols` experts; `cols` whole 32s. */
     public void runIdVec(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp, KernelBuffer<int32> sel,
             int64 rowsPerExpert, int64 cols, int64 used, int64 xpStride, int64 yStride) {
-        throw heap XpuLaunchException("Block32Gemm: no selected-expert mat-vec");
+        int64 nb = cols / 32L;
+        KernelBuffer<float16> wh #= w.halfView();
+        this.rows.runIdOn(s, y, w, wh, xp, sel, rowsPerExpert, nb, used, this.rows.packedBytes(rowsPerExpert, nb), xpStride, yStride,
+            this.per32 ? 4L : 0L, Block32Gemm.rowsBlock());
     }
 
     /** Not offered for the 32-value formats: refuses. */
