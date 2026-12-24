@@ -7,9 +7,17 @@ import dev.cajeta.ml.MlException;
 import dev.cajeta.ml.kernels.Elementwise;
 import dev.cajeta.ml.kernels.Reduce;
 import dev.cajeta.ml.kernels.nn.Act;
+import dev.cajeta.ml.kernels.pattern.Columns;
 import dev.cajeta.ml.kernels.pattern.ConvPlan;
+import dev.cajeta.ml.kernels.pattern.Inside;
 import dev.cajeta.ml.kernels.pattern.Patterns;
 import dev.cajeta.ml.kernels.pattern.PoolPlan;
+import dev.cajeta.ml.kernels.pattern.Product;
+import dev.cajeta.ml.kernels.pattern.ProductPlan;
+import dev.cajeta.ml.kernels.pattern.piece.ColumnBias;
+import dev.cajeta.ml.kernels.pattern.piece.ColumnBiasRelu;
+import dev.cajeta.ml.kernels.pattern.piece.GeluErfSlope;
+import dev.cajeta.ml.kernels.pattern.piece.Plain;
 import dev.cajeta.ml.kernels.pattern.Stable;
 import dev.cajeta.ml.kernels.pattern.Window;
 
@@ -19,6 +27,14 @@ import dev.cajeta.ml.kernels.pattern.Window;
  */
 public final class DevicePlans {
     static int64 ran;
+    static ProductPlan<float32> whole;
+    static ProductPlan<float32> rightTurned;
+    static ProductPlan<float32> leftTurned;
+    static ProductPlan<float32> biased;
+    static ProductPlan<float32> biasedRelu;
+    static ProductPlan<float32> sloped;
+    static ProductPlan<float32>[] scaled;
+    static float32[] scaledBy;
 
     public DevicePlans() { return; }
 
@@ -151,6 +167,133 @@ public final class DevicePlans {
 
     /** An adaptive average pooling plan to `oh` by `ow` outputs. */
     public static #PoolPlan<float32> adaptivePlan(int64 oh, int64 ow) { return Patterns.adaptiveAvgPool(oh, ow); }
+
+    /** `c` (m x n) = `a` (m x k) . `b` (k x n). */
+    public static void product(KernelBuffer<float32> c, KernelBuffer<float32> a, KernelBuffer<float32> b, int64 m, int64 n, int64 k) {
+        if (DevicePlans.whole == null) {
+            Product<epilogue: Plain> front = heap Product<epilogue: Plain>();
+            DevicePlans.whole #= front.prepare();
+        }
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        DevicePlans.whole.run(s, c, a, b, m, n, k);
+    }
+
+    public static void product(KernelBuffer<float64> c, KernelBuffer<float64> a, KernelBuffer<float64> b, int64 m, int64 n, int64 k) { DevicePlans.refuse("matmul"); }
+
+    /** `c` (m x n) = `a` (m x k) . `b`^T, `b` stored n x k and read in place. */
+    public static void productNT(KernelBuffer<float32> c, KernelBuffer<float32> a, KernelBuffer<float32> b, int64 m, int64 n, int64 k) {
+        if (DevicePlans.rightTurned == null) {
+            Product<right: Columns> front = heap Product<right: Columns>();
+            DevicePlans.rightTurned #= front.prepare();
+        }
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        DevicePlans.rightTurned.run(s, c, a, b, m, n, k);
+    }
+
+    public static void productNT(KernelBuffer<float64> c, KernelBuffer<float64> a, KernelBuffer<float64> b, int64 m, int64 n, int64 k) { DevicePlans.refuse("matmulNT"); }
+
+    /** `c` (m x n) = `a`^T . `b`, `a` stored k x m and read in place. */
+    public static void productTN(KernelBuffer<float32> c, KernelBuffer<float32> a, KernelBuffer<float32> b, int64 m, int64 n, int64 k) {
+        if (DevicePlans.leftTurned == null) {
+            Product<left: Columns> front = heap Product<left: Columns>();
+            DevicePlans.leftTurned #= front.prepare();
+        }
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        DevicePlans.leftTurned.run(s, c, a, b, m, n, k);
+    }
+
+    public static void productTN(KernelBuffer<float64> c, KernelBuffer<float64> a, KernelBuffer<float64> b, int64 m, int64 n, int64 k) { DevicePlans.refuse("matmulTN"); }
+
+    /** `c` (m x n) = `x` (m x k) . `w` (k x n) plus `bias` (n) by column, then ReLU when `act` is 1; one launch. */
+    public static void linear(KernelBuffer<float32> c, KernelBuffer<float32> x, KernelBuffer<float32> w, KernelBuffer<float32> bias, int64 m, int64 n, int64 k, int32 act) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        if (act == 1) {
+            if (DevicePlans.biasedRelu == null) {
+                Product<epilogue: ColumnBiasRelu> front = heap Product<epilogue: ColumnBiasRelu>();
+                DevicePlans.biasedRelu #= front.prepare();
+            }
+            DevicePlans.biasedRelu.run(s, c, x, w, m, n, k, bias);
+            return;
+        }
+        if (DevicePlans.biased == null) {
+            Product<epilogue: ColumnBias> plain = heap Product<epilogue: ColumnBias>();
+            DevicePlans.biased #= plain.prepare();
+        }
+        DevicePlans.biased.run(s, c, x, w, m, n, k, bias);
+    }
+
+    public static void linear(KernelBuffer<float64> c, KernelBuffer<float64> x, KernelBuffer<float64> w, KernelBuffer<float64> bias, int64 m, int64 n, int64 k, int32 act) { DevicePlans.refuse("linear"); }
+
+    /** `c` (m x n) = (`g` (m x k) . `w`^T) times GELU's slope (the erf form) at `h` (m x n); `w` stored n x k and read in place. */
+    public static void slopeNT(KernelBuffer<float32> c, KernelBuffer<float32> g, KernelBuffer<float32> w, KernelBuffer<float32> h, int64 m, int64 n, int64 k) {
+        if (DevicePlans.sloped == null) {
+            Product<right: Columns, epilogue: GeluErfSlope> front = heap Product<right: Columns, epilogue: GeluErfSlope>();
+            DevicePlans.sloped #= front.prepare();
+        }
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        DevicePlans.sloped.run(s, c, g, w, m, n, k, h);
+    }
+
+    public static void slopeNT(KernelBuffer<float64> c, KernelBuffer<float64> g, KernelBuffer<float64> w, KernelBuffer<float64> h, int64 m, int64 n, int64 k) { DevicePlans.refuse("geluBackNT"); }
+
+    /** A plan for `alpha` times a product with its left operand in columns when `leftColumns`, its right when `rightColumns`. */
+    static #ProductPlan<float32> scaledPlan(boolean leftColumns, boolean rightColumns, float32 alpha) {
+        float32 by = alpha;
+        if (leftColumns && rightColumns) { return Product.of<left: Columns, right: Columns>((sum) -> sum * by); }
+        if (leftColumns) { return Product.of<left: Columns>((sum) -> sum * by); }
+        if (rightColumns) { return Product.of<right: Columns>((sum) -> sum * by); }
+        return Product.of((sum) -> sum * by);
+    }
+
+    /** The slot of the kept plan for a scaled product: one a layout for `alpha` 1 and one for the last other value, replaced after a sync. */
+    static int32 scaledSlot(KernelStream s, boolean leftColumns, boolean rightColumns, float32 alpha) {
+        if (DevicePlans.scaled == null) {
+            DevicePlans.scaled #= heap ProductPlan<float32>[8];
+            DevicePlans.scaledBy #= heap float32[8];
+        }
+        int32 slot = 0;
+        if (leftColumns) { slot = slot + 2; }
+        if (rightColumns) { slot = slot + 4; }
+        if (alpha != 1.0f) { slot = slot + 1; }
+        if (DevicePlans.scaled[slot] == null || DevicePlans.scaledBy[slot] != alpha) {
+            if (DevicePlans.scaled[slot] != null) { s.sync(); }
+            DevicePlans.scaled[slot] #= DevicePlans.scaledPlan(leftColumns, rightColumns, alpha);
+            DevicePlans.scaledBy[slot] = alpha;
+        }
+        return slot;
+    }
+
+    /** `c` (batch x m x n) = `alpha` times each of `batch` stacked products, an operand stored transposed read in place. */
+    public static void stacked(KernelBuffer<float32> c, KernelBuffer<float32> a, KernelBuffer<float32> b, int64 m, int64 n, int64 k, int64 batch,
+                             boolean leftColumns, boolean rightColumns, float32 alpha) {
+        KernelStream s #= KernelStream.current();
+        int32 slot = DevicePlans.scaledSlot(s, leftColumns, rightColumns, alpha);
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        DevicePlans.scaled[slot].runStack(s, c, a, b, m, n, k, batch);
+    }
+
+    public static void stacked(KernelBuffer<float64> c, KernelBuffer<float64> a, KernelBuffer<float64> b, int64 m, int64 n, int64 k, int64 batch,
+                             boolean leftColumns, boolean rightColumns, float32 alpha) { DevicePlans.refuse("matmulBatched"); }
+
+    /** {@link #stacked} with each operand and the output in place by strides [outer, inner, row, col] over `heads` heads. */
+    public static void inside(KernelBuffer<float32> c, KernelBuffer<float32> a, KernelBuffer<float32> b, int64 m, int64 n, int64 k, int64 batch, int64 heads,
+                              int64[] sa, int64[] sb, int64[] sc, boolean leftColumns, boolean rightColumns, float32 alpha) {
+        KernelStream s #= KernelStream.current();
+        int32 slot = DevicePlans.scaledSlot(s, leftColumns, rightColumns, alpha);
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Inside cAt #= Inside.of(sc[0], sc[1], sc[2], sc[3]);
+        Inside aAt #= Inside.of(sa[0], sa[1], sa[2], sa[3]);
+        Inside bAt #= Inside.of(sb[0], sb[1], sb[2], sb[3]);
+        DevicePlans.scaled[slot].runInside(s, c, a, b, m, n, k, batch, heads, cAt, aAt, bAt);
+    }
+
+    public static void inside(KernelBuffer<float64> c, KernelBuffer<float64> a, KernelBuffer<float64> b, int64 m, int64 n, int64 k, int64 batch, int64 heads,
+                              int64[] sa, int64[] sb, int64[] sc, boolean leftColumns, boolean rightColumns, float32 alpha) { DevicePlans.refuse("attention"); }
 
     static void refuse(String op) {
         throw heap MlException("ml.grad: '" + op + "' on the device runs at float32 only; keep float64 tensors on the host");

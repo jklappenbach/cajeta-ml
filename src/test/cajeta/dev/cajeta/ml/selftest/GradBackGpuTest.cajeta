@@ -395,10 +395,10 @@ public class GradBackGpuTest {
     }
 
     /**
-     * A weight gradient X^T . G at a shape that splits K reads X in place through the
-     * transposed-A split member, where it runs, instead of materializing X^T (16 to 64 MB a
-     * call in transformer-block-train, cajeta-ml-gpu 28.2.8); linear and matmul alike, the
-     * gradients matching the cpu tape.
+     * A weight gradient X^T . G at a shape that splits K reads X in place, a product with its
+     * left operand in columns, instead of materializing X^T (16 to 64 MB a call in
+     * transformer-block-train, cajeta-ml-gpu 28.2.8); linear and matmul alike, no strided copy
+     * launched and the gradients matching the cpu tape.
      */
     @Test
     public void aWeightGradientReadsItsActivationsInPlace() {
@@ -408,13 +408,14 @@ public class GradBackGpuTest {
         Tensor<float32> x #= GradBackGpuTest.fill(xs, 23L, false);
         Tensor<float32> w #= GradBackGpuTest.fill(ws, 29L, false);
         Tensor<float32> b #= GradBackGpuTest.fill(bs, 31L, false);
-        String tn #= Gemm.splitTNMember();
-        int64 tn0 = Device.kernelLaunchCount(tn);
+        int64 before = Device.kernelLaunchCount("strided_float32") + Device.kernelLaunchCount("stridedTile_float32");
+        int64 ran = DevicePlans.runs();
         GradBackGpuTest.linear("linear, split K", 0, x, w, b);
         GradBackGpuTest.binary("matmul, split K", Op.MATMUL, x, w, 0);
-        if (Gemm.splitTNRuns()) {
-            Assert.isTrue(Device.kernelLaunchCount(tn) >= tn0 + 2L);
-        }
+        int64 copies = Device.kernelLaunchCount("strided_float32") + Device.kernelLaunchCount("stridedTile_float32") - before;
+        System.stdout.println("  weight gradient strided copies: " + copies);
+        Assert.equals(0L, copies);
+        Assert.isTrue(DevicePlans.runs() >= ran + 4L);
     }
 
     /**
@@ -539,10 +540,10 @@ public class GradBackGpuTest {
     /**
      * MultiheadAttention takes its heads through the head products, so the split and merge
      * copy nothing. Cross-attention under a mask, 2 sequences of 5 queries and 7 keys, 3 heads
-     * of width 4: the strided launches across the forward and backward fall from 16 to the
-     * projections' own 8 (each Linear's backward transposes its weight, and at these few rows
-     * its input too, since tiledTN takes only split shapes), and both inputs' gradients match
-     * the cpu tape (cajeta-ml-gpu 28.2.8).
+     * of width 4: no strided launch across the forward and backward, where the split and merge
+     * made 8 and each Linear's backward 8 more by transposing its weight and its input (a
+     * product now reads either in place at every shape), and both inputs' gradients match the
+     * cpu tape (cajeta-ml-gpu 28.2.8).
      */
     @Test
     public void attentionSplitsAndMergesHeadsInPlace() {
@@ -574,7 +575,7 @@ public class GradBackGpuTest {
         d.backward(yd);
         int64 copies = Device.kernelLaunchCount("strided_float32") + Device.kernelLaunchCount("stridedTile_float32") - before;
         System.stdout.println("  attention strided copies: " + copies);
-        Assert.equals(8L, copies);
+        Assert.equals(0L, copies);
         GradBackGpuTest.sameGrad("attention, queries", wantX, d.gradOf(dx));
         GradBackGpuTest.sameGrad("attention, memory", wantM, d.gradOf(dm));
     }
@@ -1097,5 +1098,49 @@ public class GradBackGpuTest {
         GradBackGpuTest.sameGrad("max along the middle axis", h.valueOf(h.maxAxis(b, 1)), t.valueOf(top));
         GradBackGpuTest.sameGrad("sum along the last axis", h.valueOf(h.sumAxis(b, 2)), t.valueOf(last));
         GradBackGpuTest.sameGrad("sum along the first axis", h.valueOf(h.sumAxis(b, 0)), t.valueOf(lead));
+    }
+
+    @Test
+    public void denseProductsRunThroughThePatternPlans() {
+        int64[] xs = [9L, 14L];
+        int64[] ws = [14L, 6L];
+        int64[] bs = [6L];
+        int64[] qs = [3L, 9L, 14L];
+        int64[] ks = [3L, 14L, 6L];
+        Tensor<float32> x #= GradBackGpuTest.fill(xs, 3L, false);
+        Tensor<float32> w #= GradBackGpuTest.fill(ws, 5L, false);
+        Tensor<float32> b #= GradBackGpuTest.fill(bs, 7L, false);
+        Tensor<float32> q #= GradBackGpuTest.fill(qs, 11L, false);
+        Tensor<float32> k #= GradBackGpuTest.fill(ks, 13L, false);
+        Tensor<float32> xd #= GradBackGpuTest.onDevice(x);
+        Tensor<float32> wd #= GradBackGpuTest.onDevice(w);
+        Tensor<float32> bd #= GradBackGpuTest.onDevice(b);
+        Tensor<float32> qd #= GradBackGpuTest.onDevice(q);
+        Tensor<float32> kd #= GradBackGpuTest.onDevice(k);
+        GradTape<float32> t = heap GradTape<float32>();
+        GradTensor dx = t.leaf(xd, false);
+        GradTensor dw = t.leaf(wd, false);
+        GradTensor db = t.leaf(bd, false);
+        GradTensor dq = t.leaf(qd, false);
+        GradTensor dk = t.leaf(kd, false);
+        int64 before = DevicePlans.runs();
+        GradTensor prod = t.matmul(dx, dw);
+        Assert.equals(before + 1L, DevicePlans.runs());
+        GradTensor lin = t.linear(dx, dw, db, 0);
+        Assert.equals(before + 2L, DevicePlans.runs());
+        GradTensor rel = t.linear(dx, dw, db, 1);
+        Assert.equals(before + 3L, DevicePlans.runs());
+        GradTensor many = t.matmulBatched(dq, dk);
+        Assert.equals(before + 4L, DevicePlans.runs());
+        GradTape<float32> h = heap GradTape<float32>();
+        GradTensor hx = h.leaf(x, false);
+        GradTensor hw = h.leaf(w, false);
+        GradTensor hb = h.leaf(b, false);
+        GradTensor hq = h.leaf(q, false);
+        GradTensor hk = h.leaf(k, false);
+        GradBackGpuTest.sameGrad("matmul", h.valueOf(h.matmul(hx, hw)), t.valueOf(prod));
+        GradBackGpuTest.sameGrad("linear", h.valueOf(h.linear(hx, hw, hb, 0)), t.valueOf(lin));
+        GradBackGpuTest.sameGrad("linear, relu", h.valueOf(h.linear(hx, hw, hb, 1)), t.valueOf(rel));
+        GradBackGpuTest.sameGrad("stack", h.valueOf(h.matmulBatched(hq, hk)), t.valueOf(many));
     }
 }

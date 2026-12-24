@@ -222,18 +222,11 @@ public final class Ops {
                                              b.deviceView("linear"), m, n, k, act)) {
                     return #tout;
                 }
-            } else if (!Gemm.large(m, n)) {
-                int64[] shp = [m, n];
-                Tensor<E> out #= Ewise.deviceOf<E>(shp);
-                Linear.run<E>(out.deviceView("linear"), x.deviceView("linear"), w.deviceView("linear"), b.deviceView("linear"), m, n, k, true, act);
-                return #out;
             }
             int64[] wide = [m, n];
             Tensor<E> wout #= Ewise.deviceOf<E>(wide);
-            if (Gemm.tiled128Bias<E>(wout.deviceView("linear"), x.deviceView("linear"), w.deviceView("linear"), b.deviceView("linear"),
-                                     m, n, k, act)) {
-                return #wout;
-            }
+            DevicePlans.linear(wout.deviceView("linear"), x.deviceView("linear"), w.deviceView("linear"), b.deviceView("linear"), m, n, k, act);
+            return #wout;
         }
         if (HostGemm.runs<E>(x, w) && !b.isOnGpu() && b.isContiguous() && b.size() == w.shapeAt(1)) {
             // the host product, then its bias and activation in one pass (spela-kernels 10.2.3)
@@ -282,7 +275,7 @@ public final class Ops {
         int64 k = g.shapeAt(1);
         int64 n = w.shapeAt(0);
         if (w.shapeAt(1) != k || h.shapeAt(0) != m || h.shapeAt(1) != n) { return false; }
-        return Gemm.large(m, n) && Gemm.splitsFor(m, n, k) <= (uint32) 1;
+        return true;
     }
 
     /**
@@ -296,11 +289,9 @@ public final class Ops {
         int64 m = g.shapeAt(0);
         int64 k = g.shapeAt(1);
         int64 n = w.shapeAt(0);
-        Tensor<E> wt #= Ops.run1<E>(Op.TRANSPOSE, w, 0, (E) 0);
         int64[] shp = [m, n];
         Tensor<E> out #= Ewise.deviceOf<E>(shp);
-        Gemm.tiled128GeluBack<E>(out.deviceView("geluBackNT"), g.deviceView("geluBackNT"), wt.deviceView("geluBackNT"),
-                                 h.deviceView("geluBackNT"), m, n, k);
+        DevicePlans.slopeNT(out.deviceView("geluBackNT"), g.deviceView("geluBackNT"), w.deviceView("geluBackNT"), h.deviceView("geluBackNT"), m, n, k);
         return #out;
     }
 
@@ -311,7 +302,7 @@ public final class Ops {
      * in-place read saves W^T's copy (cajeta-ml-gpu 28.2.8).
      */
     public static #Tensor<E> matmulNT<E extends Floating>(Tensor<E> a, Tensor<E> b) {
-        if (a.isOnGpu() && a.ndim() == 2 && b.ndim() == 2 && Gemm.large(a.shapeAt(0), b.shapeAt(0))) {
+        if (a.isOnGpu() && a.ndim() == 2 && b.ndim() == 2) {
             Ops.requireSame<E>("matmulNT", a, b);
             Ops.requireF32<E>("matmulNT");
             int64 m = a.shapeAt(0);
@@ -319,9 +310,8 @@ public final class Ops {
             int64 n = b.shapeAt(0);
             int64[] shp = [m, n];
             Tensor<E> out #= Ewise.deviceOf<E>(shp);
-            if (Gemm.tiled128NT<E>(out.deviceView("matmulNT"), a.deviceView("matmulNT"), b.deviceView("matmulNT"), m, n, k)) {
-                return #out;
-            }
+            DevicePlans.productNT(out.deviceView("matmulNT"), a.deviceView("matmulNT"), b.deviceView("matmulNT"), m, n, k);
+            return #out;
         }
         Tensor<E> bt #= Ops.run1<E>(Op.TRANSPOSE, b, 0, (E) 0);
         Tensor<E> r #= Ops.run2<E>(Op.MATMUL, a, bt);
@@ -355,9 +345,8 @@ public final class Ops {
                                             b.deviceView("matmulTN"), m, n, k);
                 return #out;
             }
-            if (Gemm.tiledTN<E>(out.deviceView("matmulTN"), a.deviceView("matmulTN"), b.deviceView("matmulTN"), m, n, k)) {
-                return #out;
-            }
+            DevicePlans.productTN(out.deviceView("matmulTN"), a.deviceView("matmulTN"), b.deviceView("matmulTN"), m, n, k);
+            return #out;
         }
         // on the host `a` is read in place, where a transposed copy was made (spela-kernels 10.2.1)
         if (HostGemm.runs<E>(a, b)) { return HostGemm.tn<E>(a, b); }
@@ -387,7 +376,7 @@ public final class Ops {
         if (a.ndim() != 3 || b.ndim() != 3) {
             throw heap MlException("ml.grad: matmulBatched expects rank-3 inputs, got " + a.ndim() + " and " + b.ndim());
         }
-        if (a.isOnGpu() && Device.kernelAvailable("gemmTiled64Batched_float32")) {
+        if (a.isOnGpu()) {
             Ops.requireSame<E>("matmulBatched", a, b);
             Ops.requireF32<E>("matmulBatched");
             int64 batch = a.shapeAt(0);
@@ -402,8 +391,8 @@ public final class Ops {
             }
             int64[] shp = [batch, m, n];
             Tensor<E> out #= Ewise.deviceOf<E>(shp);
-            Gemm.tiledBatchedT<E>(out.deviceView("matmulBatched"), a.deviceView("matmulBatched"), b.deviceView("matmulBatched"),
-                                  m, n, k, batch, transA, transB, alpha);
+            DevicePlans.stacked(out.deviceView("matmulBatched"), a.deviceView("matmulBatched"), b.deviceView("matmulBatched"),
+                              m, n, k, batch, transA, transB, alpha);
             return #out;
         }
         if (transA && transB) {
@@ -481,7 +470,7 @@ public final class Ops {
         int64 tq = q.shapeAt(0) / seqs;
         int64 tk = k.shapeAt(0) / seqs;
         int64 d = q.shapeAt(1) / heads;
-        if (q.isOnGpu() && Device.kernelAvailable("gemmTiled64Batched_float32")) {
+        if (q.isOnGpu()) {
             Ops.requireSame<E>("headScores", q, k);
             Ops.requireF32<E>("headScores");
             int64[] shp = [seqs * heads, tq, tk];
@@ -489,8 +478,8 @@ public final class Ops {
             int64[] sa #= Ops.headStrides(tq, heads, d, false);
             int64[] sb #= Ops.headStrides(tk, heads, d, true);
             int64[] sc #= Ops.plainStrides(heads, tq, tk, false);
-            Gemm.tiledStrided<E>(out.deviceView("headScores"), q.deviceView("headScores"), k.deviceView("headScores"),
-                                 tq, tk, d, seqs * heads, heads, sa, sb, sc, alpha);
+            DevicePlans.inside(out.deviceView("headScores"), q.deviceView("headScores"), k.deviceView("headScores"),
+                               tq, tk, d, seqs * heads, heads, sa, sb, sc, false, true, alpha);
             return #out;
         }
         Tensor<E> qh #= Ops.splitHeads<E>(q, seqs, heads);
@@ -517,7 +506,7 @@ public final class Ops {
         if (v.shapeAt(0) != seqs * inner) {
             throw heap MlException("ml.grad: headContext shape mismatch");
         }
-        if (p.isOnGpu() && Device.kernelAvailable("gemmTiled64Batched_float32")) {
+        if (p.isOnGpu()) {
             Ops.requireSame<E>("headContext", p, v);
             Ops.requireF32<E>("headContext");
             int64[] shp = [seqs * rows, e];
@@ -525,8 +514,8 @@ public final class Ops {
             int64[] sa #= Ops.plainStrides(heads, p.shapeAt(1), p.shapeAt(2), transP);
             int64[] sb #= Ops.headStrides(inner, heads, d, false);
             int64[] sc #= Ops.headStrides(rows, heads, d, false);
-            Gemm.tiledStrided<E>(out.deviceView("headContext"), p.deviceView("headContext"), v.deviceView("headContext"),
-                                 rows, d, inner, seqs * heads, heads, sa, sb, sc, alpha);
+            DevicePlans.inside(out.deviceView("headContext"), p.deviceView("headContext"), v.deviceView("headContext"),
+                               rows, d, inner, seqs * heads, heads, sa, sb, sc, transP, false, alpha);
             return #out;
         }
         Tensor<E> vh #= Ops.splitHeads<E>(v, seqs, heads);
@@ -966,22 +955,11 @@ public final class Ops {
             int64 n = b.shapeAt(1);
             int64[] shp = [m, n];
             Tensor<E> out #= Ewise.deviceOf<E>(shp);
-            Gemm.tiled<E>(out.deviceView(name), a.deviceView(name), b.deviceView(name), m, n, k);
+            DevicePlans.product(out.deviceView(name), a.deviceView(name), b.deviceView(name), m, n, k);
             return #out;
         }
         if (op == Op.MATMULB) {
-            if (Device.kernelAvailable("gemmTiled64Batched_float32")) { return Ops.matmulBatchedT<E>(a, b, false, false, 1.0f); }
-            if (a.ndim() != 3 || b.ndim() != 3) {
-                throw heap MlException("ml.grad: matmulBatched expects rank-3 inputs, got " + a.ndim() + " and " + b.ndim());
-            }
-            int64 batch = a.shapeAt(0);
-            int64 m = a.shapeAt(1);
-            int64 k = a.shapeAt(2);
-            int64 n = b.shapeAt(2);
-            int64[] shp = [batch, m, n];
-            Tensor<E> out #= Ewise.deviceOf<E>(shp);
-            Gemm.tiledBatched<E>(out.deviceView(name), a.deviceView(name), b.deviceView(name), m, n, k, batch);
-            return #out;
+            return Ops.matmulBatchedT<E>(a, b, false, false, 1.0f);
         }
         throw heap MlException("ml.grad: '" + name + "' has no GPU kernel");
     }
