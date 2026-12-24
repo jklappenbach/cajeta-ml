@@ -10,7 +10,8 @@ import dev.cajeta.ml.kernels.gemm.dense.Across;
 import dev.cajeta.ml.kernels.gemm.dense.Along;
 import dev.cajeta.ml.kernels.gemm.dense.DenseProduct;
 import dev.cajeta.ml.kernels.gemm.dense.DenseStack;
-import dev.cajeta.ml.kernels.gemm.dense.DenseTile16;
+import dev.cajeta.ml.kernels.gemm.dense.DenseTileSmall;
+import dev.cajeta.ml.kernels.gemm.Linear;
 import dev.cajeta.ml.kernels.pattern.Columns;
 import dev.cajeta.ml.kernels.pattern.Exact;
 import dev.cajeta.ml.kernels.pattern.Inside;
@@ -42,10 +43,10 @@ public class PatternProductTest {
         KernelStream s #= KernelStream.current();
         if (reads) { p.run(s, got, a, b, m, n, k, bound); } else { p.run(s, got, a, b, m, n, k); }
         DenseProduct<LA, RB, Epi, float32> wide = heap DenseProduct<LA, RB, Epi, float32>();
-        DenseTile16<LA, RB, Epi, float32> plain = heap DenseTile16<LA, RB, Epi, float32>();
+        DenseTileSmall<LA, RB, Epi, float32> small = heap DenseTileSmall<LA, RB, Epi, float32>();
         wide.hold(piece);
         if (Gemm.large(m, n) || Gemm.splitsFor(m, n, k) > (uint32) 1) { wide.run(s, want, a, b, m, n, k, read); }
-        else { plain.runOn(s, want, a, b, m, n, k, 1L, bound, piece); }
+        else { small.runOn(s, want, a, b, m, n, k, bound, piece); }
         s.sync();
         Assert.isTrue(DenseTileTest.same(what + " " + m + "x" + n + "x" + k, got, want, m * n));
     }
@@ -71,7 +72,7 @@ public class PatternProductTest {
         Assert.isTrue(DenseTileTest.same(what + " stack " + batch + "x" + m + "x" + n + "x" + k, got, want, batch * m * n));
     }
 
-    /** `p` at a shape for each member: the plain tile, the wide tile, a split over K, a stack. */
+    /** `p` at a shape for each member: the small tile, the wide tile, a split over K, a stack. */
     static void forms<LA, RB, Epi>(ProductPlan<float32> p, Epi piece, boolean reads, String what) {
         PatternProductTest.one<LA, RB, Epi>(p, piece, reads, what, 40L, 33L, 29L);
         PatternProductTest.one<LA, RB, Epi>(p, piece, reads, what, 770L, 650L, 20L);
@@ -173,7 +174,7 @@ public class PatternProductTest {
         p.run(s, first, a, b, m, n, k);
         p.run(s, other, a2, b2, m, n, k);
         p.run(s, again, a, b, m, n, k);
-        Gemm.tiled16<float32>(want, a, b, m, n, k);
+        Linear.run<float32>(want, a, b, a, m, n, k, false, 0);
         s.sync();
         Assert.isTrue(DenseTileTest.same("first buffers", first, want, m * n));
         Assert.isTrue(DenseTileTest.same("the same buffers again", again, want, m * n));

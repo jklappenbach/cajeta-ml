@@ -13,6 +13,8 @@ import dev.cajeta.ml.kernels.gemm.dense.Along;
 import dev.cajeta.ml.kernels.pattern.piece.ColumnBias;
 import dev.cajeta.ml.kernels.pattern.piece.ColumnBiasRelu;
 import dev.cajeta.ml.kernels.gemm.dense.DenseTile128;
+import dev.cajeta.ml.kernels.gemm.dense.DenseTileSmall;
+import dev.cajeta.ml.kernels.gemm.Linear;
 import dev.cajeta.ml.kernels.pattern.piece.GeluErfSlope;
 import dev.cajeta.ml.kernels.pattern.piece.Plain;
 import dev.cajeta.ml.kernels.testing.ValueCheck;
@@ -154,6 +156,61 @@ public class DenseTileTest {
         acc.runOn(s, got, a, b, m, n, k, got, noAcc);
         s.sync();
         Assert.isTrue(DenseTileTest.same("accumulate", got, want, m * n));
+        ValueCheck.credit(mark);
+    }
+
+    /** The small tile at one shape: plain, biased and with ReLU against `Linear`'s kernel, and both transposed reads. */
+    static void small(int64 m, int64 n, int64 k) {
+        float32[] ha #= DenseTileTest.values(m * k, 3L);
+        float32[] hb #= DenseTileTest.values(k * n, 11L);
+        float32[] hat #= DenseTileTest.transposed(ha, m, k);
+        float32[] hbt #= DenseTileTest.transposed(hb, k, n);
+        float32[] hbias #= DenseTileTest.values(n, 17L);
+        KernelBuffer<float32> a #= DenseTileTest.device(ha, m * k);
+        KernelBuffer<float32> b #= DenseTileTest.device(hb, k * n);
+        KernelBuffer<float32> at #= DenseTileTest.device(hat, m * k);
+        KernelBuffer<float32> bt #= DenseTileTest.device(hbt, k * n);
+        KernelBuffer<float32> bias #= DenseTileTest.device(hbias, n);
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> wantBias = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> wantRelu = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> gotNT = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> gotTN = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> gotBias = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> gotRelu = heap KernelBuffer<float32>((uint64) (m * n));
+        Plain none = null;
+        ColumnBias noBias = null;
+        ColumnBiasRelu noRelu = null;
+        KernelStream s #= KernelStream.current();
+        Linear.run<float32>(want, a, b, bias, m, n, k, false, 0);
+        Linear.run<float32>(wantBias, a, b, bias, m, n, k, true, 0);
+        Linear.run<float32>(wantRelu, a, b, bias, m, n, k, true, 1);
+        DenseTileSmall<Along, Across, Plain, float32> nn = heap DenseTileSmall<Along, Across, Plain, float32>();
+        DenseTileSmall<Along, Along, Plain, float32> nt = heap DenseTileSmall<Along, Along, Plain, float32>();
+        DenseTileSmall<Across, Across, Plain, float32> tn = heap DenseTileSmall<Across, Across, Plain, float32>();
+        DenseTileSmall<Along, Across, ColumnBias, float32> biased = heap DenseTileSmall<Along, Across, ColumnBias, float32>();
+        DenseTileSmall<Along, Across, ColumnBiasRelu, float32> relu = heap DenseTileSmall<Along, Across, ColumnBiasRelu, float32>();
+        nn.runOn(s, got, a, b, m, n, k, bias, none);
+        nt.runOn(s, gotNT, a, bt, m, n, k, bias, none);
+        tn.runOn(s, gotTN, at, b, m, n, k, bias, none);
+        biased.runOn(s, gotBias, a, b, m, n, k, bias, noBias);
+        relu.runOn(s, gotRelu, a, b, m, n, k, bias, noRelu);
+        s.sync();
+        String shape = "" + m + "x" + n + "x" + k;
+        Assert.isTrue(DenseTileTest.same("small " + shape, got, want, m * n));
+        Assert.isTrue(DenseTileTest.same("small, right transposed " + shape, gotNT, want, m * n));
+        Assert.isTrue(DenseTileTest.same("small, left transposed " + shape, gotTN, want, m * n));
+        Assert.isTrue(DenseTileTest.same("small, bias " + shape, gotBias, wantBias, m * n));
+        Assert.isTrue(DenseTileTest.same("small, bias and relu " + shape, gotRelu, wantRelu, m * n));
+    }
+
+    @Test
+    public void theSmallTileGivesTheHandLinearKernelsBits() {
+        int64[] mark #= ValueCheck.mark();
+        DenseTileTest.small(40L, 33L, 29L);
+        DenseTileTest.small(64L, 50L, 200L);
+        DenseTileTest.small(5L, 7L, 3L);
         ValueCheck.credit(mark);
     }
 }

@@ -1,0 +1,213 @@
+package dev.cajeta.ml.kernels.gemm.dense;
+
+import cajeta.lang.String;
+import cajeta.xpu.Barrier;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Shared;
+import cajeta.xpu.Workgroup;
+
+/**
+ * The dense product's tile for small outputs (kernel-patterns spec 17): a workgroup owns a 16 x 16 tile and splits K
+ * sixteen ways across its 256 lanes, slabs of 64 through shared memory, then joins the sixteen partial sums and
+ * applies the epilogue in the store. `Linear.linear`'s body with the operand reads and the store handed to the pieces.
+ */
+public final class DenseTileSmall<LA, RB, Epi, E> {
+    public DenseTileSmall() { return; }
+
+    @Kernel
+    @Occupancy(maxThreads = 256)
+    public static void tile(KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, uint32 m, uint32 n, uint32 k, KernelBuffer<E> aux, Epi p) {
+        Shared<float32> sa = shared float32[1024];
+        Shared<float32> sb = shared float32[1024];
+        Shared<float32> sr = shared float32[4096];
+        uint32 t = KernelThread.x();
+        uint32 tx = t % 16;
+        uint32 tk = t / 16;
+        uint32 ntiles = (n + 15) / 16;
+        uint32 wid = Workgroup.x();
+        uint32 mi = wid / ntiles;
+        uint32 nj = wid - mi * ntiles;
+        uint32 m0 = mi * 16;
+        uint32 n0 = nj * 16;
+        float32 c0 = 0.0f;
+        float32 c1 = 0.0f;
+        float32 c2 = 0.0f;
+        float32 c3 = 0.0f;
+        float32 c4 = 0.0f;
+        float32 c5 = 0.0f;
+        float32 c6 = 0.0f;
+        float32 c7 = 0.0f;
+        float32 c8 = 0.0f;
+        float32 c9 = 0.0f;
+        float32 c10 = 0.0f;
+        float32 c11 = 0.0f;
+        float32 c12 = 0.0f;
+        float32 c13 = 0.0f;
+        float32 c14 = 0.0f;
+        float32 c15 = 0.0f;
+        uint32 ar = t / 64;
+        uint32 ak = t - ar * 64;
+        uint32 bk = t / 16;
+        uint32 k0 = 0;
+        float32 pa0 = 0.0f;
+        float32 pa1 = 0.0f;
+        float32 pa2 = 0.0f;
+        float32 pa3 = 0.0f;
+        float32 pb0 = 0.0f;
+        float32 pb1 = 0.0f;
+        float32 pb2 = 0.0f;
+        float32 pb3 = 0.0f;
+        if (m0 + ar < m && ak < k) { pa0 = (float32) a[LA.cell(m0 + ar, ak, m, k)]; }
+        if (m0 + ar + 4 < m && ak < k) { pa1 = (float32) a[LA.cell(m0 + ar + 4, ak, m, k)]; }
+        if (m0 + ar + 8 < m && ak < k) { pa2 = (float32) a[LA.cell(m0 + ar + 8, ak, m, k)]; }
+        if (m0 + ar + 12 < m && ak < k) { pa3 = (float32) a[LA.cell(m0 + ar + 12, ak, m, k)]; }
+        if (bk < k && n0 + tx < n) { pb0 = (float32) b[RB.cell(n0 + tx, bk, n, k)]; }
+        if (bk + 16 < k && n0 + tx < n) { pb1 = (float32) b[RB.cell(n0 + tx, bk + 16, n, k)]; }
+        if (bk + 32 < k && n0 + tx < n) { pb2 = (float32) b[RB.cell(n0 + tx, bk + 32, n, k)]; }
+        if (bk + 48 < k && n0 + tx < n) { pb3 = (float32) b[RB.cell(n0 + tx, bk + 48, n, k)]; }
+        while (k0 < k) {
+            sa[ar * 64 + ak] = pa0;
+            sa[(ar + 4) * 64 + ak] = pa1;
+            sa[(ar + 8) * 64 + ak] = pa2;
+            sa[(ar + 12) * 64 + ak] = pa3;
+            sb[bk * 16 + tx] = pb0;
+            sb[(bk + 16) * 16 + tx] = pb1;
+            sb[(bk + 32) * 16 + tx] = pb2;
+            sb[(bk + 48) * 16 + tx] = pb3;
+            Barrier.workgroup();
+            uint32 kn = k0 + 64;
+            pa0 = 0.0f;
+            pa1 = 0.0f;
+            pa2 = 0.0f;
+            pa3 = 0.0f;
+            pb0 = 0.0f;
+            pb1 = 0.0f;
+            pb2 = 0.0f;
+            pb3 = 0.0f;
+            if (kn < k) {
+                if (m0 + ar < m && kn + ak < k) { pa0 = (float32) a[LA.cell(m0 + ar, kn + ak, m, k)]; }
+                if (m0 + ar + 4 < m && kn + ak < k) { pa1 = (float32) a[LA.cell(m0 + ar + 4, kn + ak, m, k)]; }
+                if (m0 + ar + 8 < m && kn + ak < k) { pa2 = (float32) a[LA.cell(m0 + ar + 8, kn + ak, m, k)]; }
+                if (m0 + ar + 12 < m && kn + ak < k) { pa3 = (float32) a[LA.cell(m0 + ar + 12, kn + ak, m, k)]; }
+                if (kn + bk < k && n0 + tx < n) { pb0 = (float32) b[RB.cell(n0 + tx, kn + bk, n, k)]; }
+                if (kn + bk + 16 < k && n0 + tx < n) { pb1 = (float32) b[RB.cell(n0 + tx, kn + bk + 16, n, k)]; }
+                if (kn + bk + 32 < k && n0 + tx < n) { pb2 = (float32) b[RB.cell(n0 + tx, kn + bk + 32, n, k)]; }
+                if (kn + bk + 48 < k && n0 + tx < n) { pb3 = (float32) b[RB.cell(n0 + tx, kn + bk + 48, n, k)]; }
+            }
+            float32 b0 = sb[(tk * 4 + 0) * 16 + tx];
+            c0 = c0 + sa[0 * 64 + tk * 4 + 0] * b0;
+            c1 = c1 + sa[1 * 64 + tk * 4 + 0] * b0;
+            c2 = c2 + sa[2 * 64 + tk * 4 + 0] * b0;
+            c3 = c3 + sa[3 * 64 + tk * 4 + 0] * b0;
+            c4 = c4 + sa[4 * 64 + tk * 4 + 0] * b0;
+            c5 = c5 + sa[5 * 64 + tk * 4 + 0] * b0;
+            c6 = c6 + sa[6 * 64 + tk * 4 + 0] * b0;
+            c7 = c7 + sa[7 * 64 + tk * 4 + 0] * b0;
+            c8 = c8 + sa[8 * 64 + tk * 4 + 0] * b0;
+            c9 = c9 + sa[9 * 64 + tk * 4 + 0] * b0;
+            c10 = c10 + sa[10 * 64 + tk * 4 + 0] * b0;
+            c11 = c11 + sa[11 * 64 + tk * 4 + 0] * b0;
+            c12 = c12 + sa[12 * 64 + tk * 4 + 0] * b0;
+            c13 = c13 + sa[13 * 64 + tk * 4 + 0] * b0;
+            c14 = c14 + sa[14 * 64 + tk * 4 + 0] * b0;
+            c15 = c15 + sa[15 * 64 + tk * 4 + 0] * b0;
+            float32 b1 = sb[(tk * 4 + 1) * 16 + tx];
+            c0 = c0 + sa[0 * 64 + tk * 4 + 1] * b1;
+            c1 = c1 + sa[1 * 64 + tk * 4 + 1] * b1;
+            c2 = c2 + sa[2 * 64 + tk * 4 + 1] * b1;
+            c3 = c3 + sa[3 * 64 + tk * 4 + 1] * b1;
+            c4 = c4 + sa[4 * 64 + tk * 4 + 1] * b1;
+            c5 = c5 + sa[5 * 64 + tk * 4 + 1] * b1;
+            c6 = c6 + sa[6 * 64 + tk * 4 + 1] * b1;
+            c7 = c7 + sa[7 * 64 + tk * 4 + 1] * b1;
+            c8 = c8 + sa[8 * 64 + tk * 4 + 1] * b1;
+            c9 = c9 + sa[9 * 64 + tk * 4 + 1] * b1;
+            c10 = c10 + sa[10 * 64 + tk * 4 + 1] * b1;
+            c11 = c11 + sa[11 * 64 + tk * 4 + 1] * b1;
+            c12 = c12 + sa[12 * 64 + tk * 4 + 1] * b1;
+            c13 = c13 + sa[13 * 64 + tk * 4 + 1] * b1;
+            c14 = c14 + sa[14 * 64 + tk * 4 + 1] * b1;
+            c15 = c15 + sa[15 * 64 + tk * 4 + 1] * b1;
+            float32 b2 = sb[(tk * 4 + 2) * 16 + tx];
+            c0 = c0 + sa[0 * 64 + tk * 4 + 2] * b2;
+            c1 = c1 + sa[1 * 64 + tk * 4 + 2] * b2;
+            c2 = c2 + sa[2 * 64 + tk * 4 + 2] * b2;
+            c3 = c3 + sa[3 * 64 + tk * 4 + 2] * b2;
+            c4 = c4 + sa[4 * 64 + tk * 4 + 2] * b2;
+            c5 = c5 + sa[5 * 64 + tk * 4 + 2] * b2;
+            c6 = c6 + sa[6 * 64 + tk * 4 + 2] * b2;
+            c7 = c7 + sa[7 * 64 + tk * 4 + 2] * b2;
+            c8 = c8 + sa[8 * 64 + tk * 4 + 2] * b2;
+            c9 = c9 + sa[9 * 64 + tk * 4 + 2] * b2;
+            c10 = c10 + sa[10 * 64 + tk * 4 + 2] * b2;
+            c11 = c11 + sa[11 * 64 + tk * 4 + 2] * b2;
+            c12 = c12 + sa[12 * 64 + tk * 4 + 2] * b2;
+            c13 = c13 + sa[13 * 64 + tk * 4 + 2] * b2;
+            c14 = c14 + sa[14 * 64 + tk * 4 + 2] * b2;
+            c15 = c15 + sa[15 * 64 + tk * 4 + 2] * b2;
+            float32 b3 = sb[(tk * 4 + 3) * 16 + tx];
+            c0 = c0 + sa[0 * 64 + tk * 4 + 3] * b3;
+            c1 = c1 + sa[1 * 64 + tk * 4 + 3] * b3;
+            c2 = c2 + sa[2 * 64 + tk * 4 + 3] * b3;
+            c3 = c3 + sa[3 * 64 + tk * 4 + 3] * b3;
+            c4 = c4 + sa[4 * 64 + tk * 4 + 3] * b3;
+            c5 = c5 + sa[5 * 64 + tk * 4 + 3] * b3;
+            c6 = c6 + sa[6 * 64 + tk * 4 + 3] * b3;
+            c7 = c7 + sa[7 * 64 + tk * 4 + 3] * b3;
+            c8 = c8 + sa[8 * 64 + tk * 4 + 3] * b3;
+            c9 = c9 + sa[9 * 64 + tk * 4 + 3] * b3;
+            c10 = c10 + sa[10 * 64 + tk * 4 + 3] * b3;
+            c11 = c11 + sa[11 * 64 + tk * 4 + 3] * b3;
+            c12 = c12 + sa[12 * 64 + tk * 4 + 3] * b3;
+            c13 = c13 + sa[13 * 64 + tk * 4 + 3] * b3;
+            c14 = c14 + sa[14 * 64 + tk * 4 + 3] * b3;
+            c15 = c15 + sa[15 * 64 + tk * 4 + 3] * b3;
+            Barrier.workgroup();
+            k0 = kn;
+        }
+        sr[(tk * 16 + 0) * 16 + tx] = c0;
+        sr[(tk * 16 + 1) * 16 + tx] = c1;
+        sr[(tk * 16 + 2) * 16 + tx] = c2;
+        sr[(tk * 16 + 3) * 16 + tx] = c3;
+        sr[(tk * 16 + 4) * 16 + tx] = c4;
+        sr[(tk * 16 + 5) * 16 + tx] = c5;
+        sr[(tk * 16 + 6) * 16 + tx] = c6;
+        sr[(tk * 16 + 7) * 16 + tx] = c7;
+        sr[(tk * 16 + 8) * 16 + tx] = c8;
+        sr[(tk * 16 + 9) * 16 + tx] = c9;
+        sr[(tk * 16 + 10) * 16 + tx] = c10;
+        sr[(tk * 16 + 11) * 16 + tx] = c11;
+        sr[(tk * 16 + 12) * 16 + tx] = c12;
+        sr[(tk * 16 + 13) * 16 + tx] = c13;
+        sr[(tk * 16 + 14) * 16 + tx] = c14;
+        sr[(tk * 16 + 15) * 16 + tx] = c15;
+        Barrier.workgroup();
+        uint32 orow = t / 16;
+        float32 v = 0.0f;
+        uint32 q = 0;
+        while (q < 16) {
+            v = v + sr[(q * 16 + orow) * 16 + tx];
+            q = q + 1;
+        }
+        if (m0 + orow < m && n0 + tx < n) {
+            uint32 at = (m0 + orow) * n + n0 + tx;
+            float32 column = 0.0f;
+            if (Epi.columns() == 1) { column = (float32) aux[n0 + tx]; }
+            float32 cell = 0.0f;
+            if (Epi.cells() == 1) { cell = (float32) aux[at]; }
+            c[at] = (E) p.apply(v, column, cell);
+        }
+    }
+
+    public #String kernel() { return "" + tile.registeredName(); }
+
+    /** `c` (m x n) = the epilogue of `a` . `b`; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, KernelBuffer<E> aux, Epi p) {
+        uint32 um = (uint32) m;
+        uint32 un = (uint32) n;
+        uint32 tiles = ((um + 15) / 16) * ((un + 15) / 16);
+        tile.launch(s, grid: [tiles], block: [256])(c, a, b, um, un, (uint32) k, aux, p);
+    }
+}

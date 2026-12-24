@@ -10,19 +10,19 @@ import dev.cajeta.ml.kernels.pattern.ProductPlan;
 import dev.cajeta.ml.kernels.pattern.ViewArgs;
 
 /**
- * The plan behind `Product` (kernel-patterns spec 17.9): one product runs the plain 16 x 16 tile below `Gemm.large`
- * and the wide tile, split over K where the rule says, at or past it; a stack runs the 64 x 64 tile.
+ * The plan behind `Product` (kernel-patterns spec 17.9): one product runs the small tile below `Gemm.large` and the
+ * wide tile, split over K where the rule says, at or past it; a stack runs the 64 x 64 tile.
  */
 public final class DenseProductPlan<LA, RB, Epi, E> implements ProductPlan<E> {
     DenseProduct<LA, RB, Epi, E> wide;
-    DenseTile16<LA, RB, Epi, E> plain;
+    DenseTileSmall<LA, RB, Epi, E> small;
     DenseStack<LA, RB, Epi, E> stacks;
     Epi piece;
     KernelBuffer<E> none;
 
     public DenseProductPlan() {
         this.wide #= heap DenseProduct<LA, RB, Epi, E>();
-        this.plain #= heap DenseTile16<LA, RB, Epi, E>();
+        this.small #= heap DenseTileSmall<LA, RB, Epi, E>();
         this.stacks #= heap DenseStack<LA, RB, Epi, E>();
         this.piece = null;
         this.none #= heap KernelBuffer<E>((uint64) 1L);
@@ -64,7 +64,7 @@ public final class DenseProductPlan<LA, RB, Epi, E> implements ProductPlan<E> {
         if (this.takesWide(m, n, k)) { this.wide.run(s, c, a, b, m, n, k, bound); return; }
         KernelBuffer<E> read = bound;
         if (read == null) { read = this.none; }
-        this.plain.runOn(s, c, a, b, m, n, k, 1L, read, this.piece);
+        this.small.runOn(s, c, a, b, m, n, k, read, this.piece);
     }
 
     public void runStack(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, int64 batch) {
