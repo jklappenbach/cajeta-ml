@@ -1,0 +1,219 @@
+package dev.cajeta.ml.kernels.gemm.dense;
+
+import cajeta.lang.String;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.ShapeFilter;
+import cajeta.xpu.ShapeProbe;
+import dev.cajeta.ml.kernels.Copy;
+import dev.cajeta.ml.kernels.Gemm;
+import dev.cajeta.ml.kernels.tune.TileFamily;
+import dev.cajeta.ml.kernels.tune.TileShape;
+
+/**
+ * A prepared dense product (kernel-patterns spec 17): `c` (m x n) = the epilogue `Epi` of `a` . `b` over K, the left
+ * operand read through stager `LA` and the right through `RB`. It runs every shape, splits K where the output has
+ * few tiles, and owns its partial planes, its scratch and its choices. A right operand stored along K has two
+ * members: read in place, or copied to the other layout in the plan's scratch for the as-stored tile (17.2.1).
+ */
+public final class DenseProduct<LA, RB, Epi, E> {
+    /** The member that reads both operands in place. */
+    public static final int32 IN_PLACE = 0;
+    /** The member that copies the right operand to the other layout first. */
+    public static final int32 TURNED = 1;
+    DenseTile128<LA, RB, Epi, E> whole;
+    DenseTile128<LA, RB, Plain, E> sliced;
+    DenseTile128<LA, Across, Epi, E> turned;
+    DenseTile128<LA, Across, Plain, E> turnedSliced;
+    DenseJoin<Epi, E> joined;
+    Epi piece;
+    Plain plain;
+    KernelBuffer<E> parts;
+    uint64 partsCap;
+    KernelBuffer<E> turnedB;
+    uint64 turnedCap;
+    KernelBuffer<E> none;
+    TileFamily<DenseMember> family;
+    String dir;
+    int64 timed;
+
+    public DenseProduct() {
+        this.whole #= heap DenseTile128<LA, RB, Epi, E>();
+        this.sliced #= heap DenseTile128<LA, RB, Plain, E>();
+        this.turned #= heap DenseTile128<LA, Across, Epi, E>();
+        this.turnedSliced #= heap DenseTile128<LA, Across, Plain, E>();
+        this.joined #= heap DenseJoin<Epi, E>();
+        this.piece = null;
+        this.plain = null;
+        this.parts #= heap KernelBuffer<E>((uint64) 64L);
+        this.partsCap = (uint64) 64L;
+        this.turnedB #= heap KernelBuffer<E>((uint64) 64L);
+        this.turnedCap = (uint64) 64L;
+        this.none #= heap KernelBuffer<E>((uint64) 1L);
+        String first #= this.whole.kernel();
+        this.family #= heap TileFamily<DenseMember>("dense-" + first);
+        this.family.add(#heap DenseMember(first));
+        if (RB.turns() == 1) {
+            String second #= this.turned.kernel();
+            this.family.add(#heap DenseMember(second));
+        }
+        this.dir #= "".clone();
+        this.timed = 0L;
+    }
+
+    /** Keeps `p`, an epilogue made at a call with the values it captured; the runs that follow pass it to the kernels. */
+    public void hold(Epi p) { this.piece #= p; }
+
+    /** The kernel an unsplit product reads in place with. */
+    public #String kernel() { return this.whole.kernel(); }
+
+    /** Keeps this plan's choices in `d` ("" for no store: the fixed rule, untimed) and drops what it remembers. */
+    public void setTuneDir(String d) {
+        this.dir #= d.clone();
+        this.family.forget();
+    }
+
+    /** Member timings this plan has run. */
+    public int64 timings() { return this.timed; }
+
+    /** Slices of K an m x n x k product runs in: the fixed rule. */
+    public uint32 slices(int64 m, int64 n, int64 k) { return Gemm.splitsFor(m, n, k); }
+
+    /**
+     * The member an m x n x k product runs: what {@link #resolve} settled, else the fixed rule, which copies the right
+     * operand where the output has 4096 rows or more and the copy is a small share of the product.
+     */
+    public int32 member(int64 m, int64 n, int64 k) {
+        if (RB.turns() == 0) { return DenseProduct.IN_PLACE; }
+        int32 kept = this.family.remembered(m, n, k);
+        if (kept >= 0) { return kept; }
+        if (m >= 4096L) { return DenseProduct.TURNED; }
+        return DenseProduct.IN_PLACE;
+    }
+
+    /**
+     * Settles the member for m x n x k under a tune store: the first call times the members on `a` and `b` and keeps
+     * the winner under the device and the build; later calls, here or in another process, read it. It synchronizes
+     * `s` when it times, and does nothing with no store or one member.
+     */
+    public void resolve(KernelStream s, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k) {
+        if (RB.turns() == 0 || this.dir.byteLength() == 0) { return; }
+        if (this.family.remembered(m, n, k) >= 0) { return; }
+        ShapeFilter flt #= this.family.filterFor(m, n, k);
+        DenseProbe<LA, RB, Epi, E> probe = heap DenseProbe<LA, RB, Epi, E>(this, flt, s, a, b, m, n, k);
+        this.family.chooseWith(this.dir, flt, probe, m, n, k);
+        this.timed = this.timed + (int64) probe.timed;
+    }
+
+    /** How many members survive the feasibility filter at m x n x k (one means a choice needs no timing). */
+    public int32 survivors(int64 m, int64 n, int64 k) {
+        ShapeFilter flt #= this.family.filterFor(m, n, k);
+        return flt.survivorCount();
+    }
+
+    /** The index of the member registered as `kernel`. */
+    int32 indexOf(String kernel) { return this.family.indexOf(kernel); }
+
+    /** `c` = the epilogue of `a` . `b`, `aux` the epilogue's bound buffer (null where it reads none); queued on `s`; makes no selection. */
+    public void run(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, KernelBuffer<E> aux) {
+        this.runAs(this.member(m, n, k), s, c, a, b, m, n, k, aux, this.slices(m, n, k));
+    }
+
+    /** {@link #run} with K in `splits` slices joined in slice order; 1 runs the tile alone. */
+    public void runIn(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, KernelBuffer<E> aux, uint32 splits) {
+        this.runAs(this.member(m, n, k), s, c, a, b, m, n, k, aux, splits);
+    }
+
+    /** {@link #runIn} through member `which` ({@link #IN_PLACE} or {@link #TURNED}). */
+    public void runAs(int32 which, KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, KernelBuffer<E> aux, uint32 splits) {
+        KernelBuffer<E> bound = aux;
+        if (bound == null) { bound = this.none; }
+        KernelBuffer<E> right = b;
+        if (which == DenseProduct.TURNED) {
+            uint64 room = (uint64) k * (uint64) n;
+            if (room > this.turnedCap) {
+                s.sync();
+                this.turnedB #= heap KernelBuffer<E>(room);
+                this.turnedCap = room;
+            }
+            int64[] dims = [k, n];
+            int64[] from = [1L, k];
+            int64[] to = [n, 1L];
+            Copy.stridedOn<E>(s, this.turnedB, b, dims, from, to, 0L, 0L);
+            right = this.turnedB;
+        }
+        if (splits <= (uint32) 1) {
+            if (which == DenseProduct.TURNED) { this.turned.runOn(s, c, a, right, m, n, k, bound, this.piece); }
+            else { this.whole.runOn(s, c, a, right, m, n, k, bound, this.piece); }
+            return;
+        }
+        uint32 uk = (uint32) k;
+        uint32 chunk = ((uk + splits - 1) / splits + 15) / 16 * 16;
+        uint32 used = (uk + chunk - 1) / chunk;
+        uint64 need = (uint64) m * (uint64) n * (uint64) used;
+        if (need > this.partsCap) {
+            s.sync();
+            this.parts #= heap KernelBuffer<E>(need);
+            this.partsCap = need;
+        }
+        if (which == DenseProduct.TURNED) { this.turnedSliced.runSlices(s, this.parts, a, right, m, n, k, chunk, used, this.none, this.plain); }
+        else { this.sliced.runSlices(s, this.parts, a, right, m, n, k, chunk, used, this.none, this.plain); }
+        this.joined.runOn(s, c, this.parts, m, n, used, bound, this.piece);
+    }
+}
+
+/** A dense product member: its registered kernel, on the 128 x 128 tile of 256 threads, at every shape. */
+final class DenseMember implements TileShape {
+    String kn;
+    public DenseMember(String kn) { this.kn #= kn.clone(); }
+    public #String kernel() { return this.kn.clone(); }
+    public int32 tileM() { return 128; }
+    public int32 tileN() { return 128; }
+    public int32 threads() { return 256; }
+    public boolean fits(int64 rows, int64 outDim, int64 cols) { return true; }
+}
+
+/** Times one surviving member of a dense product on its own operands, into scratch. */
+final class DenseProbe<LA, RB, Epi, E> implements ShapeProbe {
+    DenseProduct<LA, RB, Epi, E> plan;
+    ShapeFilter filter;
+    KernelStream stream;
+    KernelBuffer<E> a;
+    KernelBuffer<E> b;
+    KernelBuffer<E> c;
+    int64 m;
+    int64 n;
+    int64 k;
+    public int32 timed = 0;
+    /** Launches a timing runs back to back, so one launch's floor does not decide a choice. */
+    static final int32 REPS = 6;
+
+    public DenseProbe(^DenseProduct<LA, RB, Epi, E> plan, ^ShapeFilter filter, ^KernelStream stream, ^KernelBuffer<E> a, ^KernelBuffer<E> b, int64 m, int64 n, int64 k) {
+        this.plan = plan;
+        this.filter = filter;
+        this.stream = stream;
+        this.a = a;
+        this.b = b;
+        this.m = m;
+        this.n = n;
+        this.k = k;
+        this.c #= heap KernelBuffer<E>((uint64) (m * n));
+    }
+
+    public int64 timeNanos(int32 i) {
+        this.timed = this.timed + 1;
+        int32 which = this.plan.indexOf(this.filter.survivor(i).candidate.kernel);
+        uint32 splits = this.plan.slices(this.m, this.n, this.k);
+        this.plan.runAs(which, this.stream, this.c, this.a, this.b, this.m, this.n, this.k, this.c, splits);
+        this.stream.sync();
+        int64 t0 = Clock.nanoTime();
+        int32 r = 0;
+        while (r < DenseProbe.REPS) {
+            this.plan.runAs(which, this.stream, this.c, this.a, this.b, this.m, this.n, this.k, this.c, splits);
+            r = r + 1;
+        }
+        this.stream.sync();
+        return Clock.nanoTime() - t0;
+    }
+}

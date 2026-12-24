@@ -1,0 +1,482 @@
+package dev.cajeta.ml.kernels.gemm.dense;
+
+import cajeta.lang.Math;
+import cajeta.lang.String;
+import cajeta.xpu.Barrier;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Occupancy;
+import cajeta.xpu.Shared;
+import cajeta.xpu.Workgroup;
+
+/**
+ * The dense product's wide lanes tile (kernel-patterns spec 17): `c` (m x n) = the epilogue `Epi` of `a` . `b` over a
+ * shared dimension `k`, the left operand read through stager `LA` and the right through `RB`, at element `E`.
+ * `Gemm.gemmTiled128`'s body with the operand reads and the store handed to the pieces. A workgroup past the
+ * first set of tiles works the next slice of `kChunk` along K into the next plane of `c`.
+ */
+public final class DenseTile128<LA, RB, Epi, E> {
+    public DenseTile128() { return; }
+
+    /** The bound cell at `at` where the epilogue reads one, else zero. */
+    @Device
+    static float32 cellOf(KernelBuffer<E> aux, uint32 at) {
+        if (Epi.cells() == 1) { return (float32) aux[at]; }
+        return 0.0f;
+    }
+
+    @Kernel
+    @Occupancy(maxThreads = 256)
+    public static void tile(KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, uint32 m, uint32 n, uint32 k, uint32 kChunk, KernelBuffer<E> aux, Epi p) {
+        Shared<float32> sa = shared float32[2112];
+        Shared<float32> sb = shared float32[2112];
+        uint32 t = KernelThread.x();
+        uint32 tx = t % 16;
+        uint32 ty = t / 16;
+        uint32 ntiles = (n + 127) / 128;
+        uint32 tilesAll = ((m + 127) / 128) * ntiles;
+        uint32 sp = Workgroup.x() / tilesAll;
+        uint32 wid = Workgroup.x() - sp * tilesAll;
+        uint32 kBeg = sp * kChunk;
+        uint32 kEnd = kBeg + kChunk;
+        if (kEnd > k) { kEnd = k; }
+        uint32 plane = sp * m * n;
+        uint32 mi = wid / ntiles;
+        uint32 nj = wid - mi * ntiles;
+        uint32 m0 = mi * 128;
+        uint32 n0 = nj * 128;
+        float32 c00 = 0.0f;
+        float32 c01 = 0.0f;
+        float32 c02 = 0.0f;
+        float32 c03 = 0.0f;
+        float32 c04 = 0.0f;
+        float32 c05 = 0.0f;
+        float32 c06 = 0.0f;
+        float32 c07 = 0.0f;
+        float32 c10 = 0.0f;
+        float32 c11 = 0.0f;
+        float32 c12 = 0.0f;
+        float32 c13 = 0.0f;
+        float32 c14 = 0.0f;
+        float32 c15 = 0.0f;
+        float32 c16 = 0.0f;
+        float32 c17 = 0.0f;
+        float32 c20 = 0.0f;
+        float32 c21 = 0.0f;
+        float32 c22 = 0.0f;
+        float32 c23 = 0.0f;
+        float32 c24 = 0.0f;
+        float32 c25 = 0.0f;
+        float32 c26 = 0.0f;
+        float32 c27 = 0.0f;
+        float32 c30 = 0.0f;
+        float32 c31 = 0.0f;
+        float32 c32 = 0.0f;
+        float32 c33 = 0.0f;
+        float32 c34 = 0.0f;
+        float32 c35 = 0.0f;
+        float32 c36 = 0.0f;
+        float32 c37 = 0.0f;
+        float32 c40 = 0.0f;
+        float32 c41 = 0.0f;
+        float32 c42 = 0.0f;
+        float32 c43 = 0.0f;
+        float32 c44 = 0.0f;
+        float32 c45 = 0.0f;
+        float32 c46 = 0.0f;
+        float32 c47 = 0.0f;
+        float32 c50 = 0.0f;
+        float32 c51 = 0.0f;
+        float32 c52 = 0.0f;
+        float32 c53 = 0.0f;
+        float32 c54 = 0.0f;
+        float32 c55 = 0.0f;
+        float32 c56 = 0.0f;
+        float32 c57 = 0.0f;
+        float32 c60 = 0.0f;
+        float32 c61 = 0.0f;
+        float32 c62 = 0.0f;
+        float32 c63 = 0.0f;
+        float32 c64 = 0.0f;
+        float32 c65 = 0.0f;
+        float32 c66 = 0.0f;
+        float32 c67 = 0.0f;
+        float32 c70 = 0.0f;
+        float32 c71 = 0.0f;
+        float32 c72 = 0.0f;
+        float32 c73 = 0.0f;
+        float32 c74 = 0.0f;
+        float32 c75 = 0.0f;
+        float32 c76 = 0.0f;
+        float32 c77 = 0.0f;
+        boolean wide = m0 + 128 <= m && n0 + 128 <= n && LA.aligned(m, k) && RB.aligned(n, k);
+        uint32 kFull = kBeg;
+        if (wide) { kFull = kBeg + ((kEnd - kBeg) / 16) * 16; }
+        uint32 k0 = kBeg;
+        uint32 nsl = (kFull - kBeg) / 16;
+        uint32 ks0 = 0;
+        if (nsl > 0 && kChunk >= k && (k % 1024) == 0) { ks0 = (wid % nsl) * 16; }
+        if (kFull > kBeg) {
+            Vector<E,4> pa0 = a.vload<4>(LA.at(t, 0, m0, kBeg + ks0, m, k));
+            Vector<E,4> pa1 = a.vload<4>(LA.at(t, 1, m0, kBeg + ks0, m, k));
+            Vector<E,4> pb0 = b.vload<4>(RB.at(t, 0, n0, kBeg + ks0, n, k));
+            Vector<E,4> pb1 = b.vload<4>(RB.at(t, 1, n0, kBeg + ks0, n, k));
+            LA.put(sa, (float32) pa0.x, (float32) pa0.y, (float32) pa0.z, (float32) pa0.w, t, 0);
+            LA.put(sa, (float32) pa1.x, (float32) pa1.y, (float32) pa1.z, (float32) pa1.w, t, 1);
+            RB.put(sb, (float32) pb0.x, (float32) pb0.y, (float32) pb0.z, (float32) pb0.w, t, 0);
+            RB.put(sb, (float32) pb1.x, (float32) pb1.y, (float32) pb1.z, (float32) pb1.w, t, 1);
+            Barrier.workgroup();
+            while (k0 < kFull) {
+                uint32 next = k0 + 16;
+                boolean more = next < kFull;
+                uint32 kn = next + ks0;
+                if (kn >= kFull) { kn = kn - (kFull - kBeg); }
+                if (more) {
+                    pa0 = a.vload<4>(LA.at(t, 0, m0, kn, m, k));
+                    pa1 = a.vload<4>(LA.at(t, 1, m0, kn, m, k));
+                    pb0 = b.vload<4>(RB.at(t, 0, n0, kn, n, k));
+                    pb1 = b.vload<4>(RB.at(t, 1, n0, kn, n, k));
+                }
+                uint32 kk = 0;
+                while (kk < 16) {
+                    Vector<float32,4> av0 = sa.vload<4>(kk * 132 + ty * 4);
+                    Vector<float32,4> av1 = sa.vload<4>(kk * 132 + 64 + ty * 4);
+                    Vector<float32,4> bv0 = sb.vload<4>(kk * 132 + tx * 4);
+                    Vector<float32,4> bv1 = sb.vload<4>(kk * 132 + 64 + tx * 4);
+                    float32 a0 = av0.x;
+                    float32 a1 = av0.y;
+                    float32 a2 = av0.z;
+                    float32 a3 = av0.w;
+                    float32 a4 = av1.x;
+                    float32 a5 = av1.y;
+                    float32 a6 = av1.z;
+                    float32 a7 = av1.w;
+                    float32 b0 = bv0.x;
+                    float32 b1 = bv0.y;
+                    float32 b2 = bv0.z;
+                    float32 b3 = bv0.w;
+                    float32 b4 = bv1.x;
+                    float32 b5 = bv1.y;
+                    float32 b6 = bv1.z;
+                    float32 b7 = bv1.w;
+                    c00 = Math.fma(a0, b0, c00);
+                    c01 = Math.fma(a0, b1, c01);
+                    c02 = Math.fma(a0, b2, c02);
+                    c03 = Math.fma(a0, b3, c03);
+                    c04 = Math.fma(a0, b4, c04);
+                    c05 = Math.fma(a0, b5, c05);
+                    c06 = Math.fma(a0, b6, c06);
+                    c07 = Math.fma(a0, b7, c07);
+                    c10 = Math.fma(a1, b0, c10);
+                    c11 = Math.fma(a1, b1, c11);
+                    c12 = Math.fma(a1, b2, c12);
+                    c13 = Math.fma(a1, b3, c13);
+                    c14 = Math.fma(a1, b4, c14);
+                    c15 = Math.fma(a1, b5, c15);
+                    c16 = Math.fma(a1, b6, c16);
+                    c17 = Math.fma(a1, b7, c17);
+                    c20 = Math.fma(a2, b0, c20);
+                    c21 = Math.fma(a2, b1, c21);
+                    c22 = Math.fma(a2, b2, c22);
+                    c23 = Math.fma(a2, b3, c23);
+                    c24 = Math.fma(a2, b4, c24);
+                    c25 = Math.fma(a2, b5, c25);
+                    c26 = Math.fma(a2, b6, c26);
+                    c27 = Math.fma(a2, b7, c27);
+                    c30 = Math.fma(a3, b0, c30);
+                    c31 = Math.fma(a3, b1, c31);
+                    c32 = Math.fma(a3, b2, c32);
+                    c33 = Math.fma(a3, b3, c33);
+                    c34 = Math.fma(a3, b4, c34);
+                    c35 = Math.fma(a3, b5, c35);
+                    c36 = Math.fma(a3, b6, c36);
+                    c37 = Math.fma(a3, b7, c37);
+                    c40 = Math.fma(a4, b0, c40);
+                    c41 = Math.fma(a4, b1, c41);
+                    c42 = Math.fma(a4, b2, c42);
+                    c43 = Math.fma(a4, b3, c43);
+                    c44 = Math.fma(a4, b4, c44);
+                    c45 = Math.fma(a4, b5, c45);
+                    c46 = Math.fma(a4, b6, c46);
+                    c47 = Math.fma(a4, b7, c47);
+                    c50 = Math.fma(a5, b0, c50);
+                    c51 = Math.fma(a5, b1, c51);
+                    c52 = Math.fma(a5, b2, c52);
+                    c53 = Math.fma(a5, b3, c53);
+                    c54 = Math.fma(a5, b4, c54);
+                    c55 = Math.fma(a5, b5, c55);
+                    c56 = Math.fma(a5, b6, c56);
+                    c57 = Math.fma(a5, b7, c57);
+                    c60 = Math.fma(a6, b0, c60);
+                    c61 = Math.fma(a6, b1, c61);
+                    c62 = Math.fma(a6, b2, c62);
+                    c63 = Math.fma(a6, b3, c63);
+                    c64 = Math.fma(a6, b4, c64);
+                    c65 = Math.fma(a6, b5, c65);
+                    c66 = Math.fma(a6, b6, c66);
+                    c67 = Math.fma(a6, b7, c67);
+                    c70 = Math.fma(a7, b0, c70);
+                    c71 = Math.fma(a7, b1, c71);
+                    c72 = Math.fma(a7, b2, c72);
+                    c73 = Math.fma(a7, b3, c73);
+                    c74 = Math.fma(a7, b4, c74);
+                    c75 = Math.fma(a7, b5, c75);
+                    c76 = Math.fma(a7, b6, c76);
+                    c77 = Math.fma(a7, b7, c77);
+                    kk = kk + 1;
+                }
+                Barrier.workgroup();
+                if (more) {
+                    LA.put(sa, (float32) pa0.x, (float32) pa0.y, (float32) pa0.z, (float32) pa0.w, t, 0);
+                    LA.put(sa, (float32) pa1.x, (float32) pa1.y, (float32) pa1.z, (float32) pa1.w, t, 1);
+                    RB.put(sb, (float32) pb0.x, (float32) pb0.y, (float32) pb0.z, (float32) pb0.w, t, 0);
+                    RB.put(sb, (float32) pb1.x, (float32) pb1.y, (float32) pb1.z, (float32) pb1.w, t, 1);
+                    Barrier.workgroup();
+                }
+                k0 = next;
+            }
+        }
+        while (k0 < kEnd) {
+            uint32 idx = t;
+            while (idx < 2048) {
+                uint32 ar = idx / 16;
+                uint32 ak = idx - ar * 16;
+                float32 va = 0.0f;
+                if (m0 + ar < m && k0 + ak < kEnd) { va = (float32) a[LA.cell(m0 + ar, k0 + ak, m, k)]; }
+                sa[ak * 132 + ar] = va;
+                uint32 bk = idx / 128;
+                uint32 bc = idx - bk * 128;
+                float32 vb = 0.0f;
+                if (k0 + bk < kEnd && n0 + bc < n) { vb = (float32) b[RB.cell(n0 + bc, k0 + bk, n, k)]; }
+                sb[bk * 132 + bc] = vb;
+                idx = idx + 256;
+            }
+            Barrier.workgroup();
+            uint32 kk = 0;
+            while (kk < 16) {
+                Vector<float32,4> av0 = sa.vload<4>(kk * 132 + ty * 4);
+                Vector<float32,4> av1 = sa.vload<4>(kk * 132 + 64 + ty * 4);
+                Vector<float32,4> bv0 = sb.vload<4>(kk * 132 + tx * 4);
+                Vector<float32,4> bv1 = sb.vload<4>(kk * 132 + 64 + tx * 4);
+                float32 a0 = av0.x;
+                float32 a1 = av0.y;
+                float32 a2 = av0.z;
+                float32 a3 = av0.w;
+                float32 a4 = av1.x;
+                float32 a5 = av1.y;
+                float32 a6 = av1.z;
+                float32 a7 = av1.w;
+                float32 b0 = bv0.x;
+                float32 b1 = bv0.y;
+                float32 b2 = bv0.z;
+                float32 b3 = bv0.w;
+                float32 b4 = bv1.x;
+                float32 b5 = bv1.y;
+                float32 b6 = bv1.z;
+                float32 b7 = bv1.w;
+                c00 = Math.fma(a0, b0, c00);
+                c01 = Math.fma(a0, b1, c01);
+                c02 = Math.fma(a0, b2, c02);
+                c03 = Math.fma(a0, b3, c03);
+                c04 = Math.fma(a0, b4, c04);
+                c05 = Math.fma(a0, b5, c05);
+                c06 = Math.fma(a0, b6, c06);
+                c07 = Math.fma(a0, b7, c07);
+                c10 = Math.fma(a1, b0, c10);
+                c11 = Math.fma(a1, b1, c11);
+                c12 = Math.fma(a1, b2, c12);
+                c13 = Math.fma(a1, b3, c13);
+                c14 = Math.fma(a1, b4, c14);
+                c15 = Math.fma(a1, b5, c15);
+                c16 = Math.fma(a1, b6, c16);
+                c17 = Math.fma(a1, b7, c17);
+                c20 = Math.fma(a2, b0, c20);
+                c21 = Math.fma(a2, b1, c21);
+                c22 = Math.fma(a2, b2, c22);
+                c23 = Math.fma(a2, b3, c23);
+                c24 = Math.fma(a2, b4, c24);
+                c25 = Math.fma(a2, b5, c25);
+                c26 = Math.fma(a2, b6, c26);
+                c27 = Math.fma(a2, b7, c27);
+                c30 = Math.fma(a3, b0, c30);
+                c31 = Math.fma(a3, b1, c31);
+                c32 = Math.fma(a3, b2, c32);
+                c33 = Math.fma(a3, b3, c33);
+                c34 = Math.fma(a3, b4, c34);
+                c35 = Math.fma(a3, b5, c35);
+                c36 = Math.fma(a3, b6, c36);
+                c37 = Math.fma(a3, b7, c37);
+                c40 = Math.fma(a4, b0, c40);
+                c41 = Math.fma(a4, b1, c41);
+                c42 = Math.fma(a4, b2, c42);
+                c43 = Math.fma(a4, b3, c43);
+                c44 = Math.fma(a4, b4, c44);
+                c45 = Math.fma(a4, b5, c45);
+                c46 = Math.fma(a4, b6, c46);
+                c47 = Math.fma(a4, b7, c47);
+                c50 = Math.fma(a5, b0, c50);
+                c51 = Math.fma(a5, b1, c51);
+                c52 = Math.fma(a5, b2, c52);
+                c53 = Math.fma(a5, b3, c53);
+                c54 = Math.fma(a5, b4, c54);
+                c55 = Math.fma(a5, b5, c55);
+                c56 = Math.fma(a5, b6, c56);
+                c57 = Math.fma(a5, b7, c57);
+                c60 = Math.fma(a6, b0, c60);
+                c61 = Math.fma(a6, b1, c61);
+                c62 = Math.fma(a6, b2, c62);
+                c63 = Math.fma(a6, b3, c63);
+                c64 = Math.fma(a6, b4, c64);
+                c65 = Math.fma(a6, b5, c65);
+                c66 = Math.fma(a6, b6, c66);
+                c67 = Math.fma(a6, b7, c67);
+                c70 = Math.fma(a7, b0, c70);
+                c71 = Math.fma(a7, b1, c71);
+                c72 = Math.fma(a7, b2, c72);
+                c73 = Math.fma(a7, b3, c73);
+                c74 = Math.fma(a7, b4, c74);
+                c75 = Math.fma(a7, b5, c75);
+                c76 = Math.fma(a7, b6, c76);
+                c77 = Math.fma(a7, b7, c77);
+                kk = kk + 1;
+            }
+            Barrier.workgroup();
+            k0 = k0 + 16;
+        }
+        uint32 r0 = m0 + ty * 4 + 0;
+        uint32 r1 = m0 + ty * 4 + 1;
+        uint32 r2 = m0 + ty * 4 + 2;
+        uint32 r3 = m0 + ty * 4 + 3;
+        uint32 r4 = m0 + 64 + ty * 4 + 0;
+        uint32 r5 = m0 + 64 + ty * 4 + 1;
+        uint32 r6 = m0 + 64 + ty * 4 + 2;
+        uint32 r7 = m0 + 64 + ty * 4 + 3;
+        uint32 q0 = n0 + tx * 4 + 0;
+        uint32 q1 = n0 + tx * 4 + 1;
+        uint32 q2 = n0 + tx * 4 + 2;
+        uint32 q3 = n0 + tx * 4 + 3;
+        uint32 q4 = n0 + 64 + tx * 4 + 0;
+        uint32 q5 = n0 + 64 + tx * 4 + 1;
+        uint32 q6 = n0 + 64 + tx * 4 + 2;
+        uint32 q7 = n0 + 64 + tx * 4 + 3;
+        float32 bq0 = 0.0f;
+        if (Epi.columns() == 1 && q0 < n) { bq0 = (float32) aux[q0]; }
+        float32 bq1 = 0.0f;
+        if (Epi.columns() == 1 && q1 < n) { bq1 = (float32) aux[q1]; }
+        float32 bq2 = 0.0f;
+        if (Epi.columns() == 1 && q2 < n) { bq2 = (float32) aux[q2]; }
+        float32 bq3 = 0.0f;
+        if (Epi.columns() == 1 && q3 < n) { bq3 = (float32) aux[q3]; }
+        float32 bq4 = 0.0f;
+        if (Epi.columns() == 1 && q4 < n) { bq4 = (float32) aux[q4]; }
+        float32 bq5 = 0.0f;
+        if (Epi.columns() == 1 && q5 < n) { bq5 = (float32) aux[q5]; }
+        float32 bq6 = 0.0f;
+        if (Epi.columns() == 1 && q6 < n) { bq6 = (float32) aux[q6]; }
+        float32 bq7 = 0.0f;
+        if (Epi.columns() == 1 && q7 < n) { bq7 = (float32) aux[q7]; }
+        if (m0 + 128 <= m && n0 + 128 <= n && (n % 4) == 0) {
+            c.vstore(plane + r0 * n + q0, heap Vector<E,4>((E) p.apply(c00, bq0, DenseTile128.cellOf(aux, r0 * n + q0)), (E) p.apply(c01, bq1, DenseTile128.cellOf(aux, r0 * n + q1)), (E) p.apply(c02, bq2, DenseTile128.cellOf(aux, r0 * n + q2)), (E) p.apply(c03, bq3, DenseTile128.cellOf(aux, r0 * n + q3))), align: 16);
+            c.vstore(plane + r0 * n + q4, heap Vector<E,4>((E) p.apply(c04, bq4, DenseTile128.cellOf(aux, r0 * n + q4)), (E) p.apply(c05, bq5, DenseTile128.cellOf(aux, r0 * n + q5)), (E) p.apply(c06, bq6, DenseTile128.cellOf(aux, r0 * n + q6)), (E) p.apply(c07, bq7, DenseTile128.cellOf(aux, r0 * n + q7))), align: 16);
+            c.vstore(plane + r1 * n + q0, heap Vector<E,4>((E) p.apply(c10, bq0, DenseTile128.cellOf(aux, r1 * n + q0)), (E) p.apply(c11, bq1, DenseTile128.cellOf(aux, r1 * n + q1)), (E) p.apply(c12, bq2, DenseTile128.cellOf(aux, r1 * n + q2)), (E) p.apply(c13, bq3, DenseTile128.cellOf(aux, r1 * n + q3))), align: 16);
+            c.vstore(plane + r1 * n + q4, heap Vector<E,4>((E) p.apply(c14, bq4, DenseTile128.cellOf(aux, r1 * n + q4)), (E) p.apply(c15, bq5, DenseTile128.cellOf(aux, r1 * n + q5)), (E) p.apply(c16, bq6, DenseTile128.cellOf(aux, r1 * n + q6)), (E) p.apply(c17, bq7, DenseTile128.cellOf(aux, r1 * n + q7))), align: 16);
+            c.vstore(plane + r2 * n + q0, heap Vector<E,4>((E) p.apply(c20, bq0, DenseTile128.cellOf(aux, r2 * n + q0)), (E) p.apply(c21, bq1, DenseTile128.cellOf(aux, r2 * n + q1)), (E) p.apply(c22, bq2, DenseTile128.cellOf(aux, r2 * n + q2)), (E) p.apply(c23, bq3, DenseTile128.cellOf(aux, r2 * n + q3))), align: 16);
+            c.vstore(plane + r2 * n + q4, heap Vector<E,4>((E) p.apply(c24, bq4, DenseTile128.cellOf(aux, r2 * n + q4)), (E) p.apply(c25, bq5, DenseTile128.cellOf(aux, r2 * n + q5)), (E) p.apply(c26, bq6, DenseTile128.cellOf(aux, r2 * n + q6)), (E) p.apply(c27, bq7, DenseTile128.cellOf(aux, r2 * n + q7))), align: 16);
+            c.vstore(plane + r3 * n + q0, heap Vector<E,4>((E) p.apply(c30, bq0, DenseTile128.cellOf(aux, r3 * n + q0)), (E) p.apply(c31, bq1, DenseTile128.cellOf(aux, r3 * n + q1)), (E) p.apply(c32, bq2, DenseTile128.cellOf(aux, r3 * n + q2)), (E) p.apply(c33, bq3, DenseTile128.cellOf(aux, r3 * n + q3))), align: 16);
+            c.vstore(plane + r3 * n + q4, heap Vector<E,4>((E) p.apply(c34, bq4, DenseTile128.cellOf(aux, r3 * n + q4)), (E) p.apply(c35, bq5, DenseTile128.cellOf(aux, r3 * n + q5)), (E) p.apply(c36, bq6, DenseTile128.cellOf(aux, r3 * n + q6)), (E) p.apply(c37, bq7, DenseTile128.cellOf(aux, r3 * n + q7))), align: 16);
+            c.vstore(plane + r4 * n + q0, heap Vector<E,4>((E) p.apply(c40, bq0, DenseTile128.cellOf(aux, r4 * n + q0)), (E) p.apply(c41, bq1, DenseTile128.cellOf(aux, r4 * n + q1)), (E) p.apply(c42, bq2, DenseTile128.cellOf(aux, r4 * n + q2)), (E) p.apply(c43, bq3, DenseTile128.cellOf(aux, r4 * n + q3))), align: 16);
+            c.vstore(plane + r4 * n + q4, heap Vector<E,4>((E) p.apply(c44, bq4, DenseTile128.cellOf(aux, r4 * n + q4)), (E) p.apply(c45, bq5, DenseTile128.cellOf(aux, r4 * n + q5)), (E) p.apply(c46, bq6, DenseTile128.cellOf(aux, r4 * n + q6)), (E) p.apply(c47, bq7, DenseTile128.cellOf(aux, r4 * n + q7))), align: 16);
+            c.vstore(plane + r5 * n + q0, heap Vector<E,4>((E) p.apply(c50, bq0, DenseTile128.cellOf(aux, r5 * n + q0)), (E) p.apply(c51, bq1, DenseTile128.cellOf(aux, r5 * n + q1)), (E) p.apply(c52, bq2, DenseTile128.cellOf(aux, r5 * n + q2)), (E) p.apply(c53, bq3, DenseTile128.cellOf(aux, r5 * n + q3))), align: 16);
+            c.vstore(plane + r5 * n + q4, heap Vector<E,4>((E) p.apply(c54, bq4, DenseTile128.cellOf(aux, r5 * n + q4)), (E) p.apply(c55, bq5, DenseTile128.cellOf(aux, r5 * n + q5)), (E) p.apply(c56, bq6, DenseTile128.cellOf(aux, r5 * n + q6)), (E) p.apply(c57, bq7, DenseTile128.cellOf(aux, r5 * n + q7))), align: 16);
+            c.vstore(plane + r6 * n + q0, heap Vector<E,4>((E) p.apply(c60, bq0, DenseTile128.cellOf(aux, r6 * n + q0)), (E) p.apply(c61, bq1, DenseTile128.cellOf(aux, r6 * n + q1)), (E) p.apply(c62, bq2, DenseTile128.cellOf(aux, r6 * n + q2)), (E) p.apply(c63, bq3, DenseTile128.cellOf(aux, r6 * n + q3))), align: 16);
+            c.vstore(plane + r6 * n + q4, heap Vector<E,4>((E) p.apply(c64, bq4, DenseTile128.cellOf(aux, r6 * n + q4)), (E) p.apply(c65, bq5, DenseTile128.cellOf(aux, r6 * n + q5)), (E) p.apply(c66, bq6, DenseTile128.cellOf(aux, r6 * n + q6)), (E) p.apply(c67, bq7, DenseTile128.cellOf(aux, r6 * n + q7))), align: 16);
+            c.vstore(plane + r7 * n + q0, heap Vector<E,4>((E) p.apply(c70, bq0, DenseTile128.cellOf(aux, r7 * n + q0)), (E) p.apply(c71, bq1, DenseTile128.cellOf(aux, r7 * n + q1)), (E) p.apply(c72, bq2, DenseTile128.cellOf(aux, r7 * n + q2)), (E) p.apply(c73, bq3, DenseTile128.cellOf(aux, r7 * n + q3))), align: 16);
+            c.vstore(plane + r7 * n + q4, heap Vector<E,4>((E) p.apply(c74, bq4, DenseTile128.cellOf(aux, r7 * n + q4)), (E) p.apply(c75, bq5, DenseTile128.cellOf(aux, r7 * n + q5)), (E) p.apply(c76, bq6, DenseTile128.cellOf(aux, r7 * n + q6)), (E) p.apply(c77, bq7, DenseTile128.cellOf(aux, r7 * n + q7))), align: 16);
+        } else {
+            if (r0 < m && q0 < n) { c[plane + r0 * n + q0] = (E) p.apply(c00, bq0, DenseTile128.cellOf(aux, r0 * n + q0)); }
+            if (r0 < m && q1 < n) { c[plane + r0 * n + q1] = (E) p.apply(c01, bq1, DenseTile128.cellOf(aux, r0 * n + q1)); }
+            if (r0 < m && q2 < n) { c[plane + r0 * n + q2] = (E) p.apply(c02, bq2, DenseTile128.cellOf(aux, r0 * n + q2)); }
+            if (r0 < m && q3 < n) { c[plane + r0 * n + q3] = (E) p.apply(c03, bq3, DenseTile128.cellOf(aux, r0 * n + q3)); }
+            if (r0 < m && q4 < n) { c[plane + r0 * n + q4] = (E) p.apply(c04, bq4, DenseTile128.cellOf(aux, r0 * n + q4)); }
+            if (r0 < m && q5 < n) { c[plane + r0 * n + q5] = (E) p.apply(c05, bq5, DenseTile128.cellOf(aux, r0 * n + q5)); }
+            if (r0 < m && q6 < n) { c[plane + r0 * n + q6] = (E) p.apply(c06, bq6, DenseTile128.cellOf(aux, r0 * n + q6)); }
+            if (r0 < m && q7 < n) { c[plane + r0 * n + q7] = (E) p.apply(c07, bq7, DenseTile128.cellOf(aux, r0 * n + q7)); }
+            if (r1 < m && q0 < n) { c[plane + r1 * n + q0] = (E) p.apply(c10, bq0, DenseTile128.cellOf(aux, r1 * n + q0)); }
+            if (r1 < m && q1 < n) { c[plane + r1 * n + q1] = (E) p.apply(c11, bq1, DenseTile128.cellOf(aux, r1 * n + q1)); }
+            if (r1 < m && q2 < n) { c[plane + r1 * n + q2] = (E) p.apply(c12, bq2, DenseTile128.cellOf(aux, r1 * n + q2)); }
+            if (r1 < m && q3 < n) { c[plane + r1 * n + q3] = (E) p.apply(c13, bq3, DenseTile128.cellOf(aux, r1 * n + q3)); }
+            if (r1 < m && q4 < n) { c[plane + r1 * n + q4] = (E) p.apply(c14, bq4, DenseTile128.cellOf(aux, r1 * n + q4)); }
+            if (r1 < m && q5 < n) { c[plane + r1 * n + q5] = (E) p.apply(c15, bq5, DenseTile128.cellOf(aux, r1 * n + q5)); }
+            if (r1 < m && q6 < n) { c[plane + r1 * n + q6] = (E) p.apply(c16, bq6, DenseTile128.cellOf(aux, r1 * n + q6)); }
+            if (r1 < m && q7 < n) { c[plane + r1 * n + q7] = (E) p.apply(c17, bq7, DenseTile128.cellOf(aux, r1 * n + q7)); }
+            if (r2 < m && q0 < n) { c[plane + r2 * n + q0] = (E) p.apply(c20, bq0, DenseTile128.cellOf(aux, r2 * n + q0)); }
+            if (r2 < m && q1 < n) { c[plane + r2 * n + q1] = (E) p.apply(c21, bq1, DenseTile128.cellOf(aux, r2 * n + q1)); }
+            if (r2 < m && q2 < n) { c[plane + r2 * n + q2] = (E) p.apply(c22, bq2, DenseTile128.cellOf(aux, r2 * n + q2)); }
+            if (r2 < m && q3 < n) { c[plane + r2 * n + q3] = (E) p.apply(c23, bq3, DenseTile128.cellOf(aux, r2 * n + q3)); }
+            if (r2 < m && q4 < n) { c[plane + r2 * n + q4] = (E) p.apply(c24, bq4, DenseTile128.cellOf(aux, r2 * n + q4)); }
+            if (r2 < m && q5 < n) { c[plane + r2 * n + q5] = (E) p.apply(c25, bq5, DenseTile128.cellOf(aux, r2 * n + q5)); }
+            if (r2 < m && q6 < n) { c[plane + r2 * n + q6] = (E) p.apply(c26, bq6, DenseTile128.cellOf(aux, r2 * n + q6)); }
+            if (r2 < m && q7 < n) { c[plane + r2 * n + q7] = (E) p.apply(c27, bq7, DenseTile128.cellOf(aux, r2 * n + q7)); }
+            if (r3 < m && q0 < n) { c[plane + r3 * n + q0] = (E) p.apply(c30, bq0, DenseTile128.cellOf(aux, r3 * n + q0)); }
+            if (r3 < m && q1 < n) { c[plane + r3 * n + q1] = (E) p.apply(c31, bq1, DenseTile128.cellOf(aux, r3 * n + q1)); }
+            if (r3 < m && q2 < n) { c[plane + r3 * n + q2] = (E) p.apply(c32, bq2, DenseTile128.cellOf(aux, r3 * n + q2)); }
+            if (r3 < m && q3 < n) { c[plane + r3 * n + q3] = (E) p.apply(c33, bq3, DenseTile128.cellOf(aux, r3 * n + q3)); }
+            if (r3 < m && q4 < n) { c[plane + r3 * n + q4] = (E) p.apply(c34, bq4, DenseTile128.cellOf(aux, r3 * n + q4)); }
+            if (r3 < m && q5 < n) { c[plane + r3 * n + q5] = (E) p.apply(c35, bq5, DenseTile128.cellOf(aux, r3 * n + q5)); }
+            if (r3 < m && q6 < n) { c[plane + r3 * n + q6] = (E) p.apply(c36, bq6, DenseTile128.cellOf(aux, r3 * n + q6)); }
+            if (r3 < m && q7 < n) { c[plane + r3 * n + q7] = (E) p.apply(c37, bq7, DenseTile128.cellOf(aux, r3 * n + q7)); }
+            if (r4 < m && q0 < n) { c[plane + r4 * n + q0] = (E) p.apply(c40, bq0, DenseTile128.cellOf(aux, r4 * n + q0)); }
+            if (r4 < m && q1 < n) { c[plane + r4 * n + q1] = (E) p.apply(c41, bq1, DenseTile128.cellOf(aux, r4 * n + q1)); }
+            if (r4 < m && q2 < n) { c[plane + r4 * n + q2] = (E) p.apply(c42, bq2, DenseTile128.cellOf(aux, r4 * n + q2)); }
+            if (r4 < m && q3 < n) { c[plane + r4 * n + q3] = (E) p.apply(c43, bq3, DenseTile128.cellOf(aux, r4 * n + q3)); }
+            if (r4 < m && q4 < n) { c[plane + r4 * n + q4] = (E) p.apply(c44, bq4, DenseTile128.cellOf(aux, r4 * n + q4)); }
+            if (r4 < m && q5 < n) { c[plane + r4 * n + q5] = (E) p.apply(c45, bq5, DenseTile128.cellOf(aux, r4 * n + q5)); }
+            if (r4 < m && q6 < n) { c[plane + r4 * n + q6] = (E) p.apply(c46, bq6, DenseTile128.cellOf(aux, r4 * n + q6)); }
+            if (r4 < m && q7 < n) { c[plane + r4 * n + q7] = (E) p.apply(c47, bq7, DenseTile128.cellOf(aux, r4 * n + q7)); }
+            if (r5 < m && q0 < n) { c[plane + r5 * n + q0] = (E) p.apply(c50, bq0, DenseTile128.cellOf(aux, r5 * n + q0)); }
+            if (r5 < m && q1 < n) { c[plane + r5 * n + q1] = (E) p.apply(c51, bq1, DenseTile128.cellOf(aux, r5 * n + q1)); }
+            if (r5 < m && q2 < n) { c[plane + r5 * n + q2] = (E) p.apply(c52, bq2, DenseTile128.cellOf(aux, r5 * n + q2)); }
+            if (r5 < m && q3 < n) { c[plane + r5 * n + q3] = (E) p.apply(c53, bq3, DenseTile128.cellOf(aux, r5 * n + q3)); }
+            if (r5 < m && q4 < n) { c[plane + r5 * n + q4] = (E) p.apply(c54, bq4, DenseTile128.cellOf(aux, r5 * n + q4)); }
+            if (r5 < m && q5 < n) { c[plane + r5 * n + q5] = (E) p.apply(c55, bq5, DenseTile128.cellOf(aux, r5 * n + q5)); }
+            if (r5 < m && q6 < n) { c[plane + r5 * n + q6] = (E) p.apply(c56, bq6, DenseTile128.cellOf(aux, r5 * n + q6)); }
+            if (r5 < m && q7 < n) { c[plane + r5 * n + q7] = (E) p.apply(c57, bq7, DenseTile128.cellOf(aux, r5 * n + q7)); }
+            if (r6 < m && q0 < n) { c[plane + r6 * n + q0] = (E) p.apply(c60, bq0, DenseTile128.cellOf(aux, r6 * n + q0)); }
+            if (r6 < m && q1 < n) { c[plane + r6 * n + q1] = (E) p.apply(c61, bq1, DenseTile128.cellOf(aux, r6 * n + q1)); }
+            if (r6 < m && q2 < n) { c[plane + r6 * n + q2] = (E) p.apply(c62, bq2, DenseTile128.cellOf(aux, r6 * n + q2)); }
+            if (r6 < m && q3 < n) { c[plane + r6 * n + q3] = (E) p.apply(c63, bq3, DenseTile128.cellOf(aux, r6 * n + q3)); }
+            if (r6 < m && q4 < n) { c[plane + r6 * n + q4] = (E) p.apply(c64, bq4, DenseTile128.cellOf(aux, r6 * n + q4)); }
+            if (r6 < m && q5 < n) { c[plane + r6 * n + q5] = (E) p.apply(c65, bq5, DenseTile128.cellOf(aux, r6 * n + q5)); }
+            if (r6 < m && q6 < n) { c[plane + r6 * n + q6] = (E) p.apply(c66, bq6, DenseTile128.cellOf(aux, r6 * n + q6)); }
+            if (r6 < m && q7 < n) { c[plane + r6 * n + q7] = (E) p.apply(c67, bq7, DenseTile128.cellOf(aux, r6 * n + q7)); }
+            if (r7 < m && q0 < n) { c[plane + r7 * n + q0] = (E) p.apply(c70, bq0, DenseTile128.cellOf(aux, r7 * n + q0)); }
+            if (r7 < m && q1 < n) { c[plane + r7 * n + q1] = (E) p.apply(c71, bq1, DenseTile128.cellOf(aux, r7 * n + q1)); }
+            if (r7 < m && q2 < n) { c[plane + r7 * n + q2] = (E) p.apply(c72, bq2, DenseTile128.cellOf(aux, r7 * n + q2)); }
+            if (r7 < m && q3 < n) { c[plane + r7 * n + q3] = (E) p.apply(c73, bq3, DenseTile128.cellOf(aux, r7 * n + q3)); }
+            if (r7 < m && q4 < n) { c[plane + r7 * n + q4] = (E) p.apply(c74, bq4, DenseTile128.cellOf(aux, r7 * n + q4)); }
+            if (r7 < m && q5 < n) { c[plane + r7 * n + q5] = (E) p.apply(c75, bq5, DenseTile128.cellOf(aux, r7 * n + q5)); }
+            if (r7 < m && q6 < n) { c[plane + r7 * n + q6] = (E) p.apply(c76, bq6, DenseTile128.cellOf(aux, r7 * n + q6)); }
+            if (r7 < m && q7 < n) { c[plane + r7 * n + q7] = (E) p.apply(c77, bq7, DenseTile128.cellOf(aux, r7 * n + q7)); }
+        }
+    
+    }
+
+    public #String kernel() { return "" + tile.registeredName(); }
+
+    /** `c` (m x n) = the epilogue of `a` . `b`, `aux` the epilogue's bound buffer; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, KernelBuffer<E> aux, Epi p) {
+        uint32 um = (uint32) m;
+        uint32 un = (uint32) n;
+        uint32 tiles = ((um + 127) / 128) * ((un + 127) / 128);
+        tile.launch(s, grid: [tiles], block: [256])(c, a, b, um, un, (uint32) k, (uint32) k, aux, p);
+    }
+
+    /** Plane `g` of `parts` (m x n each) = the epilogue of `a` . `b` over slice `g` of K, `used` slices of `chunk`; queued on `s`. */
+    public void runSlices(KernelStream s, KernelBuffer<E> parts, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, uint32 chunk, uint32 used, KernelBuffer<E> aux, Epi p) {
+        uint32 um = (uint32) m;
+        uint32 un = (uint32) n;
+        uint32 tiles = ((um + 127) / 128) * ((un + 127) / 128);
+        tile.launch(s, grid: [tiles * used], block: [256])(parts, a, b, um, un, (uint32) k, chunk, aux, p);
+    }
+}

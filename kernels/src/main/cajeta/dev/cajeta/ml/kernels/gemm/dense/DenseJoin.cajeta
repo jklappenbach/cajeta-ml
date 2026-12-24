@@ -1,0 +1,37 @@
+package dev.cajeta.ml.kernels.gemm.dense;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+
+/** The join of a dense product split along K: each output the sum of its planes in slice order, then the epilogue `Epi`, once (kernel-patterns spec 17.4.4, 17.5.2). */
+public final class DenseJoin<Epi, E> {
+    public DenseJoin() { return; }
+
+    @Kernel
+    public static void join(KernelBuffer<E> c, KernelBuffer<E> parts, uint32 mn, uint32 n, uint32 splits, KernelBuffer<E> aux, Epi p) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < mn) {
+            float32 acc = 0.0f;
+            uint32 pl = 0;
+            while (pl < splits) {
+                acc = acc + (float32) parts[pl * mn + t];
+                pl = pl + 1;
+            }
+            float32 column = 0.0f;
+            if (Epi.columns() == 1) { column = (float32) aux[t % n]; }
+            float32 cell = 0.0f;
+            if (Epi.cells() == 1) { cell = (float32) aux[t]; }
+            c[t] = (E) p.apply(acc, column, cell);
+        }
+    }
+
+    public #String kernel() { return "" + join.registeredName(); }
+
+    /** `c` (m x n) from `splits` planes of `parts`, `aux` the epilogue's bound buffer; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> parts, int64 m, int64 n, uint32 splits, KernelBuffer<E> aux, Epi p) {
+        uint32 mn = (uint32) (m * n);
+        join.launch(s, grid: [(mn + 255) / 256], block: [256])(c, parts, mn, (uint32) n, splits, aux, p);
+    }
+}

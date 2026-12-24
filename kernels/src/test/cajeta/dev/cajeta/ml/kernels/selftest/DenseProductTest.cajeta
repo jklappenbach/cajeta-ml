@@ -1,0 +1,226 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.io.file.Path;
+import cajeta.time.Clock;
+import dev.cajeta.ml.kernels.tune.TuneMode;
+import cajeta.lang.Cajeta;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.Gemm;
+import dev.cajeta.ml.kernels.gemm.dense.Accumulate;
+import dev.cajeta.ml.kernels.gemm.dense.Across;
+import dev.cajeta.ml.kernels.gemm.dense.Along;
+import dev.cajeta.ml.kernels.gemm.dense.ColumnBiasRelu;
+import dev.cajeta.ml.kernels.gemm.dense.DenseProduct;
+import dev.cajeta.ml.kernels.gemm.dense.Plain;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 10a.1.5 to 10a.1.7: the dense product plan, split and whole, against `Gemm`'s hand members. */
+public class DenseProductTest {
+    public DenseProductTest() { return; }
+
+    /** True when `got` holds the bits of `want`; prints the first element that differs under `what`. */
+    static boolean sameHost(String what, KernelBuffer<float32> got, float32[] want, int64 n) {
+        float32[] g = heap float32[n];
+        got.download(g);
+        int64 i = 0L;
+        while (i < n) {
+            if (Cajeta.f32ToBits(g[i]) != Cajeta.f32ToBits(want[i])) {
+                System.stdout.println("  " + what + " [" + i + "] plan " + g[i] + " expected " + want[i]);
+                return false;
+            }
+            i = i + 1L;
+        }
+        return true;
+    }
+
+    /** One split product: the plan's slices and join against the hand split members, as stored and with either operand transposed. */
+    static void split(int64 m, int64 n, int64 k, uint32 splits) {
+        float32[] ha #= DenseTileTest.values(m * k, 3L);
+        float32[] hb #= DenseTileTest.values(k * n, 11L);
+        float32[] hat #= DenseTileTest.transposed(ha, m, k);
+        float32[] hbt #= DenseTileTest.transposed(hb, k, n);
+        KernelBuffer<float32> a #= DenseTileTest.device(ha, m * k);
+        KernelBuffer<float32> b #= DenseTileTest.device(hb, k * n);
+        KernelBuffer<float32> at #= DenseTileTest.device(hat, m * k);
+        KernelBuffer<float32> bt #= DenseTileTest.device(hbt, k * n);
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> wantTN = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> gotNT = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> gotTN = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelStream s #= KernelStream.current();
+        Gemm.tiled128SplitRolled<float32>(want, a, b, m, n, k, splits, false);
+        s.sync();
+        Gemm.tiled128SplitRolled<float32>(wantTN, at, b, m, n, k, splits, true);
+        s.sync();
+        DenseProduct<Along, Across, Plain, float32> nn = heap DenseProduct<Along, Across, Plain, float32>();
+        DenseProduct<Along, Along, Plain, float32> nt = heap DenseProduct<Along, Along, Plain, float32>();
+        DenseProduct<Across, Across, Plain, float32> tn = heap DenseProduct<Across, Across, Plain, float32>();
+        nn.runIn(s, got, a, b, m, n, k, null, splits);
+        nt.runIn(s, gotNT, a, bt, m, n, k, null, splits);
+        tn.runIn(s, gotTN, at, b, m, n, k, null, splits);
+        s.sync();
+        String shape = "" + m + "x" + n + "x" + k + " in " + splits;
+        Assert.isTrue(DenseTileTest.same("split as stored " + shape, got, want, m * n));
+        Assert.isTrue(DenseTileTest.same("split right transposed " + shape, gotNT, want, m * n));
+        Assert.isTrue(DenseTileTest.same("split left transposed " + shape, gotTN, wantTN, m * n));
+    }
+
+    @Test
+    public void aSplitProductGivesTheHandSplitMembersBits() {
+        int64[] mark #= ValueCheck.mark();
+        DenseProductTest.split(256L, 256L, 2048L, (uint32) 8);
+        DenseProductTest.split(130L, 131L, 1100L, (uint32) 4);
+        DenseProductTest.split(128L, 384L, 1024L, (uint32) 2);
+        ValueCheck.credit(mark);
+    }
+
+    @Test
+    public void anEpilogueOfASplitProductIsAppliedOnceAtTheJoin() {
+        int64[] mark #= ValueCheck.mark();
+        int64 m = 256L;
+        int64 n = 260L;
+        int64 k = 2048L;
+        float32[] ha #= DenseTileTest.values(m * k, 5L);
+        float32[] hb #= DenseTileTest.values(k * n, 13L);
+        float32[] hbias #= DenseTileTest.values(n, 17L);
+        float32[] hcell #= DenseTileTest.values(m * n, 19L);
+        KernelBuffer<float32> a #= DenseTileTest.device(ha, m * k);
+        KernelBuffer<float32> b #= DenseTileTest.device(hb, k * n);
+        KernelBuffer<float32> bias #= DenseTileTest.device(hbias, n);
+        KernelBuffer<float32> acc #= DenseTileTest.device(hcell, m * n);
+        KernelBuffer<float32> plain = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelStream s #= KernelStream.current();
+        DenseProduct<Along, Across, ColumnBiasRelu, float32> layer = heap DenseProduct<Along, Across, ColumnBiasRelu, float32>();
+        DenseProduct<Along, Across, Accumulate, float32> adds = heap DenseProduct<Along, Across, Accumulate, float32>();
+        uint32 splits = layer.slices(m, n, k);
+        Assert.isTrue(splits > (uint32) 1);
+        Gemm.tiled128SplitRolled<float32>(plain, a, b, m, n, k, splits, false);
+        s.sync();
+        layer.run(s, got, a, b, m, n, k, bias);
+        adds.run(s, acc, a, b, m, n, k, acc);
+        s.sync();
+        float32[] sums = heap float32[m * n];
+        plain.download(sums);
+        float32[] wantLayer = heap float32[m * n];
+        float32[] wantAdds = heap float32[m * n];
+        int64 i = 0L;
+        while (i < m * n) {
+            float32 y = sums[i] + hbias[i % n];
+            if (y < 0.0f) { y = 0.0f; }
+            wantLayer[i] = y;
+            wantAdds[i] = sums[i] + hcell[i];
+            i = i + 1L;
+        }
+        Assert.isTrue(DenseProductTest.sameHost("bias then relu at the join", got, wantLayer, m * n));
+        Assert.isTrue(DenseProductTest.sameHost("accumulate at the join", acc, wantAdds, m * n));
+        ValueCheck.credit(mark);
+    }
+
+    /** `p` at one shape against the hand member the fixed rule names. */
+    static void ruled(DenseProduct<Along, Across, Plain, float32> p, int64 m, int64 n, int64 k) {
+        float32[] ha #= DenseTileTest.values(m * k, 23L);
+        float32[] hb #= DenseTileTest.values(k * n, 29L);
+        KernelBuffer<float32> a #= DenseTileTest.device(ha, m * k);
+        KernelBuffer<float32> b #= DenseTileTest.device(hb, k * n);
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelStream s #= KernelStream.current();
+        uint32 splits = Gemm.splitsFor(m, n, k);
+        if (splits > (uint32) 1) { Gemm.tiled128SplitRolled<float32>(want, a, b, m, n, k, splits, false); }
+        else { Gemm.tiled128Rolled<float32>(want, a, b, m, n, k); }
+        s.sync();
+        p.run(s, got, a, b, m, n, k, null);
+        s.sync();
+        Assert.isTrue(DenseTileTest.same("plan " + m + "x" + n + "x" + k, got, want, m * n));
+    }
+
+    @Test
+    public void aPlanRunsEveryShapeAndTwoPlansShareNoState() {
+        int64[] mark #= ValueCheck.mark();
+        DenseProduct<Along, Across, Plain, float32> first = heap DenseProduct<Along, Across, Plain, float32>();
+        DenseProduct<Along, Across, Plain, float32> second = heap DenseProduct<Along, Across, Plain, float32>();
+        DenseProductTest.ruled(first, 256L, 256L, 2048L);
+        DenseProductTest.ruled(second, 130L, 131L, 37L);
+        DenseProductTest.ruled(first, 5L, 7L, 3L);
+        DenseProductTest.ruled(second, 384L, 128L, 4096L);
+        DenseProductTest.ruled(first, 256L, 256L, 2048L);
+        DenseProductTest.ruled(first, 300L, 260L, 200L);
+        ValueCheck.credit(mark);
+    }
+
+    @Test
+    public void aRightTransposedProductHasACopyMemberWithTheSameBits() {
+        int64[] mark #= ValueCheck.mark();
+        int64 m = 300L;
+        int64 n = 260L;
+        int64 k = 200L;
+        float32[] ha #= DenseTileTest.values(m * k, 31L);
+        float32[] hb #= DenseTileTest.values(k * n, 37L);
+        float32[] hbt #= DenseTileTest.transposed(hb, k, n);
+        KernelBuffer<float32> a #= DenseTileTest.device(ha, m * k);
+        KernelBuffer<float32> b #= DenseTileTest.device(hb, k * n);
+        KernelBuffer<float32> bt #= DenseTileTest.device(hbt, k * n);
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> inPlace = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> copied = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> copiedSplit = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> inPlaceSplit = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelStream s #= KernelStream.current();
+        Gemm.tiled128Rolled<float32>(want, a, b, m, n, k);
+        DenseProduct<Along, Along, Plain, float32> p = heap DenseProduct<Along, Along, Plain, float32>();
+        p.runAs(0, s, inPlace, a, bt, m, n, k, null, (uint32) 1);
+        p.runAs(1, s, copied, a, bt, m, n, k, null, (uint32) 1);
+        p.runAs(0, s, inPlaceSplit, a, bt, m, n, k, null, (uint32) 2);
+        p.runAs(1, s, copiedSplit, a, bt, m, n, k, null, (uint32) 2);
+        s.sync();
+        Assert.isTrue(DenseTileTest.same("in place", inPlace, want, m * n));
+        Assert.isTrue(DenseTileTest.same("copied", copied, want, m * n));
+        Assert.isTrue(DenseTileTest.same("copied, split", copiedSplit, inPlaceSplit, m * n));
+        Assert.equals(0, p.member(300L, 260L, 200L));
+        Assert.equals(1, p.member(8192L, 2048L, 512L));
+        DenseProduct<Along, Across, Plain, float32> stored = heap DenseProduct<Along, Across, Plain, float32>();
+        Assert.equals(0, stored.member(8192L, 2048L, 512L));
+        ValueCheck.credit(mark);
+    }
+
+    @Test
+    public void underAStoreTheFirstResolveTimesTheMembersAndLaterOnesRead() {
+        TuneMode.setUntimed(false);
+        String store #= "build/tune-dense-" + Clock.nanoTime();
+        Path made #= Path.of(store);
+        made.mkdirs();
+        int64 m = 512L;
+        int64 n = 384L;
+        int64 k = 256L;
+        float32[] ha #= DenseTileTest.values(m * k, 41L);
+        float32[] hbt #= DenseTileTest.values(n * k, 43L);
+        KernelBuffer<float32> a #= DenseTileTest.device(ha, m * k);
+        KernelBuffer<float32> bt #= DenseTileTest.device(hbt, n * k);
+        KernelStream s #= KernelStream.current();
+        DenseProduct<Along, Along, Plain, float32> p = heap DenseProduct<Along, Along, Plain, float32>();
+        p.resolve(s, a, bt, m, n, k);
+        Assert.equals(0L, p.timings());
+        p.setTuneDir(store);
+        p.resolve(s, a, bt, m, n, k);
+        int64 after = p.timings();
+        Assert.equals(p.survivors(m, n, k) > 1, after > 0L);
+        int32 first = p.member(m, n, k);
+        p.resolve(s, a, bt, m, n, k);
+        Assert.equals(after, p.timings());
+        DenseProduct<Along, Along, Plain, float32> q = heap DenseProduct<Along, Along, Plain, float32>();
+        q.setTuneDir(store);
+        q.resolve(s, a, bt, m, n, k);
+        Assert.equals(0L, q.timings());
+        Assert.equals(first, q.member(m, n, k));
+        DenseProduct<Along, Across, Plain, float32> one = heap DenseProduct<Along, Across, Plain, float32>();
+        one.setTuneDir(store);
+        one.resolve(s, a, bt, m, n, k);
+        Assert.equals(0L, one.timings());
+    }
+}

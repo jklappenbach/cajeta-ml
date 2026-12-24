@@ -85,6 +85,13 @@ public final class Copy {
      */
     public static void stridedInto<E>(KernelBuffer<E> out, KernelBuffer<E> in, int64[] dims,
                                       int64[] inStrides, int64[] outStrides, int64 inOff, int64 outOff) {
+        KernelStream s #= KernelStream.current();
+        Copy.stridedOn<E>(s, out, in, dims, inStrides, outStrides, inOff, outOff);
+    }
+
+    /** stridedInto queued on `s`. */
+    public static void stridedOn<E>(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> in, int64[] dims,
+                                    int64[] inStrides, int64[] outStrides, int64 inOff, int64 outOff) {
         int32 nd = (int32) dims.count();
         uint32[] r = heap uint32[4];
         uint32[] si = heap uint32[4];
@@ -102,7 +109,6 @@ public final class Copy {
             k = k + 1;
         }
         uint32 un = (uint32) n;
-        KernelStream s #= KernelStream.current();
         if (si[2] == 1 && so[3] == 1 && si[3] >= 256 && r[2] >= 16 && r[3] >= 16) {
             uint32 tiles = r[0] * r[1] * ((r[2] + 31) / 32) * ((r[3] + 31) / 32);
             stridedTile.launch(s, grid: [tiles], block: [256])(out, in, r[1], r[2], r[3], si[0], si[1], si[3],

@@ -1,0 +1,131 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.Gemm;
+import dev.cajeta.ml.kernels.gemm.dense.Across;
+import dev.cajeta.ml.kernels.gemm.dense.Along;
+import dev.cajeta.ml.kernels.gemm.dense.DenseStack;
+import dev.cajeta.ml.kernels.gemm.dense.DenseTile16;
+import dev.cajeta.ml.kernels.gemm.dense.Plain;
+import dev.cajeta.ml.kernels.gemm.dense.Scaled;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 10a.1.4: stacked and strided dense products against `Gemm`'s hand batched tiles, bit for bit. */
+public class DenseStackTest {
+    public DenseStackTest() { return; }
+
+    /** One stack: as stored, with either operand transposed in place, and scaled, against the hand batched tile. */
+    static void stacked(int64 batch, int64 m, int64 n, int64 k) {
+        float32[] ha #= DenseTileTest.values(batch * m * k, 3L);
+        float32[] hb #= DenseTileTest.values(batch * k * n, 11L);
+        KernelBuffer<float32> a #= DenseTileTest.device(ha, batch * m * k);
+        KernelBuffer<float32> b #= DenseTileTest.device(hb, batch * k * n);
+        int64 mn = batch * m * n;
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) mn);
+        KernelBuffer<float32> wantTA = heap KernelBuffer<float32>((uint64) mn);
+        KernelBuffer<float32> wantTB = heap KernelBuffer<float32>((uint64) mn);
+        KernelBuffer<float32> wantScaled = heap KernelBuffer<float32>((uint64) mn);
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) mn);
+        KernelBuffer<float32> gotTA = heap KernelBuffer<float32>((uint64) mn);
+        KernelBuffer<float32> gotTB = heap KernelBuffer<float32>((uint64) mn);
+        KernelBuffer<float32> gotScaled = heap KernelBuffer<float32>((uint64) mn);
+        KernelStream s #= KernelStream.current();
+        Gemm.tiledBatchedT<float32>(want, a, b, m, n, k, batch, false, false, 1.0f);
+        Gemm.tiledBatchedT<float32>(wantTA, a, b, m, n, k, batch, true, false, 1.0f);
+        Gemm.tiledBatchedT<float32>(wantTB, a, b, m, n, k, batch, false, true, 1.0f);
+        Gemm.tiledBatchedT<float32>(wantScaled, a, b, m, n, k, batch, false, false, 0.125f);
+        DenseStack<Along, Across, Plain, float32> nn = heap DenseStack<Along, Across, Plain, float32>();
+        DenseStack<Across, Across, Plain, float32> tn = heap DenseStack<Across, Across, Plain, float32>();
+        DenseStack<Along, Along, Plain, float32> nt = heap DenseStack<Along, Along, Plain, float32>();
+        DenseStack<Along, Across, Scaled, float32> scaled = heap DenseStack<Along, Across, Scaled, float32>();
+        Scaled eighth = heap Scaled(0.125f);
+        scaled.hold(#eighth);
+        nn.run(s, got, a, b, m, n, k, batch, null);
+        tn.run(s, gotTA, a, b, m, n, k, batch, null);
+        nt.run(s, gotTB, a, b, m, n, k, batch, null);
+        scaled.run(s, gotScaled, a, b, m, n, k, batch, null);
+        s.sync();
+        String shape = "" + batch + "x" + m + "x" + n + "x" + k;
+        Assert.isTrue(DenseTileTest.same("stack " + shape, got, want, mn));
+        Assert.isTrue(DenseTileTest.same("stack, left transposed " + shape, gotTA, wantTA, mn));
+        Assert.isTrue(DenseTileTest.same("stack, right transposed " + shape, gotTB, wantTB, mn));
+        Assert.isTrue(DenseTileTest.same("stack, scaled " + shape, gotScaled, wantScaled, mn));
+    }
+
+    @Test
+    public void aStackGivesTheHandBatchedTilesBitsWithEitherOperandInPlace() {
+        int64[] mark #= ValueCheck.mark();
+        DenseStackTest.stacked(3L, 70L, 65L, 40L);
+        DenseStackTest.stacked(1L, 64L, 128L, 48L);
+        DenseStackTest.stacked(5L, 9L, 130L, 17L);
+        ValueCheck.credit(mark);
+    }
+
+    @Test
+    public void aHeadOfAProjectionIsReadAndAContextWrittenInPlace() {
+        int64[] mark #= ValueCheck.mark();
+        int64 seqs = 2L;
+        int64 heads = 4L;
+        int64 tq = 20L;
+        int64 tk = 23L;
+        int64 d = 24L;
+        int64 e = heads * d;
+        float32[] hq #= DenseTileTest.values(seqs * tq * e, 5L);
+        float32[] hk #= DenseTileTest.values(seqs * tk * e, 7L);
+        KernelBuffer<float32> q #= DenseTileTest.device(hq, seqs * tq * e);
+        KernelBuffer<float32> keys #= DenseTileTest.device(hk, seqs * tk * e);
+        int64 total = seqs * heads * tq * tk;
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) total);
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) total);
+        int64[] sa = [tq * e, d, e, 1L];
+        int64[] sb = [tk * e, d, 1L, e];
+        int64[] sc = [heads * tq * tk, tq * tk, tk, 1L];
+        KernelStream s #= KernelStream.current();
+        Gemm.tiledStrided<float32>(want, q, keys, tq, tk, d, seqs * heads, heads, sa, sb, sc, 0.25f);
+        DenseStack<Along, Along, Scaled, float32> scores = heap DenseStack<Along, Along, Scaled, float32>();
+        Scaled quarter = heap Scaled(0.25f);
+        scores.hold(#quarter);
+        scores.runStrided(s, got, q, keys, tq, tk, d, seqs * heads, heads, sa, sb, sc, null);
+        s.sync();
+        Assert.isTrue(DenseTileTest.same("head scores", got, want, total));
+        ValueCheck.credit(mark);
+    }
+
+    @Test
+    public void thePlainTileGivesTheHandTilesBitsStackedOrNot() {
+        int64[] mark #= ValueCheck.mark();
+        int64 batch = 3L;
+        int64 m = 37L;
+        int64 n = 50L;
+        int64 k = 29L;
+        float32[] ha #= DenseTileTest.values(batch * m * k, 13L);
+        float32[] hb #= DenseTileTest.values(batch * k * n, 17L);
+        float32[] hbt #= DenseTileTest.transposed(hb, k, n);
+        KernelBuffer<float32> a #= DenseTileTest.device(ha, batch * m * k);
+        KernelBuffer<float32> b #= DenseTileTest.device(hb, batch * k * n);
+        KernelBuffer<float32> bt #= DenseTileTest.device(hbt, k * n);
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (batch * m * n));
+        KernelBuffer<float32> wantOne = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (batch * m * n));
+        KernelBuffer<float32> gotOne = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> gotTurned = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> unused = heap KernelBuffer<float32>((uint64) 1L);
+        Plain none = null;
+        KernelStream s #= KernelStream.current();
+        Gemm.tiledBatched<float32>(want, a, b, m, n, k, batch);
+        Gemm.tiled16<float32>(wantOne, a, b, m, n, k);
+        DenseTile16<Along, Across, Plain, float32> nn = heap DenseTile16<Along, Across, Plain, float32>();
+        DenseTile16<Along, Along, Plain, float32> nt = heap DenseTile16<Along, Along, Plain, float32>();
+        nn.runOn(s, got, a, b, m, n, k, batch, unused, none);
+        nn.runOn(s, gotOne, a, b, m, n, k, 1L, unused, none);
+        nt.runOn(s, gotTurned, a, bt, m, n, k, 1L, unused, none);
+        s.sync();
+        Assert.isTrue(DenseTileTest.same("plain tile, stacked", got, want, batch * m * n));
+        Assert.isTrue(DenseTileTest.same("plain tile", gotOne, wantOne, m * n));
+        Assert.isTrue(DenseTileTest.same("plain tile, right transposed", gotTurned, wantOne, m * n));
+        ValueCheck.credit(mark);
+    }
+}

@@ -1,0 +1,53 @@
+package dev.cajeta.ml.kernels.gemm.dense;
+
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.Shared;
+
+/** Stager: an operand stored with the shared dimension outermost, element (`j`, `kk`) at `kk * jLen + j`; its 4-wide loads run across the tile. */
+public final class Across {
+    public Across() { return; }
+
+    /** 0: this is the layout the as-stored tile reads. */
+    public static int32 turns() { return 0; }
+
+    /** Whether rows of `jLen` start on a 4-wide load's boundary. */
+    @Device
+    public static boolean aligned(uint32 jLen, uint32 kLen) { return (jLen % 4) == 0; }
+
+    /** Where lane `t`'s load `g` (0 or 1) of the slab at `ks` starts, for the tile at `j0`. */
+    @Device
+    public static uint32 at(uint32 t, uint32 g, uint32 j0, uint32 ks, uint32 jLen, uint32 kLen) {
+        uint32 kr = t / 32;
+        return (ks + kr + 8 * g) * jLen + j0 + (t - kr * 32) * 4;
+    }
+
+    /** The four values of lane `t`'s load `g` into the k-major shared tile `s`. */
+    @Device
+    public static void put(Shared<float32> s, float32 x, float32 y, float32 z, float32 w, uint32 t, uint32 g) {
+        uint32 kr = t / 32;
+        uint32 jc = (t - kr * 32) * 4;
+        uint32 kk = kr + 8 * g;
+        s[kk * 132 + jc + 0] = x;
+        s[kk * 132 + jc + 1] = y;
+        s[kk * 132 + jc + 2] = z;
+        s[kk * 132 + jc + 3] = w;
+    }
+
+    /** Where element (`j`, `kk`) sits. */
+    @Device
+    public static uint32 cell(uint32 j, uint32 kk, uint32 jLen, uint32 kLen) { return kk * jLen + j; }
+
+    /** The tile row element `idx` of a 64 by 16 slab stages, walking this operand's contiguous axis. */
+    @Device
+    public static uint32 slabRow(uint32 idx) { return idx - (idx / 64) * 64; }
+
+    /** The K step element `idx` of a 64 by 16 slab stages. */
+    @Device
+    public static uint32 slabK(uint32 idx) { return idx / 64; }
+
+    /** Elements between neighbours along this operand's own dimension, of `jLen` by `kLen` values. */
+    public static int64 rowStep(int64 jLen, int64 kLen) { return 1L; }
+
+    /** Elements between neighbours along the shared dimension. */
+    public static int64 sharedStep(int64 jLen, int64 kLen) { return jLen; }
+}

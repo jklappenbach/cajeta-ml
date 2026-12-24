@@ -1,0 +1,159 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.Cajeta;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.Gemm;
+import dev.cajeta.ml.kernels.gemm.dense.Accumulate;
+import dev.cajeta.ml.kernels.gemm.dense.Across;
+import dev.cajeta.ml.kernels.gemm.dense.Along;
+import dev.cajeta.ml.kernels.gemm.dense.ColumnBias;
+import dev.cajeta.ml.kernels.gemm.dense.ColumnBiasRelu;
+import dev.cajeta.ml.kernels.gemm.dense.DenseTile128;
+import dev.cajeta.ml.kernels.gemm.dense.GeluErfSlope;
+import dev.cajeta.ml.kernels.gemm.dense.Plain;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 10a.1.1 to 10a.1.3: the dense product's templated wide tile against `Gemm`'s hand tile, bit for bit. */
+public class DenseTileTest {
+    public DenseTileTest() { return; }
+
+    static #float32[] values(int64 n, int64 seed) {
+        float32[] v = heap float32[n];
+        int64 i = 0L;
+        while (i < n) { v[i] = (float32) (((i + seed) * 7919L) % 2003L - 1001L) * 0.003f; i = i + 1L; }
+        return #v;
+    }
+
+    static #KernelBuffer<float32> device(float32[] h, int64 n) {
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) n);
+        b.upload(h);
+        return #b;
+    }
+
+    /** `x` (rows x cols, row by row) as cols x rows. */
+    static #float32[] transposed(float32[] x, int64 rows, int64 cols) {
+        float32[] t = heap float32[rows * cols];
+        int64 r = 0L;
+        while (r < rows) {
+            int64 c = 0L;
+            while (c < cols) { t[c * rows + r] = x[r * cols + c]; c = c + 1L; }
+            r = r + 1L;
+        }
+        return #t;
+    }
+
+    /** True when the first `n` elements have the same bits; prints the first that differs under `what`. */
+    static boolean same(String what, KernelBuffer<float32> got, KernelBuffer<float32> want, int64 n) {
+        float32[] g = heap float32[n];
+        float32[] w = heap float32[n];
+        got.download(g);
+        want.download(w);
+        int64 i = 0L;
+        while (i < n) {
+            if (Cajeta.f32ToBits(g[i]) != Cajeta.f32ToBits(w[i])) {
+                System.stdout.println("  " + what + " [" + i + "] tile " + g[i] + " hand " + w[i]);
+                return false;
+            }
+            i = i + 1L;
+        }
+        return true;
+    }
+
+    /** The plain product at one shape: the templated tile and both transposed reads against the hand tile. */
+    static void plain(int64 m, int64 n, int64 k) {
+        float32[] ha #= DenseTileTest.values(m * k, 3L);
+        float32[] hb #= DenseTileTest.values(k * n, 11L);
+        float32[] hat #= DenseTileTest.transposed(ha, m, k);
+        float32[] hbt #= DenseTileTest.transposed(hb, k, n);
+        KernelBuffer<float32> a #= DenseTileTest.device(ha, m * k);
+        KernelBuffer<float32> b #= DenseTileTest.device(hb, k * n);
+        KernelBuffer<float32> at #= DenseTileTest.device(hat, m * k);
+        KernelBuffer<float32> bt #= DenseTileTest.device(hbt, k * n);
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> gotNT = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> gotTN = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> gotTT = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> unused = heap KernelBuffer<float32>((uint64) 1L);
+        Plain none = null;
+        KernelStream s #= KernelStream.current();
+        Gemm.tiled128Rolled<float32>(want, a, b, m, n, k);
+        DenseTile128<Along, Across, Plain, float32> nn = heap DenseTile128<Along, Across, Plain, float32>();
+        DenseTile128<Along, Along, Plain, float32> nt = heap DenseTile128<Along, Along, Plain, float32>();
+        DenseTile128<Across, Across, Plain, float32> tn = heap DenseTile128<Across, Across, Plain, float32>();
+        DenseTile128<Across, Along, Plain, float32> tt = heap DenseTile128<Across, Along, Plain, float32>();
+        nn.runOn(s, got, a, b, m, n, k, unused, none);
+        nt.runOn(s, gotNT, a, bt, m, n, k, unused, none);
+        tn.runOn(s, gotTN, at, b, m, n, k, unused, none);
+        tt.runOn(s, gotTT, at, bt, m, n, k, unused, none);
+        s.sync();
+        String shape = "" + m + "x" + n + "x" + k;
+        Assert.isTrue(DenseTileTest.same("as stored " + shape, got, want, m * n));
+        Assert.isTrue(DenseTileTest.same("right transposed " + shape, gotNT, want, m * n));
+        Assert.isTrue(DenseTileTest.same("left transposed " + shape, gotTN, want, m * n));
+        Assert.isTrue(DenseTileTest.same("both transposed " + shape, gotTT, want, m * n));
+    }
+
+    @Test
+    public void theTileGivesTheHandTilesBitsThroughEitherStoredOrientation() {
+        int64[] mark #= ValueCheck.mark();
+        DenseTileTest.plain(300L, 260L, 200L);
+        DenseTileTest.plain(130L, 131L, 37L);
+        DenseTileTest.plain(128L, 256L, 1024L);
+        ValueCheck.credit(mark);
+    }
+
+    @Test
+    public void eachEpilogueGivesTheHandTilesBitsInTheTilesStore() {
+        int64[] mark #= ValueCheck.mark();
+        int64 m = 300L;
+        int64 n = 260L;
+        int64 k = 200L;
+        float32[] ha #= DenseTileTest.values(m * k, 5L);
+        float32[] hb #= DenseTileTest.values(k * n, 13L);
+        float32[] hbias #= DenseTileTest.values(n, 17L);
+        float32[] hcell #= DenseTileTest.values(m * n, 19L);
+        KernelBuffer<float32> a #= DenseTileTest.device(ha, m * k);
+        KernelBuffer<float32> b #= DenseTileTest.device(hb, k * n);
+        KernelBuffer<float32> bias #= DenseTileTest.device(hbias, n);
+        KernelBuffer<float32> cell #= DenseTileTest.device(hcell, m * n);
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelStream s #= KernelStream.current();
+
+        ColumnBias noBias = null;
+        DenseTile128<Along, Across, ColumnBias, float32> biased = heap DenseTile128<Along, Across, ColumnBias, float32>();
+        Assert.isTrue(Gemm.tiled128Bias<float32>(want, a, b, bias, m, n, k, 0));
+        biased.runOn(s, got, a, b, m, n, k, bias, noBias);
+        s.sync();
+        Assert.isTrue(DenseTileTest.same("column bias", got, want, m * n));
+
+        ColumnBiasRelu noRelu = null;
+        DenseTile128<Along, Across, ColumnBiasRelu, float32> relu = heap DenseTile128<Along, Across, ColumnBiasRelu, float32>();
+        Assert.isTrue(Gemm.tiled128Bias<float32>(want, a, b, bias, m, n, k, 1));
+        relu.runOn(s, got, a, b, m, n, k, bias, noRelu);
+        s.sync();
+        Assert.isTrue(DenseTileTest.same("column bias then relu", got, want, m * n));
+
+        GeluErfSlope noSlope = null;
+        DenseTile128<Along, Across, GeluErfSlope, float32> slope = heap DenseTile128<Along, Across, GeluErfSlope, float32>();
+        Assert.isTrue(Gemm.tiled128GeluBack<float32>(want, a, b, cell, m, n, k));
+        slope.runOn(s, got, a, b, m, n, k, cell, noSlope);
+        s.sync();
+        Assert.isTrue(DenseTileTest.same("GELU slope", got, want, m * n));
+
+        Accumulate noAcc = null;
+        DenseTile128<Along, Across, Accumulate, float32> acc = heap DenseTile128<Along, Across, Accumulate, float32>();
+        want.upload(hcell);
+        got.upload(hcell);
+        Gemm.tiled128Acc<float32>(want, a, b, m, n, k);
+        acc.runOn(s, got, a, b, m, n, k, got, noAcc);
+        s.sync();
+        Assert.isTrue(DenseTileTest.same("accumulate", got, want, m * n));
+        ValueCheck.credit(mark);
+    }
+}

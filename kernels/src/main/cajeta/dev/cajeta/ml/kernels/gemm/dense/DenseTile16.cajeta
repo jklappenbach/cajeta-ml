@@ -1,0 +1,78 @@
+package dev.cajeta.ml.kernels.gemm.dense;
+
+import cajeta.lang.String;
+import cajeta.xpu.Barrier;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Shared;
+import cajeta.xpu.Workgroup;
+
+/**
+ * The dense product's plain tile (kernel-patterns spec 17): workgroup (batch, mi, nj) owns a 16 x 16 tile of one
+ * product of a stack, each lane one output summed in k order. `Gemm.gemmTiledBatched`'s body with the operand reads
+ * and the store handed to the pieces.
+ */
+public final class DenseTile16<LA, RB, Epi, E> {
+    public DenseTile16() { return; }
+
+    @Kernel
+    public static void tile(KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, uint32 m, uint32 n, uint32 k, KernelBuffer<E> aux, Epi p) {
+        Shared<float32> sa = shared float32[256];
+        Shared<float32> sb = shared float32[256];
+        uint32 t = KernelThread.x();
+        uint32 r = t / 16;
+        uint32 cc = t - r * 16;
+        uint32 mtiles = (m + 15) / 16;
+        uint32 ntiles = (n + 15) / 16;
+        uint32 tiles = mtiles * ntiles;
+        uint32 wid = Workgroup.x();
+        uint32 bt = wid / tiles;
+        uint32 rem = wid - bt * tiles;
+        uint32 mi = rem / ntiles;
+        uint32 nj = rem - mi * ntiles;
+        uint32 abase = bt * m * k;
+        uint32 bbase = bt * k * n;
+        uint32 gm = mi * 16 + r;
+        uint32 gn = nj * 16 + cc;
+        float32 acc = 0.0f;
+        uint32 ktiles = (k + 15) / 16;
+        uint32 kk = 0;
+        while (kk < ktiles) {
+            uint32 gk = kk * 16 + cc;
+            float32 va = 0.0f;
+            if (gm < m && gk < k) { va = (float32) a[abase + LA.cell(gm, gk, m, k)]; }
+            sa[t] = va;
+            uint32 gk2 = kk * 16 + r;
+            float32 vb = 0.0f;
+            if (gk2 < k && gn < n) { vb = (float32) b[bbase + RB.cell(gn, gk2, n, k)]; }
+            sb[t] = vb;
+            Barrier.workgroup();
+            uint32 q = 0;
+            while (q < 16) {
+                acc = acc + sa[r * 16 + q] * sb[q * 16 + cc];
+                q = q + 1;
+            }
+            Barrier.workgroup();
+            kk = kk + 1;
+        }
+        if (gm < m && gn < n) {
+            uint32 at = bt * m * n + gm * n + gn;
+            float32 column = 0.0f;
+            if (Epi.columns() == 1) { column = (float32) aux[gn]; }
+            float32 cell = 0.0f;
+            if (Epi.cells() == 1) { cell = (float32) aux[at]; }
+            c[at] = (E) p.apply(acc, column, cell);
+        }
+    }
+
+    public #String kernel() { return "" + tile.registeredName(); }
+
+    /** `c` (batch x m x n) = the epilogue of `a` . `b` for each of `batch` stacked products; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, int64 batch, KernelBuffer<E> aux, Epi p) {
+        uint32 um = (uint32) m;
+        uint32 un = (uint32) n;
+        uint32 tiles = ((um + 15) / 16) * ((un + 15) / 16);
+        tile.launch(s, grid: [tiles * (uint32) batch], block: [256])(c, a, b, um, un, (uint32) k, aux, p);
+    }
+}
