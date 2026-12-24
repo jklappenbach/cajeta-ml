@@ -1,24 +1,42 @@
 package dev.cajeta.ml.kernels.gemm.dense;
 
 import cajeta.lang.String;
+import cajeta.time.Clock;
+import cajeta.xpu.Device;
+import cajeta.xpu.DeviceFacts;
 import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelFacts;
 import cajeta.xpu.KernelStream;
+import cajeta.xpu.ShapeCandidate;
+import cajeta.xpu.ShapeFilter;
+import cajeta.xpu.ShapeProbe;
 import cajeta.xpu.XpuLaunchException;
 import dev.cajeta.ml.kernels.Gemm;
+import dev.cajeta.ml.kernels.tune.TileFamily;
 import dev.cajeta.ml.kernels.pattern.Inside;
 import dev.cajeta.ml.kernels.pattern.ProductPlan;
 import dev.cajeta.ml.kernels.pattern.ViewArgs;
 
 /**
- * The plan behind `Product` (kernel-patterns spec 17.9): one product runs the small tile below `Gemm.large` and the
- * wide tile, split over K where the rule says, at or past it; a stack runs the 64 x 64 tile.
+ * The plan behind `Product` (kernel-patterns spec 17.9). One product runs a member of the plan's family: the small
+ * tile, the wide tile reading in place, or the wide tile on a turned copy of a right operand stored along K. With no
+ * tune store a fixed rule picks (the small tile below `Gemm.large` where K is not split); under a store `resolve`
+ * times them once a shape. A stack runs the 64 x 64 tile.
  */
 public final class DenseProductPlan<LA, RB, Epi, E> implements ProductPlan<E> {
+    /** The members, by their index in the family. */
+    static final int32 SMALL = 0;
+    static final int32 WIDE = 1;
+    static final int32 WIDE_TURNED = 2;
     DenseProduct<LA, RB, Epi, E> wide;
     DenseTileSmall<LA, RB, Epi, E> small;
     DenseStack<LA, RB, Epi, E> stacks;
     Epi piece;
     KernelBuffer<E> none;
+    TileFamily<DenseMember> family;
+    String dir;
+    int64 timed;
+    int32 last;
 
     public DenseProductPlan() {
         this.wide #= heap DenseProduct<LA, RB, Epi, E>();
@@ -26,6 +44,18 @@ public final class DenseProductPlan<LA, RB, Epi, E> implements ProductPlan<E> {
         this.stacks #= heap DenseStack<LA, RB, Epi, E>();
         this.piece = null;
         this.none #= heap KernelBuffer<E>((uint64) 1L);
+        String least #= this.small.kernel();
+        String inPlace #= this.wide.kernel();
+        this.family #= heap TileFamily<DenseMember>("product-" + least);
+        this.family.add(#heap DenseMember(least, 16));
+        this.family.add(#heap DenseMember(inPlace));
+        if (RB.turns() == 1) {
+            String copied #= this.wide.turnedKernel();
+            this.family.add(#heap DenseMember(copied));
+        }
+        this.dir #= "".clone();
+        this.timed = 0L;
+        this.last = DenseProductPlan.WIDE;
     }
 
     /** Keeps `p`, an epilogue made at a call with the values it captured; the runs that follow pass it to the kernels. */
@@ -35,8 +65,12 @@ public final class DenseProductPlan<LA, RB, Epi, E> implements ProductPlan<E> {
         this.stacks.hold(this.piece);
     }
 
-    /** The kernel a product at or past `Gemm.large` reads in place with. */
-    public #String kernel() { return this.wide.kernel(); }
+    /** The kernel the last product ran; the wide tile's before any. */
+    public #String kernel() {
+        if (this.last == DenseProductPlan.SMALL) { return this.small.kernel(); }
+        if (this.last == DenseProductPlan.WIDE_TURNED) { return this.wide.turnedKernel(); }
+        return this.wide.kernel();
+    }
 
     public boolean virtualWave() { return false; }
 
@@ -45,26 +79,74 @@ public final class DenseProductPlan<LA, RB, Epi, E> implements ProductPlan<E> {
     /** Refused: a product's strides are arguments of `runInside`. */
     public void bind(ViewArgs args) { throw heap XpuLaunchException("Product: no view arguments to bind; strides are arguments of runInside"); }
 
-    public void setTuneDir(String d) { this.wide.setTuneDir(d); }
-
-    public void resolve(KernelStream s, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k) {
-        if (this.takesWide(m, n, k)) { this.wide.resolve(s, a, b, m, n, k); }
+    public void setTuneDir(String d) {
+        this.dir #= d.clone();
+        this.family.forget();
     }
 
-    public int64 timings() { return this.wide.timings(); }
+    /** Under a store the first call at a shape times the members on `a` and `b`, synchronizing `s`; later calls read the choice. */
+    public void resolve(KernelStream s, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k) {
+        if (this.dir.byteLength() == 0 || this.family.remembered(m, n, k) >= 0) { return; }
+        ShapeFilter flt #= this.candidates(m, n, k);
+        ProductProbe<LA, RB, Epi, E> probe = heap ProductProbe<LA, RB, Epi, E>(this, flt, s, a, b, m, n, k);
+        this.family.chooseWith(this.dir, flt, probe, m, n, k);
+        this.timed = this.timed + (int64) probe.timed;
+    }
 
-    /** Whether an m x n x k product runs the wide tile: enough 128 x 128 tiles, or a split over K. */
+    public int64 timings() { return this.timed; }
+
+    /** The members built here at m x n x k; the two the fixed rule runs are never pruned for a spill. */
+    #ShapeFilter candidates(int64 m, int64 n, int64 k) {
+        ShapeFilter flt #= heap ShapeFilter(this.family.name(), DeviceFacts.current(), m, n, k);
+        int32 count = (int32) this.family.shapes().count();
+        int32 i = 0;
+        while (i < count) {
+            DenseMember sh = this.family.shapes().get(i);
+            String kn #= sh.kernel();
+            if (Device.kernelAvailable(kn)) {
+                KernelFacts kf #= KernelFacts.measured(kn, 0);
+                if (i != DenseProductPlan.WIDE_TURNED) { kf.spillBytes = 0; }
+                flt.consider(#heap ShapeCandidate(#kn, sh.tileM(), sh.tileN(), sh.threads(), 256, 8), #kf);
+            }
+            i = i + 1;
+        }
+        return #flt;
+    }
+
+    /** The index of the member registered as `kernel`. */
+    int32 indexOf(String kernel) { return this.family.indexOf(kernel); }
+
+    /** Whether the fixed rule runs an m x n x k product on the wide tile: enough 128 x 128 tiles, or a split over K. */
     boolean takesWide(int64 m, int64 n, int64 k) { return Gemm.large(m, n) || this.wide.slices(m, n, k) > (uint32) 1; }
+
+    /** The member an m x n x k product runs: what {@link #resolve} settled under a store, else the fixed rule. */
+    int32 member(int64 m, int64 n, int64 k) {
+        if (this.dir.byteLength() > 0) {
+            int32 kept = this.family.remembered(m, n, k);
+            if (kept >= 0) { return kept; }
+        }
+        if (!this.takesWide(m, n, k)) { return DenseProductPlan.SMALL; }
+        return DenseProductPlan.WIDE + this.wide.member(m, n, k);
+    }
+
+    /** One product through member `which`; the wide members split K by the fixed rule. */
+    void runMember(int32 which, KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, KernelBuffer<E> bound) {
+        this.last = which;
+        if (which == DenseProductPlan.SMALL) {
+            KernelBuffer<E> read = bound;
+            if (read == null) { read = this.none; }
+            this.small.runOn(s, c, a, b, m, n, k, read, this.piece);
+            return;
+        }
+        this.wide.runAs(which - DenseProductPlan.WIDE, s, c, a, b, m, n, k, bound, this.wide.slices(m, n, k));
+    }
 
     public void run(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k) {
         this.run(s, c, a, b, m, n, k, null);
     }
 
     public void run(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, KernelBuffer<E> bound) {
-        if (this.takesWide(m, n, k)) { this.wide.run(s, c, a, b, m, n, k, bound); return; }
-        KernelBuffer<E> read = bound;
-        if (read == null) { read = this.none; }
-        this.small.runOn(s, c, a, b, m, n, k, read, this.piece);
+        this.runMember(this.member(m, n, k), s, c, a, b, m, n, k, bound);
     }
 
     public void runStack(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, int64 batch) {
@@ -78,5 +160,48 @@ public final class DenseProductPlan<LA, RB, Epi, E> implements ProductPlan<E> {
     public void runInside(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, int64 batch, int64 heads,
                           Inside cAt, Inside aAt, Inside bAt) {
         this.stacks.runStrided(s, c, a, b, m, n, k, batch, heads, aAt.steps(), bAt.steps(), cAt.steps(), null);
+    }
+}
+
+/** Times one surviving member of a product plan on the caller's operands, into scratch. */
+final class ProductProbe<LA, RB, Epi, E> implements ShapeProbe {
+    DenseProductPlan<LA, RB, Epi, E> plan;
+    ShapeFilter filter;
+    KernelStream stream;
+    KernelBuffer<E> a;
+    KernelBuffer<E> b;
+    KernelBuffer<E> c;
+    int64 m;
+    int64 n;
+    int64 k;
+    public int32 timed = 0;
+    /** Launches a timing runs back to back, so one launch's floor does not decide a choice. */
+    static final int32 REPS = 6;
+
+    public ProductProbe(^DenseProductPlan<LA, RB, Epi, E> plan, ^ShapeFilter filter, ^KernelStream stream, ^KernelBuffer<E> a, ^KernelBuffer<E> b, int64 m, int64 n, int64 k) {
+        this.plan = plan;
+        this.filter = filter;
+        this.stream = stream;
+        this.a = a;
+        this.b = b;
+        this.m = m;
+        this.n = n;
+        this.k = k;
+        this.c #= heap KernelBuffer<E>((uint64) (m * n));
+    }
+
+    public int64 timeNanos(int32 i) {
+        this.timed = this.timed + 1;
+        int32 which = this.plan.indexOf(this.filter.survivor(i).candidate.kernel);
+        this.plan.runMember(which, this.stream, this.c, this.a, this.b, this.m, this.n, this.k, this.c);
+        this.stream.sync();
+        int64 t0 = Clock.nanoTime();
+        int32 r = 0;
+        while (r < ProductProbe.REPS) {
+            this.plan.runMember(which, this.stream, this.c, this.a, this.b, this.m, this.n, this.k, this.c);
+            r = r + 1;
+        }
+        this.stream.sync();
+        return Clock.nanoTime() - t0;
     }
 }

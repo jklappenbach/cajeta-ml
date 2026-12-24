@@ -69,6 +69,9 @@ public final class DenseProduct<LA, RB, Epi, E> {
     /** The kernel an unsplit product reads in place with. */
     public #String kernel() { return this.whole.kernel(); }
 
+    /** The kernel an unsplit product runs on its turned copy. */
+    public #String turnedKernel() { return this.turned.kernel(); }
+
     /** Keeps this plan's choices in `d` ("" for no store: the fixed rule, untimed) and drops what it remembers. */
     public void setTuneDir(String d) {
         this.dir #= d.clone();
@@ -164,13 +167,21 @@ public final class DenseProduct<LA, RB, Epi, E> {
     }
 }
 
-/** A dense product member: its registered kernel, on the 128 x 128 tile of 256 threads, at every shape. */
+/** A dense product member: its registered kernel, on a square tile (128 unless given) of 256 threads, at every shape. */
 final class DenseMember implements TileShape {
     String kn;
-    public DenseMember(String kn) { this.kn #= kn.clone(); }
+    int32 side;
+    public DenseMember(String kn) {
+        this.kn #= kn.clone();
+        this.side = 128;
+    }
+    public DenseMember(String kn, int32 side) {
+        this.kn #= kn.clone();
+        this.side = side;
+    }
     public #String kernel() { return this.kn.clone(); }
-    public int32 tileM() { return 128; }
-    public int32 tileN() { return 128; }
+    public int32 tileM() { return this.side; }
+    public int32 tileN() { return this.side; }
     public int32 threads() { return 256; }
     public boolean fits(int64 rows, int64 outDim, int64 cols) { return true; }
 }

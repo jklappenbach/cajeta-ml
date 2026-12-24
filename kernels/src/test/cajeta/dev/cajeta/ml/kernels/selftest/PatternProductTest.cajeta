@@ -1,6 +1,8 @@
 package dev.cajeta.ml.kernels.selftest;
 
+import cajeta.io.file.Path;
 import cajeta.lang.String;
+import cajeta.time.Clock;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.XpuLaunchException;
@@ -23,6 +25,7 @@ import dev.cajeta.ml.kernels.pattern.piece.ColumnBias;
 import dev.cajeta.ml.kernels.pattern.piece.Plain;
 import dev.cajeta.ml.kernels.pattern.piece.Scaled;
 import dev.cajeta.ml.kernels.testing.ValueCheck;
+import dev.cajeta.ml.kernels.tune.TuneMode;
 
 /** kernel-patterns 17.9 (plan 10a.1.10): each spelling of `Product` gives the bits of the dense members it names. */
 public class PatternProductTest {
@@ -188,6 +191,56 @@ public class PatternProductTest {
             refused = msg.contains("Contract");
         }
         Assert.isTrue(refused);
+        ValueCheck.credit(mark);
+    }
+
+    @Test
+    public void underAStoreAPlanTimesItsFamilyOnceAndAnotherPlanReadsTheChoice() {
+        int64[] mark #= ValueCheck.mark();
+        TuneMode.setUntimed(false);
+        String store #= "build/tune-product-" + Clock.nanoTime();
+        Path made #= Path.of(store);
+        made.mkdirs();
+        int64 m = 512L;
+        int64 n = 384L;
+        int64 k = 256L;
+        float32[] ha #= DenseTileTest.values(m * k, 41L);
+        float32[] hbt #= DenseTileTest.values(n * k, 43L);
+        KernelBuffer<float32> a #= DenseTileTest.device(ha, m * k);
+        KernelBuffer<float32> bt #= DenseTileTest.device(hbt, n * k);
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> again = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelStream s #= KernelStream.current();
+        Product<right: Columns> back = heap Product<right: Columns>();
+        ProductPlan<float32> p #= back.prepare();
+        p.resolve(s, a, bt, m, n, k);
+        Assert.equals(0L, p.timings());
+        p.setTuneDir(store);
+        p.resolve(s, a, bt, m, n, k);
+        int64 after = p.timings();
+        Assert.isTrue(after >= 2L);
+        p.resolve(s, a, bt, m, n, k);
+        Assert.equals(after, p.timings());
+        p.run(s, got, a, bt, m, n, k);
+        String ranAs #= p.kernel();
+        Product<right: Columns> second = heap Product<right: Columns>();
+        ProductPlan<float32> q #= second.prepare();
+        q.setTuneDir(store);
+        q.resolve(s, a, bt, m, n, k);
+        Assert.equals(0L, q.timings());
+        q.run(s, again, a, bt, m, n, k);
+        String readAs #= q.kernel();
+        Assert.equals(ranAs, readAs);
+        DenseTileSmall<Along, Along, Plain, float32> small = heap DenseTileSmall<Along, Along, Plain, float32>();
+        DenseProduct<Along, Along, Plain, float32> wide = heap DenseProduct<Along, Along, Plain, float32>();
+        Plain none = null;
+        String smallName #= small.kernel();
+        if (ranAs.equals(smallName)) { small.runOn(s, want, a, bt, m, n, k, a, none); }
+        else { wide.runAs(0, s, want, a, bt, m, n, k, null, (uint32) 1); }
+        s.sync();
+        Assert.isTrue(DenseTileTest.same("the chosen member " + ranAs, got, want, m * n));
+        Assert.isTrue(DenseTileTest.same("the second plan", again, want, m * n));
         ValueCheck.credit(mark);
     }
 }
