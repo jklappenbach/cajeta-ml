@@ -1,0 +1,109 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.Cajeta;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.Axis;
+import dev.cajeta.ml.kernels.pattern.Exact;
+import dev.cajeta.ml.kernels.pattern.Reduce;
+import dev.cajeta.ml.kernels.pattern.Rows;
+import dev.cajeta.ml.kernels.pattern.SegmentPlan;
+import dev.cajeta.ml.kernels.pattern.piece.Max;
+import dev.cajeta.ml.kernels.pattern.piece.Sum;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns spec 3.9: `Reduce` through the `Axis` view, against the same runs laid out as rows and against the hand axis kernel. */
+public class PatternAxisTest {
+    public PatternAxisTest() { return; }
+
+    /** Runs `p` over `segments` runs of `segLen` in `src`. */
+    static #float32[] ran(SegmentPlan<float32, float32> p, float32[] src, int64 n, int64 segLen, int64 segments) {
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) segments);
+        x.upload(src);
+        KernelStream s #= KernelStream.current();
+        p.run(s, out, x, segLen, segments);
+        s.sync();
+        float32[] h = heap float32[segments];
+        out.download(h);
+        return #h;
+    }
+
+    /** The hand kernel's reduction `op` along the middle axis. */
+    static #float32[] hand(float32[] src, int64 outer, int64 axisLen, int64 inner, int32 op) {
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (outer * axisLen * inner));
+        x.upload(src);
+        return HandReduce.alongAxis(x, outer, axisLen, inner, op);
+    }
+
+    /** One block: the sum and the maximum along its middle axis. */
+    static void block(int64 outer, int64 axisLen, int64 inner) {
+        int64 n = outer * axisLen * inner;
+        int64 runs = outer * inner;
+        float32[] src #= PatternReduceTest.values(n);
+        float32[] rows = heap float32[n];
+        int64 o = 0L;
+        while (o < outer) {
+            int64 k = 0L;
+            while (k < axisLen) {
+                int64 j = 0L;
+                while (j < inner) {
+                    rows[(o * inner + j) * axisLen + k] = src[(o * axisLen + k) * inner + j];
+                    j = j + 1L;
+                }
+                k = k + 1L;
+            }
+            o = o + 1L;
+        }
+        Reduce<Sum, Axis, Exact, float32> sa = heap Reduce<Sum, Axis, Exact, float32>();
+        Reduce<Sum, Rows, Exact, float32> sr = heap Reduce<Sum, Rows, Exact, float32>();
+        Reduce<Max, Axis, Exact, float32> ma = heap Reduce<Max, Axis, Exact, float32>();
+        SegmentPlan<float32, float32> psa #= sa.prepare();
+        SegmentPlan<float32, float32> psr #= sr.prepare();
+        SegmentPlan<float32, float32> pma #= ma.prepare();
+        psa.bind(Axis.of((uint32) inner, (uint32) axisLen));
+        pma.bind(Axis.of((uint32) inner, (uint32) axisLen));
+        float32[] got #= PatternAxisTest.ran(psa, src, n, axisLen, runs);
+        float32[] want #= PatternAxisTest.ran(psr, rows, n, axisLen, runs);
+        float32[] gotMax #= PatternAxisTest.ran(pma, src, n, axisLen, runs);
+        float32[] handSum #= PatternAxisTest.hand(src, outer, axisLen, inner, HandReduce.SUM);
+        float32[] handMax #= PatternAxisTest.hand(src, outer, axisLen, inner, HandReduce.MAX);
+        SegmentPlan<float32, float32> wsa #= sa.prepareFor(64);
+        SegmentPlan<float32, float32> wma #= ma.prepareFor(64);
+        wsa.bind(Axis.of((uint32) inner, (uint32) axisLen));
+        wma.bind(Axis.of((uint32) inner, (uint32) axisLen));
+        float32[] wide #= PatternAxisTest.ran(wsa, src, n, axisLen, runs);
+        float32[] wideMax #= PatternAxisTest.ran(wma, src, n, axisLen, runs);
+        String shape = "" + outer + "x" + axisLen + "x" + inner;
+        int64 g = 0L;
+        while (g < runs) {
+            boolean ok = Cajeta.f32ToBits(got[g]) == Cajeta.f32ToBits(want[g]) && Cajeta.f32ToBits(gotMax[g]) == Cajeta.f32ToBits(handMax[g]);
+            if (Cajeta.f32ToBits(wide[g]) != Cajeta.f32ToBits(want[g]) || Cajeta.f32ToBits(wideMax[g]) != Cajeta.f32ToBits(handMax[g])) { ok = false; }
+            float32 d = got[g] - handSum[g];
+            if (d < 0.0f) { d = 0.0f - d; }
+            float32 mag = handSum[g];
+            if (mag < 0.0f) { mag = 0.0f - mag; }
+            if (d > 0.001f * (mag + 1000.0f)) { ok = false; }
+            if (!ok) {
+                System.stdout.println("  axis " + shape + " [" + g + "] sum " + got[g] + " rows " + want[g] + " hand " + handSum[g] + " max " + gotMax[g] + " hand " + handMax[g]);
+                Assert.isTrue(false);
+            }
+            g = g + 1L;
+        }
+    }
+
+    @Test
+    public void aReductionAlongAnAxisEqualsTheSameRunsAsRows() {
+        int64[] mark #= ValueCheck.mark();
+        PatternAxisTest.block(3L, 5L, 7L);
+        PatternAxisTest.block(2L, 300L, 33L);
+        PatternAxisTest.block(64L, 64L, 1L);
+        PatternAxisTest.block(1L, 1000L, 4L);
+        PatternAxisTest.block(5L, 1L, 9L);
+        PatternAxisTest.block(40L, 96L, 130L);
+        ValueCheck.credit(mark);
+    }
+}

@@ -1,0 +1,57 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+
+/**
+ * Reduce, GPU form for runs that lie across the data: one thread owns one chunk and works the fixed
+ * shape ({@link ReduceShape}) through in order, so the lanes of a wave read neighbouring runs.
+ */
+@Unfused(deep = true)
+public final class ReduceThreads<R, V, B, E, A> implements ReduceLevel<R, E, A> {
+    public ReduceThreads() { return; }
+
+    /** One lane's partial of the chunk: elements `i`, `i + 32`, `i + 64` and `i + 96` before `end`, from the identity. */
+    @Device
+    static A lane(KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, int64 base, int64 i, int64 end, R p) {
+        A acc = p.identity();
+        if (i < end) {
+            acc = p.combine(acc, p.lift(V.at<E>(x, aux, p0, p1, base, i), i));
+            if (i + 32L < end) {
+                acc = p.combine(acc, p.lift(V.at<E>(x, aux, p0, p1, base, i + 32L), i + 32L));
+                if (i + 64L < end) {
+                    acc = p.combine(acc, p.lift(V.at<E>(x, aux, p0, p1, base, i + 64L), i + 64L));
+                    if (i + 96L < end) { acc = p.combine(acc, p.lift(V.at<E>(x, aux, p0, p1, base, i + 96L), i + 96L)); }
+                }
+            }
+        }
+        return acc;
+    }
+
+    @Kernel(targets = {"gpu"})
+    public static void threads(KernelBuffer<A> part, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, KernelBuffer<int32> cut, uint32 segLen, uint32 chunks, uint32 blocks, R p) {
+        uint32 g = KernelThread.globalIdX();
+        if (g < blocks) {
+            uint32 segs = blocks / chunks;
+            uint32 ch = g / segs;
+            uint32 b = (g - ch * segs) * chunks + ch;
+            int64 base = V.start(p0, p1, B.base(cut, segLen, chunks, blocks, b));
+            int64 first = B.first(cut, segLen, chunks, blocks, b);
+            int64 end = B.last(cut, segLen, chunks, blocks, b);
+            A q0 = p.combine(p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 0L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 16L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 8L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 24L, end, p))), p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 4L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 20L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 12L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 28L, end, p))));
+            A q1 = p.combine(p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 2L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 18L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 10L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 26L, end, p))), p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 6L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 22L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 14L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 30L, end, p))));
+            A q2 = p.combine(p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 1L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 17L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 9L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 25L, end, p))), p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 5L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 21L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 13L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 29L, end, p))));
+            A q3 = p.combine(p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 3L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 19L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 11L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 27L, end, p))), p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 7L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 23L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 15L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 31L, end, p))));
+            part[b] = p.combine(p.combine(q0, q1), p.combine(q2, q3));
+        }
+    }
+
+    public #String kernel() { return "" + threads.registeredName(); }
+
+    /** The partials of `blocks` chunks (`chunks` a segment) into `part`; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<A> part, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, KernelBuffer<int32> cut, uint32 segLen, uint32 chunks, uint32 blocks, R p) {
+        threads.launch(s, grid: [(blocks + 255) / 256], block: [256])(part, x, aux, p0, p1, cut, segLen, chunks, blocks, p);
+    }
+}

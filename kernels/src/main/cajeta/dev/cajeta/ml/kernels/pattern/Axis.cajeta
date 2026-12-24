@@ -1,0 +1,44 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.KernelBuffer;
+
+/**
+ * View: the runs along the middle axis of a dense block of outer x axis x inner elements. Run `o * inner + j` is the
+ * `axis` elements at (`o`, k, `j`), so a pattern over runs of `axis` reaches them in place (kernel-patterns spec 3.9).
+ */
+public final class Axis {
+    public Axis() { return; }
+
+    /** The id `Plan.bind` checks a binding against. */
+    public static int32 kind() { return ViewArgs.AXIS; }
+
+    /** Runs of `axisLen` elements, each `inner` apart. */
+    public static #ViewArgs of(uint32 inner, uint32 axisLen) { return heap ViewArgs(ViewArgs.AXIS, null, inner, axisLen); }
+
+    /** The form of `Reduce` that keeps neighbouring runs together: a thread a chunk on a GPU, a workgroup of chunks on the cpu. */
+    public static #ReduceLevel<R, E, A> across<R, E, A>(boolean cpu) {
+        if (cpu) { return heap ReduceRowsAcross<R, Axis, Even, E, A>(); }
+        return heap ReduceThreads<R, Axis, Even, E, A>();
+    }
+
+    /** Where the run that starts at element `base` begins: its first element's index, worked out once. */
+    @Device
+    public static int64 start(uint32 p0, uint32 p1, int64 base) {
+        int64 run = base / (int64) p1;
+        int64 o = run / (int64) p0;
+        int64 j = run - o * (int64) p0;
+        return o * (int64) p1 * (int64) p0 + j;
+    }
+
+    /** Element `i` of the run whose `start` is `base`. */
+    @Device
+    public static float32 at<E>(KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, int64 base, int64 i) {
+        return (float32) x[base + i * (int64) p0];
+    }
+
+    @Device
+    public static float32 load<E>(KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, int64 i) {
+        int64 run = i / (int64) p1;
+        return Axis.at<E>(x, aux, p0, p1, Axis.start(p0, p1, run * (int64) p1), i - run * (int64) p1);
+    }
+}

@@ -41,6 +41,8 @@ public final class Patterns {
     static SegmentPlan<float32, float32> sumSqPlan;
     static SegmentPlan<float32, float32> maxPlan;
     static SegmentPlan<float32, float32> minPlan;
+    static SegmentPlan<float32, float32> sumAxisPlan;
+    static SegmentPlan<float32, float32> maxAxisPlan;
     static SegmentPlan<float32, int64> argMaxPlan;
     static RowsPlan<float32> softmaxPlan;
     static RowsPlan<float32> logSoftmaxPlan;
@@ -90,6 +92,28 @@ public final class Patterns {
     public static void max(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 segLen, int64 segments) {
         if (Patterns.maxPlan == null) { Patterns.maxPlan #= Patterns.max(); Patterns.made = Patterns.made + 1L; }
         Patterns.maxPlan.run(s, out, x, segLen, segments);
+    }
+
+    /** The sum along the middle axis of a dense block, in the fixed shape: the same bits on every device. */
+    public static #SegmentPlan<float32, float32> sumAxis() { return heap ReducePlan<Sum, Axis, Exact, float32, float32>(Device.waveSize()); }
+
+    /** `out[o * inner + j]` = the sum over `k` of `x[(o * axisLen + k) * inner + j]`, queued on `s`. */
+    public static void sumAxis(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 outer, int64 axisLen, int64 inner) {
+        if (inner == 1L) { Patterns.sum(s, out, x, axisLen, outer); return; }
+        if (Patterns.sumAxisPlan == null) { Patterns.sumAxisPlan #= Patterns.sumAxis(); Patterns.made = Patterns.made + 1L; }
+        Patterns.sumAxisPlan.bind(Axis.of((uint32) inner, (uint32) axisLen));
+        Patterns.sumAxisPlan.run(s, out, x, axisLen, outer * inner);
+    }
+
+    /** The largest along the middle axis of a dense block. */
+    public static #SegmentPlan<float32, float32> maxAxis() { return heap ReducePlan<Max, Axis, Exact, float32, float32>(Device.waveSize()); }
+
+    /** `out[o * inner + j]` = the largest over `k` of `x[(o * axisLen + k) * inner + j]`, queued on `s`. */
+    public static void maxAxis(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 outer, int64 axisLen, int64 inner) {
+        if (inner == 1L) { Patterns.max(s, out, x, axisLen, outer); return; }
+        if (Patterns.maxAxisPlan == null) { Patterns.maxAxisPlan #= Patterns.maxAxis(); Patterns.made = Patterns.made + 1L; }
+        Patterns.maxAxisPlan.bind(Axis.of((uint32) inner, (uint32) axisLen));
+        Patterns.maxAxisPlan.run(s, out, x, axisLen, outer * inner);
     }
 
     /** The smallest of each segment, in the fixed shape: the same bits on every device. */

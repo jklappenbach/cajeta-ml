@@ -1,0 +1,74 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Vector;
+
+/**
+ * Reduce, cpu form for runs that lie across the data: {@link ReduceRows}' work item, with the chunks of
+ * neighbouring runs in one workgroup, so a core reads each line of the data once for all of them.
+ */
+@Unfused(deep = true)
+public final class ReduceRowsAcross<R, V, B, E, A> implements ReduceLevel<R, E, A> {
+    public ReduceRowsAcross() { return; }
+
+    @Device
+    static Vector<A,16> each(Vector<A,16> a, Vector<A,16> b, R p) {
+        return heap Vector<A,16>(p.combine(a[0], b[0]), p.combine(a[1], b[1]), p.combine(a[2], b[2]), p.combine(a[3], b[3]), p.combine(a[4], b[4]), p.combine(a[5], b[5]), p.combine(a[6], b[6]), p.combine(a[7], b[7]), p.combine(a[8], b[8]), p.combine(a[9], b[9]), p.combine(a[10], b[10]), p.combine(a[11], b[11]), p.combine(a[12], b[12]), p.combine(a[13], b[13]), p.combine(a[14], b[14]), p.combine(a[15], b[15]));
+    }
+
+    @Device
+    static Vector<A,16> lift16(KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, int64 base, int64 i, R p) {
+        return heap Vector<A,16>(p.lift(V.at<E>(x, aux, p0, p1, base, i + 0L), i + 0L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 1L), i + 1L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 2L), i + 2L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 3L), i + 3L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 4L), i + 4L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 5L), i + 5L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 6L), i + 6L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 7L), i + 7L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 8L), i + 8L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 9L), i + 9L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 10L), i + 10L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 11L), i + 11L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 12L), i + 12L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 13L), i + 13L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 14L), i + 14L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 15L), i + 15L));
+    }
+
+    /** `acc` joined with element `i` of the segment at `base` when `i` is before `end`. */
+    @Device
+    static A one(A acc, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, int64 base, int64 i, int64 end, R p) {
+        if (i < end) { return p.combine(acc, p.lift(V.at<E>(x, aux, p0, p1, base, i), i)); }
+        return acc;
+    }
+
+    @Device
+    static Vector<A,16> tail16(Vector<A,16> a, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, int64 base, int64 i, int64 end, R p) {
+        return heap Vector<A,16>(ReduceRowsAcross.one(a[0], x, aux, p0, p1, base, i + 0L, end, p), ReduceRowsAcross.one(a[1], x, aux, p0, p1, base, i + 1L, end, p), ReduceRowsAcross.one(a[2], x, aux, p0, p1, base, i + 2L, end, p), ReduceRowsAcross.one(a[3], x, aux, p0, p1, base, i + 3L, end, p), ReduceRowsAcross.one(a[4], x, aux, p0, p1, base, i + 4L, end, p), ReduceRowsAcross.one(a[5], x, aux, p0, p1, base, i + 5L, end, p), ReduceRowsAcross.one(a[6], x, aux, p0, p1, base, i + 6L, end, p), ReduceRowsAcross.one(a[7], x, aux, p0, p1, base, i + 7L, end, p), ReduceRowsAcross.one(a[8], x, aux, p0, p1, base, i + 8L, end, p), ReduceRowsAcross.one(a[9], x, aux, p0, p1, base, i + 9L, end, p), ReduceRowsAcross.one(a[10], x, aux, p0, p1, base, i + 10L, end, p), ReduceRowsAcross.one(a[11], x, aux, p0, p1, base, i + 11L, end, p), ReduceRowsAcross.one(a[12], x, aux, p0, p1, base, i + 12L, end, p), ReduceRowsAcross.one(a[13], x, aux, p0, p1, base, i + 13L, end, p), ReduceRowsAcross.one(a[14], x, aux, p0, p1, base, i + 14L, end, p), ReduceRowsAcross.one(a[15], x, aux, p0, p1, base, i + 15L, end, p));
+    }
+
+    @Kernel(targets = {"cpu"})
+    public static void across(KernelBuffer<A> part, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, KernelBuffer<int32> cut, uint32 segLen, uint32 chunks, uint32 blocks, R p) {
+        uint32 g = KernelThread.globalIdX();
+        if (g < blocks) {
+            uint32 segs = blocks / chunks;
+            uint32 ch = g / segs;
+            uint32 b = (g - ch * segs) * chunks + ch;
+            int64 base = V.start(p0, p1, B.base(cut, segLen, chunks, blocks, b));
+            int64 i = B.first(cut, segLen, chunks, blocks, b);
+            int64 end = B.last(cut, segLen, chunks, blocks, b);
+            A id = p.identity();
+            Vector<A,16> a0 = heap Vector<A,16>(id, id, id, id, id, id, id, id, id, id, id, id, id, id, id, id);
+            Vector<A,16> a1 = a0;
+            while (i + 32L <= end) {
+                a0 = ReduceRowsAcross.each(a0, ReduceRowsAcross.lift16(x, aux, p0, p1, base, i, p), p);
+                a1 = ReduceRowsAcross.each(a1, ReduceRowsAcross.lift16(x, aux, p0, p1, base, i + 16L, p), p);
+                i = i + 32L;
+            }
+            a0 = ReduceRowsAcross.tail16(a0, x, aux, p0, p1, base, i, end, p);
+            a1 = ReduceRowsAcross.tail16(a1, x, aux, p0, p1, base, i + 16L, end, p);
+            Vector<A,16> d = ReduceRowsAcross.each(a0, a1, p);
+            A e0 = p.combine(p.combine(p.combine(d[0], d[8]), p.combine(d[4], d[12])),
+                p.combine(p.combine(d[2], d[10]), p.combine(d[6], d[14])));
+            A e1 = p.combine(p.combine(p.combine(d[1], d[9]), p.combine(d[5], d[13])),
+                p.combine(p.combine(d[3], d[11]), p.combine(d[7], d[15])));
+            part[b] = p.combine(e0, e1);
+        }
+    }
+
+    public #String kernel() { return "" + across.registeredName(); }
+
+    /** The partials of `blocks` chunks (`chunks` a segment) into `part`; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<A> part, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, KernelBuffer<int32> cut, uint32 segLen, uint32 chunks, uint32 blocks, R p) {
+        across.launch(s, grid: [(blocks + 15) / 16], block: [16])(part, x, aux, p0, p1, cut, segLen, chunks, blocks, p);
+    }
+}

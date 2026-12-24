@@ -22,13 +22,13 @@ public final class ReduceRows<R, V, B, E, A> {
 
     @Device
     static Vector<A,16> lift16(KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, int64 base, int64 i, R p) {
-        return heap Vector<A,16>(p.lift(V.load<E>(x, aux, p0, p1, base + i + 0L), i + 0L), p.lift(V.load<E>(x, aux, p0, p1, base + i + 1L), i + 1L), p.lift(V.load<E>(x, aux, p0, p1, base + i + 2L), i + 2L), p.lift(V.load<E>(x, aux, p0, p1, base + i + 3L), i + 3L), p.lift(V.load<E>(x, aux, p0, p1, base + i + 4L), i + 4L), p.lift(V.load<E>(x, aux, p0, p1, base + i + 5L), i + 5L), p.lift(V.load<E>(x, aux, p0, p1, base + i + 6L), i + 6L), p.lift(V.load<E>(x, aux, p0, p1, base + i + 7L), i + 7L), p.lift(V.load<E>(x, aux, p0, p1, base + i + 8L), i + 8L), p.lift(V.load<E>(x, aux, p0, p1, base + i + 9L), i + 9L), p.lift(V.load<E>(x, aux, p0, p1, base + i + 10L), i + 10L), p.lift(V.load<E>(x, aux, p0, p1, base + i + 11L), i + 11L), p.lift(V.load<E>(x, aux, p0, p1, base + i + 12L), i + 12L), p.lift(V.load<E>(x, aux, p0, p1, base + i + 13L), i + 13L), p.lift(V.load<E>(x, aux, p0, p1, base + i + 14L), i + 14L), p.lift(V.load<E>(x, aux, p0, p1, base + i + 15L), i + 15L));
+        return heap Vector<A,16>(p.lift(V.at<E>(x, aux, p0, p1, base, i + 0L), i + 0L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 1L), i + 1L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 2L), i + 2L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 3L), i + 3L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 4L), i + 4L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 5L), i + 5L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 6L), i + 6L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 7L), i + 7L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 8L), i + 8L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 9L), i + 9L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 10L), i + 10L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 11L), i + 11L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 12L), i + 12L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 13L), i + 13L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 14L), i + 14L), p.lift(V.at<E>(x, aux, p0, p1, base, i + 15L), i + 15L));
     }
 
     /** `acc` joined with element `i` of the segment at `base` when `i` is before `end`. */
     @Device
     static A one(A acc, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, int64 base, int64 i, int64 end, R p) {
-        if (i < end) { return p.combine(acc, p.lift(V.load<E>(x, aux, p0, p1, base + i), i)); }
+        if (i < end) { return p.combine(acc, p.lift(V.at<E>(x, aux, p0, p1, base, i), i)); }
         return acc;
     }
 
@@ -41,7 +41,7 @@ public final class ReduceRows<R, V, B, E, A> {
     public static void rows(KernelBuffer<A> part, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, KernelBuffer<int32> cut, uint32 segLen, uint32 chunks, uint32 blocks, R p) {
         uint32 b = KernelThread.globalIdX();
         if (b < blocks) {
-            int64 base = B.base(cut, segLen, chunks, blocks, b);
+            int64 base = V.start(p0, p1, B.base(cut, segLen, chunks, blocks, b));
             int64 i = B.first(cut, segLen, chunks, blocks, b);
             int64 end = B.last(cut, segLen, chunks, blocks, b);
             A id = p.identity();

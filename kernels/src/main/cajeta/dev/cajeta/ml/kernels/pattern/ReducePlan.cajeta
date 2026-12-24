@@ -9,6 +9,7 @@ public final class ReducePlan<R, V, O, E, A> implements SegmentPlan<E, A> {
     ReduceRows<R, V, Even, E, A> rows;
     ReduceLanes<R, V, Even, E, A, 32> lanes32;
     ReduceLanes<R, V, Even, E, A, 64> lanes64;
+    ReduceLevel<R, E, A> across;
     ReduceRows<Join<R, A>, Same, Even, A, A> joinRows;
     ReduceLanes<Join<R, A>, Same, Even, A, A, 32> join32;
     ReduceLanes<Join<R, A>, Same, Even, A, A, 64> join64;
@@ -48,6 +49,8 @@ public final class ReducePlan<R, V, O, E, A> implements SegmentPlan<E, A> {
             this.form = 1;
             this.virt = waveWidth != 32;
         }
+        this.across = null;
+        this.across #= V.across<R, E, A>(this.form == 0);
         this.part #= heap KernelBuffer<A>((uint64) 64L);
         this.part2 #= heap KernelBuffer<A>((uint64) 64L);
         this.partCap = (uint64) 64L;
@@ -114,7 +117,8 @@ public final class ReducePlan<R, V, O, E, A> implements SegmentPlan<E, A> {
         uint32 blocks = (uint32) segments * chunks;
         KernelBuffer<A> dst = this.part;
         if (chunks == 1) { dst = out; }
-        if (this.form == 0) { this.rows.runOn(s, dst, x, this.bound(), this.p0, this.p1, this.none, (uint32) segLen, chunks, blocks, this.piece); }
+        if (this.across != null && this.p0 >= (uint32) 16) { this.across.runOn(s, dst, x, this.bound(), this.p0, this.p1, this.none, (uint32) segLen, chunks, blocks, this.piece); }
+        else if (this.form == 0) { this.rows.runOn(s, dst, x, this.bound(), this.p0, this.p1, this.none, (uint32) segLen, chunks, blocks, this.piece); }
         else if (this.form == 2) { this.lanes64.runOn(s, dst, x, this.bound(), this.p0, this.p1, this.none, (uint32) segLen, chunks, blocks, this.piece); }
         else { this.lanes32.runOn(s, dst, x, this.bound(), this.p0, this.p1, this.none, (uint32) segLen, chunks, blocks, this.piece); }
         boolean inFirst = true;
