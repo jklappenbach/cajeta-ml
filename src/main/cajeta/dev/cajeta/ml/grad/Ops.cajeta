@@ -201,9 +201,7 @@ public final class Ops {
 
     /**
      * y = act(x . w + b): `x` (m x k) against `w` (k x n) with the bias `b` (n), act 0 none or
-     * 1 relu. One launch on the device: the fused small kernel below Gemm.large, the wide tile
-     * adding the bias as it stores at or above it (cajeta-ml-gpu 28.2.8). The composition
-     * where neither runs.
+     * 1 relu. On the device a Product plan adds the bias and the ReLU as it stores.
      */
     public static #Tensor<E> linear<E extends Floating>(Tensor<E> x, Tensor<E> w, Tensor<E> b, int32 act) {
         if (x.isOnGpu()) {
@@ -255,7 +253,7 @@ public final class Ops {
 
     /**
      * Whether geluBackNT runs here: `g` (m x k), `w` (n x k) and the pre-activation `h`
-     * (m x n) on the device at float32, the product past Gemm.large and unsplit.
+     * (m x n) on the device at float32.
      */
     public static boolean geluBackNTRuns<E extends Floating>(Tensor<E> g, Tensor<E> w, Tensor<E> h) {
         if (!g.isOnGpu() || g.ndim() != 2 || w.ndim() != 2 || h.ndim() != 2) { return false; }
@@ -270,10 +268,8 @@ public final class Ops {
 
     /**
      * (`g` . `w`^T) times GELU's slope (the erf form) at `h`, element by element: the input
-     * gradient of a Linear whose input is a GELU's output, carried through the GELU as the
-     * wide tile stores the product (Gemm.tiled128GeluBack), where a GEMM wrote the GELU's
-     * cotangent and a pass read it back. `w` is transposed first, as matmulNT does with no
-     * tune store. Callers check geluBackNTRuns.
+     * gradient of a Linear whose input is a GELU's output, carried through the GELU as a
+     * Product plan stores the product, `w` read in place. Callers check geluBackNTRuns.
      */
     public static #Tensor<E> geluBackNT<E extends Floating>(Tensor<E> g, Tensor<E> w, Tensor<E> h) {
         int64 m = g.shapeAt(0);
@@ -286,10 +282,9 @@ public final class Ops {
     }
 
     /**
-     * `a` . `b`^T for 2-D `a` (m x k) and `b` (n x k): on the device at Gemm.large shapes the
-     * wide tile's NT member reads `b` as stored, where it runs (Gemm.tiled128NT), else `b` is
-     * transposed and multiplied. A Linear's input gradient G . W^T is this shape, and the
-     * in-place read saves W^T's copy (cajeta-ml-gpu 28.2.8).
+     * `a` . `b`^T for 2-D `a` (m x k) and `b` (n x k): on the device a Product plan reads `b`
+     * as stored, or from its own copy where that member is the faster one. A Linear's input
+     * gradient G . W^T is this shape.
      */
     public static #Tensor<E> matmulNT<E extends Floating>(Tensor<E> a, Tensor<E> b) {
         if (a.isOnGpu() && a.ndim() == 2 && b.ndim() == 2) {
@@ -309,10 +304,8 @@ public final class Ops {
     }
 
     /**
-     * `a`^T . `b` for 2-D `a` (k x m) and `b` (k x n): on the device the transposed-A
-     * split member reads `a` in place when the product splits K (Gemm.tiledTN), else `a`
-     * is transposed and multiplied as before. A weight gradient X^T . G is this shape, and
-     * the in-place read saves X's 16 to 64 MB copy (cajeta-ml-gpu 28.2.8).
+     * `a`^T . `b` for 2-D `a` (k x m) and `b` (k x n): on the device a Product plan reads `a`
+     * in place. A weight gradient X^T . G is this shape.
      */
     public static #Tensor<E> matmulTN<E extends Floating>(Tensor<E> a, Tensor<E> b) {
         if (a.isOnGpu() && a.ndim() == 2 && b.ndim() == 2) {
@@ -394,7 +387,7 @@ public final class Ops {
 
     /**
      * Strides [outer, inner, row, col] of one head's (rows x d) block of a (seqs·rows, heads·d)
-     * projection, or of its transpose, for Gemm.tiledStrided.
+     * projection, or of its transpose, for a Product plan's runInside.
      */
     static #int64[] headStrides(int64 rows, int64 heads, int64 d, boolean trans) {
         int64 e = heads * d;
