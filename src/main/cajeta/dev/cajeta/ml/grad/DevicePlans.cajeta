@@ -1,5 +1,6 @@
 package dev.cajeta.ml.grad;
 
+import cajeta.lang.String;
 import cajeta.math.Tensor;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
@@ -35,11 +36,79 @@ public final class DevicePlans {
     static ProductPlan<float32> sloped;
     static ProductPlan<float32>[] scaled;
     static float32[] scaledBy;
+    static String store;
+    static boolean tuning;
 
     public DevicePlans() { return; }
 
     /** How many operations have run through a pattern plan. */
     public static int64 runs() { return DevicePlans.ran; }
+
+    /** Keeps the dense products' timed choices in `d` ("" for none: the fixed rules); the plans drop what they remember. */
+    public static void setTuneDir(String d) {
+        DevicePlans.store #= d.clone();
+        DevicePlans.tuning = d.byteLength() > 0;
+        if (DevicePlans.whole != null) { DevicePlans.whole.setTuneDir(d); }
+        if (DevicePlans.rightTurned != null) { DevicePlans.rightTurned.setTuneDir(d); }
+        if (DevicePlans.leftTurned != null) { DevicePlans.leftTurned.setTuneDir(d); }
+        if (DevicePlans.biased != null) { DevicePlans.biased.setTuneDir(d); }
+        if (DevicePlans.biasedRelu != null) { DevicePlans.biasedRelu.setTuneDir(d); }
+        if (DevicePlans.sloped != null) { DevicePlans.sloped.setTuneDir(d); }
+    }
+
+    /** Whether a tune store is set. */
+    public static boolean tuned() { return DevicePlans.tuning; }
+
+    /** Member timings the dense product plans have run. */
+    public static int64 timings() {
+        int64 t = 0L;
+        if (DevicePlans.whole != null) { t = t + DevicePlans.whole.timings(); }
+        if (DevicePlans.rightTurned != null) { t = t + DevicePlans.rightTurned.timings(); }
+        if (DevicePlans.leftTurned != null) { t = t + DevicePlans.leftTurned.timings(); }
+        if (DevicePlans.biased != null) { t = t + DevicePlans.biased.timings(); }
+        if (DevicePlans.biasedRelu != null) { t = t + DevicePlans.biasedRelu.timings(); }
+        if (DevicePlans.sloped != null) { t = t + DevicePlans.sloped.timings(); }
+        return t;
+    }
+
+    static void needLeftTurned() {
+        if (DevicePlans.leftTurned != null) { return; }
+        Product<left: Columns> front = heap Product<left: Columns>();
+        DevicePlans.leftTurned #= front.prepare();
+        if (DevicePlans.tuning) { DevicePlans.leftTurned.setTuneDir(DevicePlans.store); }
+    }
+
+    static void needBiased() {
+        if (DevicePlans.biased != null) { return; }
+        Product<epilogue: ColumnBias> front = heap Product<epilogue: ColumnBias>();
+        DevicePlans.biased #= front.prepare();
+        if (DevicePlans.tuning) { DevicePlans.biased.setTuneDir(DevicePlans.store); }
+    }
+
+    static void needBiasedRelu() {
+        if (DevicePlans.biasedRelu != null) { return; }
+        Product<epilogue: ColumnBiasRelu> front = heap Product<epilogue: ColumnBiasRelu>();
+        DevicePlans.biasedRelu #= front.prepare();
+        if (DevicePlans.tuning) { DevicePlans.biasedRelu.setTuneDir(DevicePlans.store); }
+    }
+
+    /**
+     * Under a tune store, settles the forward and weight-gradient products of a Linear layer taking `rows` rows of
+     * `in` to `out`, timing on scratch operands, so a later step at that shape times nothing. Nothing with no store.
+     */
+    public static void prewarm(int64 rows, int64 in, int64 out) {
+        if (!DevicePlans.tuning) { return; }
+        KernelStream s #= KernelStream.current();
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (rows * in));
+        KernelBuffer<float32> w = heap KernelBuffer<float32>((uint64) (in * out));
+        KernelBuffer<float32> g = heap KernelBuffer<float32>((uint64) (rows * out));
+        DevicePlans.needBiased();
+        DevicePlans.needBiasedRelu();
+        DevicePlans.needLeftTurned();
+        DevicePlans.biased.resolve(s, x, w, rows, out, in);
+        DevicePlans.biasedRelu.resolve(s, x, w, rows, out, in);
+        DevicePlans.leftTurned.resolve(s, x, g, in, out, rows);
+    }
 
     /** `out[i]` = the map `kind` (Elementwise's codes) of `x[i]` with scalar `c`, for `n` elements. */
     public static void map(KernelBuffer<float32> out, KernelBuffer<float32> x, int64 n, int32 kind, float32 c) {
@@ -173,9 +242,11 @@ public final class DevicePlans {
         if (DevicePlans.whole == null) {
             Product<epilogue: Plain> front = heap Product<epilogue: Plain>();
             DevicePlans.whole #= front.prepare();
+            if (DevicePlans.tuning) { DevicePlans.whole.setTuneDir(DevicePlans.store); }
         }
         KernelStream s #= KernelStream.current();
         DevicePlans.ran = DevicePlans.ran + 1L;
+        if (DevicePlans.tuning) { DevicePlans.whole.resolve(s, a, b, m, n, k); }
         DevicePlans.whole.run(s, c, a, b, m, n, k);
     }
 
@@ -186,9 +257,11 @@ public final class DevicePlans {
         if (DevicePlans.rightTurned == null) {
             Product<right: Columns> front = heap Product<right: Columns>();
             DevicePlans.rightTurned #= front.prepare();
+            if (DevicePlans.tuning) { DevicePlans.rightTurned.setTuneDir(DevicePlans.store); }
         }
         KernelStream s #= KernelStream.current();
         DevicePlans.ran = DevicePlans.ran + 1L;
+        if (DevicePlans.tuning) { DevicePlans.rightTurned.resolve(s, a, b, m, n, k); }
         DevicePlans.rightTurned.run(s, c, a, b, m, n, k);
     }
 
@@ -196,12 +269,10 @@ public final class DevicePlans {
 
     /** `c` (m x n) = `a`^T . `b`, `a` stored k x m and read in place. */
     public static void productTN(KernelBuffer<float32> c, KernelBuffer<float32> a, KernelBuffer<float32> b, int64 m, int64 n, int64 k) {
-        if (DevicePlans.leftTurned == null) {
-            Product<left: Columns> front = heap Product<left: Columns>();
-            DevicePlans.leftTurned #= front.prepare();
-        }
+        DevicePlans.needLeftTurned();
         KernelStream s #= KernelStream.current();
         DevicePlans.ran = DevicePlans.ran + 1L;
+        if (DevicePlans.tuning) { DevicePlans.leftTurned.resolve(s, a, b, m, n, k); }
         DevicePlans.leftTurned.run(s, c, a, b, m, n, k);
     }
 
@@ -212,17 +283,13 @@ public final class DevicePlans {
         KernelStream s #= KernelStream.current();
         DevicePlans.ran = DevicePlans.ran + 1L;
         if (act == 1) {
-            if (DevicePlans.biasedRelu == null) {
-                Product<epilogue: ColumnBiasRelu> front = heap Product<epilogue: ColumnBiasRelu>();
-                DevicePlans.biasedRelu #= front.prepare();
-            }
+            DevicePlans.needBiasedRelu();
+            if (DevicePlans.tuning) { DevicePlans.biasedRelu.resolve(s, x, w, m, n, k); }
             DevicePlans.biasedRelu.run(s, c, x, w, m, n, k, bias);
             return;
         }
-        if (DevicePlans.biased == null) {
-            Product<epilogue: ColumnBias> plain = heap Product<epilogue: ColumnBias>();
-            DevicePlans.biased #= plain.prepare();
-        }
+        DevicePlans.needBiased();
+        if (DevicePlans.tuning) { DevicePlans.biased.resolve(s, x, w, m, n, k); }
         DevicePlans.biased.run(s, c, x, w, m, n, k, bias);
     }
 
@@ -233,9 +300,11 @@ public final class DevicePlans {
         if (DevicePlans.sloped == null) {
             Product<right: Columns, epilogue: GeluErfSlope> front = heap Product<right: Columns, epilogue: GeluErfSlope>();
             DevicePlans.sloped #= front.prepare();
+            if (DevicePlans.tuning) { DevicePlans.sloped.setTuneDir(DevicePlans.store); }
         }
         KernelStream s #= KernelStream.current();
         DevicePlans.ran = DevicePlans.ran + 1L;
+        if (DevicePlans.tuning) { DevicePlans.sloped.resolve(s, g, w, m, n, k); }
         DevicePlans.sloped.run(s, c, g, w, m, n, k, h);
     }
 

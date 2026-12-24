@@ -7,7 +7,7 @@ import cajeta.math.Tensor;
 import cajeta.time.Clock;
 import dev.cajeta.unit.Assert;
 import dev.cajeta.ml.data.Digits;
-import dev.cajeta.ml.kernels.gemm.LayerProducts;
+import dev.cajeta.ml.grad.DevicePlans;
 import dev.cajeta.ml.train.SpelaConfig;
 import dev.cajeta.ml.train.SpelaTrainer;
 
@@ -59,16 +59,16 @@ public class SpelaTuneTest {
         float64[] want #= SpelaDeviceTest.curve(plain, x, y, 3);
         SpelaTrainer tuned #= SpelaTuneTest.trainer(store);
         tuned.prewarm(x.shapeAt(0));
-        int64 t0 = LayerProducts.timings();
+        int64 t0 = DevicePlans.timings();
+        Assert.isTrue(t0 > 0L);
         float64[] got #= SpelaDeviceTest.curve(tuned, x, y, 3);
-        Assert.equals(t0, LayerProducts.timings());
-        System.stdout.println("  tuned layer products: forward " + LayerProducts.lastForward() + ", weight grad "
-            + LayerProducts.lastWeightGrad() + ", timings " + t0);
+        Assert.equals(t0, DevicePlans.timings());
+        System.stdout.println("  tuned layer products: timings " + t0);
         SpelaDeviceTest.sameCurve("tuned against untuned", want, got, 2.0e-3);
         SpelaTrainer again #= SpelaTuneTest.trainer(store);
-        int64 t1 = LayerProducts.timings();
+        int64 t1 = DevicePlans.timings();
         again.prewarm(x.shapeAt(0));
-        Assert.equals(t1, LayerProducts.timings());
-        LayerProducts.setTuneDir("");
+        Assert.equals(t1, DevicePlans.timings());
+        DevicePlans.setTuneDir("");
     }
 }
