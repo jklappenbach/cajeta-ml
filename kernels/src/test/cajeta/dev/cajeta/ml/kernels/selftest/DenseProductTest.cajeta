@@ -10,12 +10,12 @@ import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import dev.cajeta.unit.Assert;
 import dev.cajeta.ml.kernels.Gemm;
-import dev.cajeta.ml.kernels.gemm.dense.Accumulate;
+import dev.cajeta.ml.kernels.pattern.piece.Added;
 import dev.cajeta.ml.kernels.gemm.dense.Across;
 import dev.cajeta.ml.kernels.gemm.dense.Along;
-import dev.cajeta.ml.kernels.gemm.dense.ColumnBiasRelu;
+import dev.cajeta.ml.kernels.pattern.piece.ColumnBiasRelu;
 import dev.cajeta.ml.kernels.gemm.dense.DenseProduct;
-import dev.cajeta.ml.kernels.gemm.dense.Plain;
+import dev.cajeta.ml.kernels.pattern.piece.Plain;
 import dev.cajeta.ml.kernels.testing.ValueCheck;
 
 /** kernel-patterns 10a.1.5 to 10a.1.7: the dense product plan, split and whole, against `Gemm`'s hand members. */
@@ -97,7 +97,7 @@ public class DenseProductTest {
         KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (m * n));
         KernelStream s #= KernelStream.current();
         DenseProduct<Along, Across, ColumnBiasRelu, float32> layer = heap DenseProduct<Along, Across, ColumnBiasRelu, float32>();
-        DenseProduct<Along, Across, Accumulate, float32> adds = heap DenseProduct<Along, Across, Accumulate, float32>();
+        DenseProduct<Along, Across, Added, float32> adds = heap DenseProduct<Along, Across, Added, float32>();
         uint32 splits = layer.slices(m, n, k);
         Assert.isTrue(splits > (uint32) 1);
         Gemm.tiled128SplitRolled<float32>(plain, a, b, m, n, k, splits, false);

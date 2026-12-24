@@ -1,0 +1,36 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+
+/**
+ * A prepared {@link Product} (kernel-patterns spec 17.9): `c` (m x n) = the epilogue of `a` . `b` over a shared
+ * dimension of `k`. It keeps no state of a call, so one plan serves any buffers; every run is queued on `s`.
+ */
+public interface ProductPlan<E> extends Plan {
+    /** One product. */
+    void run(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k);
+
+    /** One product whose epilogue reads `bound`: a value a column (n) or a cell (m x n). */
+    void run(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, KernelBuffer<E> bound);
+
+    /** `batch` equal products stored one after another, in one launch. */
+    void runStack(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, int64 batch);
+
+    /** {@link #runStack} whose epilogue reads `bound`. */
+    void runStack(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, int64 batch, KernelBuffer<E> bound);
+
+    /** `batch` products in `heads` heads, each operand and the output in place inside a larger tensor. */
+    void runInside(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, int64 batch, int64 heads,
+                   Inside cAt, Inside aAt, Inside bAt);
+
+    /** Keeps this plan's timed choices in `d` ("" for none: the fixed rules). */
+    void setTuneDir(String d);
+
+    /** Settles the member for m x n x k under a tune store, timing on `a` and `b` the first time. */
+    void resolve(KernelStream s, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k);
+
+    /** Member timings this plan has run. */
+    int64 timings();
+}

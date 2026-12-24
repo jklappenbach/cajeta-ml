@@ -1,0 +1,33 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.ml.kernels.gemm.dense.DenseProductPlan;
+import dev.cajeta.ml.kernels.pattern.piece.Plain;
+
+/**
+ * Pattern: the dense product `c` (m x n) = `a` (m x k) . `b` (k x n) of one element type, with `epilogue` applied to
+ * each sum as it is stored (kernel-patterns spec 17.9). `left` and `right` say how each operand is stored: `Rows` as
+ * its matrix, `Columns` transposed (k x m, n x k).
+ */
+public final class Product<left = Rows, right = Rows, epilogue extends ProductEpilogue<element> = Plain, order = Stable, element = float32> {
+    public Product() { return; }
+
+    /** Throws for an order no float product has a form for. */
+    static void allowed(int32 kind) {
+        if (kind == 0) { throw heap XpuLaunchException("Product: no exact form for a float product; write Contract under Exact (kernel-patterns 17.9.6)"); }
+    }
+
+    /** The plan for the active device. */
+    public #ProductPlan<element> prepare() {
+        Product.allowed(order.kind());
+        return heap DenseProductPlan<typeof(left.productLeft()), typeof(right.productRight()), epilogue, element>();
+    }
+
+    /** The plan for an epilogue written at the call, a lambda over the sum or a piece literal; it keeps the piece. */
+    public static #ProductPlan<element> of(epilogue p) {
+        Product.allowed(order.kind());
+        DenseProductPlan<typeof(left.productLeft()), typeof(right.productRight()), epilogue, element> plan = heap DenseProductPlan<typeof(left.productLeft()), typeof(right.productRight()), epilogue, element>();
+        plan.hold(#p);
+        return #plan;
+    }
+}

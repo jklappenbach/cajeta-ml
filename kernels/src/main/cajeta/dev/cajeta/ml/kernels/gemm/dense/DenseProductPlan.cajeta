@@ -1,0 +1,82 @@
+package dev.cajeta.ml.kernels.gemm.dense;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.ml.kernels.Gemm;
+import dev.cajeta.ml.kernels.pattern.Inside;
+import dev.cajeta.ml.kernels.pattern.ProductPlan;
+import dev.cajeta.ml.kernels.pattern.ViewArgs;
+
+/**
+ * The plan behind `Product` (kernel-patterns spec 17.9): one product runs the plain 16 x 16 tile below `Gemm.large`
+ * and the wide tile, split over K where the rule says, at or past it; a stack runs the 64 x 64 tile.
+ */
+public final class DenseProductPlan<LA, RB, Epi, E> implements ProductPlan<E> {
+    DenseProduct<LA, RB, Epi, E> wide;
+    DenseTile16<LA, RB, Epi, E> plain;
+    DenseStack<LA, RB, Epi, E> stacks;
+    Epi piece;
+    KernelBuffer<E> none;
+
+    public DenseProductPlan() {
+        this.wide #= heap DenseProduct<LA, RB, Epi, E>();
+        this.plain #= heap DenseTile16<LA, RB, Epi, E>();
+        this.stacks #= heap DenseStack<LA, RB, Epi, E>();
+        this.piece = null;
+        this.none #= heap KernelBuffer<E>((uint64) 1L);
+    }
+
+    /** Keeps `p`, an epilogue made at a call with the values it captured; the runs that follow pass it to the kernels. */
+    public void hold(Epi p) {
+        this.piece #= p;
+        this.wide.hold(this.piece);
+        this.stacks.hold(this.piece);
+    }
+
+    /** The kernel a product at or past `Gemm.large` reads in place with. */
+    public #String kernel() { return this.wide.kernel(); }
+
+    public boolean virtualWave() { return false; }
+
+    public int64 selections() { return 1L; }
+
+    /** Refused: a product's strides are arguments of `runInside`. */
+    public void bind(ViewArgs args) { throw heap XpuLaunchException("Product: no view arguments to bind; strides are arguments of runInside"); }
+
+    public void setTuneDir(String d) { this.wide.setTuneDir(d); }
+
+    public void resolve(KernelStream s, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k) {
+        if (this.takesWide(m, n, k)) { this.wide.resolve(s, a, b, m, n, k); }
+    }
+
+    public int64 timings() { return this.wide.timings(); }
+
+    /** Whether an m x n x k product runs the wide tile: enough 128 x 128 tiles, or a split over K. */
+    boolean takesWide(int64 m, int64 n, int64 k) { return Gemm.large(m, n) || this.wide.slices(m, n, k) > (uint32) 1; }
+
+    public void run(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k) {
+        this.run(s, c, a, b, m, n, k, null);
+    }
+
+    public void run(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, KernelBuffer<E> bound) {
+        if (this.takesWide(m, n, k)) { this.wide.run(s, c, a, b, m, n, k, bound); return; }
+        KernelBuffer<E> read = bound;
+        if (read == null) { read = this.none; }
+        this.plain.runOn(s, c, a, b, m, n, k, 1L, read, this.piece);
+    }
+
+    public void runStack(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, int64 batch) {
+        this.stacks.run(s, c, a, b, m, n, k, batch, null);
+    }
+
+    public void runStack(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, int64 batch, KernelBuffer<E> bound) {
+        this.stacks.run(s, c, a, b, m, n, k, batch, bound);
+    }
+
+    public void runInside(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, int64 batch, int64 heads,
+                          Inside cAt, Inside aAt, Inside bAt) {
+        this.stacks.runStrided(s, c, a, b, m, n, k, batch, heads, aAt.steps(), bAt.steps(), cAt.steps(), null);
+    }
+}

@@ -1,0 +1,192 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.Gemm;
+import dev.cajeta.ml.kernels.gemm.dense.Across;
+import dev.cajeta.ml.kernels.gemm.dense.Along;
+import dev.cajeta.ml.kernels.gemm.dense.DenseProduct;
+import dev.cajeta.ml.kernels.gemm.dense.DenseStack;
+import dev.cajeta.ml.kernels.gemm.dense.DenseTile16;
+import dev.cajeta.ml.kernels.pattern.Columns;
+import dev.cajeta.ml.kernels.pattern.Exact;
+import dev.cajeta.ml.kernels.pattern.Inside;
+import dev.cajeta.ml.kernels.pattern.Product;
+import dev.cajeta.ml.kernels.pattern.ProductPlan;
+import dev.cajeta.ml.kernels.pattern.Rows;
+import dev.cajeta.ml.kernels.pattern.piece.Added;
+import dev.cajeta.ml.kernels.pattern.piece.ColumnBias;
+import dev.cajeta.ml.kernels.pattern.piece.Plain;
+import dev.cajeta.ml.kernels.pattern.piece.Scaled;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 17.9 (plan 10a.1.10): each spelling of `Product` gives the bits of the dense members it names. */
+public class PatternProductTest {
+    public PatternProductTest() { return; }
+
+    /** One product through `p` and through the member of `LA`, `RB`, `Epi` its shape takes; `reads` when the epilogue reads a bound buffer. */
+    static void one<LA, RB, Epi>(ProductPlan<float32> p, Epi piece, boolean reads, String what, int64 m, int64 n, int64 k) {
+        float32[] ha #= DenseTileTest.values(m * k, 3L);
+        float32[] hb #= DenseTileTest.values(k * n, 11L);
+        float32[] hc #= DenseTileTest.values(m * n, 19L);
+        KernelBuffer<float32> a #= DenseTileTest.device(ha, m * k);
+        KernelBuffer<float32> b #= DenseTileTest.device(hb, k * n);
+        KernelBuffer<float32> bound #= DenseTileTest.device(hc, m * n);
+        KernelBuffer<float32> read = null;
+        if (reads) { read = bound; }
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelStream s #= KernelStream.current();
+        if (reads) { p.run(s, got, a, b, m, n, k, bound); } else { p.run(s, got, a, b, m, n, k); }
+        DenseProduct<LA, RB, Epi, float32> wide = heap DenseProduct<LA, RB, Epi, float32>();
+        DenseTile16<LA, RB, Epi, float32> plain = heap DenseTile16<LA, RB, Epi, float32>();
+        wide.hold(piece);
+        if (Gemm.large(m, n) || Gemm.splitsFor(m, n, k) > (uint32) 1) { wide.run(s, want, a, b, m, n, k, read); }
+        else { plain.runOn(s, want, a, b, m, n, k, 1L, bound, piece); }
+        s.sync();
+        Assert.isTrue(DenseTileTest.same(what + " " + m + "x" + n + "x" + k, got, want, m * n));
+    }
+
+    /** A stack of products through `p` and through the stack member of `LA`, `RB`, `Epi`. */
+    static void stacked<LA, RB, Epi>(ProductPlan<float32> p, Epi piece, boolean reads, String what, int64 batch, int64 m, int64 n, int64 k) {
+        float32[] ha #= DenseTileTest.values(batch * m * k, 5L);
+        float32[] hb #= DenseTileTest.values(batch * k * n, 7L);
+        float32[] hc #= DenseTileTest.values(batch * m * n, 23L);
+        KernelBuffer<float32> a #= DenseTileTest.device(ha, batch * m * k);
+        KernelBuffer<float32> b #= DenseTileTest.device(hb, batch * k * n);
+        KernelBuffer<float32> bound #= DenseTileTest.device(hc, batch * m * n);
+        KernelBuffer<float32> read = null;
+        if (reads) { read = bound; }
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (batch * m * n));
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (batch * m * n));
+        KernelStream s #= KernelStream.current();
+        if (reads) { p.runStack(s, got, a, b, m, n, k, batch, bound); } else { p.runStack(s, got, a, b, m, n, k, batch); }
+        DenseStack<LA, RB, Epi, float32> ref = heap DenseStack<LA, RB, Epi, float32>();
+        ref.hold(piece);
+        ref.run(s, want, a, b, m, n, k, batch, read);
+        s.sync();
+        Assert.isTrue(DenseTileTest.same(what + " stack " + batch + "x" + m + "x" + n + "x" + k, got, want, batch * m * n));
+    }
+
+    /** `p` at a shape for each member: the plain tile, the wide tile, a split over K, a stack. */
+    static void forms<LA, RB, Epi>(ProductPlan<float32> p, Epi piece, boolean reads, String what) {
+        PatternProductTest.one<LA, RB, Epi>(p, piece, reads, what, 40L, 33L, 29L);
+        PatternProductTest.one<LA, RB, Epi>(p, piece, reads, what, 770L, 650L, 20L);
+        PatternProductTest.one<LA, RB, Epi>(p, piece, reads, what, 128L, 130L, 1024L);
+        PatternProductTest.stacked<LA, RB, Epi>(p, piece, reads, what, 3L, 37L, 50L, 29L);
+    }
+
+    @Test
+    public void aProductAsStoredRunsTheMembersItNames() {
+        int64[] mark #= ValueCheck.mark();
+        Product<epilogue: Plain> stored = heap Product<epilogue: Plain>();
+        ProductPlan<float32> p #= stored.prepare();
+        Plain none = null;
+        PatternProductTest.forms<Along, Across, Plain>(p, none, false, "as stored");
+        ValueCheck.credit(mark);
+    }
+
+    @Test
+    public void anOperandInColumnsIsReadInPlace() {
+        int64[] mark #= ValueCheck.mark();
+        Product<right: Columns> back = heap Product<right: Columns>();
+        ProductPlan<float32> right #= back.prepare();
+        Plain none = null;
+        PatternProductTest.forms<Along, Along, Plain>(right, none, false, "right in columns");
+        PatternProductTest.one<Along, Along, Plain>(right, none, false, "right in columns", 4096L, 130L, 16L);
+        Product<left: Columns, epilogue: Added> grad = heap Product<left: Columns, epilogue: Added>();
+        ProductPlan<float32> left #= grad.prepare();
+        Added noAdd = null;
+        PatternProductTest.forms<Across, Across, Added>(left, noAdd, true, "left in columns, added");
+        ValueCheck.credit(mark);
+    }
+
+    @Test
+    public void anEpilogueReadsItsBoundColumn() {
+        int64[] mark #= ValueCheck.mark();
+        Product<epilogue: ColumnBias> layer = heap Product<epilogue: ColumnBias>();
+        ProductPlan<float32> p #= layer.prepare();
+        ColumnBias none = null;
+        PatternProductTest.forms<Along, Across, ColumnBias>(p, none, true, "column bias");
+        ValueCheck.credit(mark);
+    }
+
+    @Test
+    public void aLambdaOverTheSumIsTheEpilogue() {
+        int64[] mark #= ValueCheck.mark();
+        float32 alpha = 0.125f;
+        ProductPlan<float32> p #= Product.of((sum) -> sum * alpha);
+        Scaled eighth = heap Scaled(alpha);
+        PatternProductTest.forms<Along, Across, Scaled>(p, eighth, false, "lambda scale");
+        ValueCheck.credit(mark);
+    }
+
+    @Test
+    public void aStackInsideALargerTensorIsPlacedByItsStrides() {
+        int64[] mark #= ValueCheck.mark();
+        int64 m = 37L;
+        int64 n = 50L;
+        int64 k = 29L;
+        float32[] ha #= DenseTileTest.values(4L * m * k, 5L);
+        float32[] hb #= DenseTileTest.values(4L * k * n, 7L);
+        KernelBuffer<float32> a #= DenseTileTest.device(ha, 4L * m * k);
+        KernelBuffer<float32> b #= DenseTileTest.device(hb, 4L * k * n);
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (4L * m * n));
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (4L * m * n));
+        Product<epilogue: Plain> stored = heap Product<epilogue: Plain>();
+        ProductPlan<float32> p #= stored.prepare();
+        KernelStream s #= KernelStream.current();
+        Inside cAt #= Inside.of(2L * m * n, m * n, n, 1L);
+        Inside aAt #= Inside.of(2L * m * k, m * k, k, 1L);
+        Inside bAt #= Inside.of(2L * k * n, k * n, n, 1L);
+        p.runInside(s, got, a, b, m, n, k, 4L, 2L, cAt, aAt, bAt);
+        p.runStack(s, want, a, b, m, n, k, 4L);
+        s.sync();
+        Assert.isTrue(DenseTileTest.same("two heads of two, by strides", got, want, 4L * m * n));
+        ValueCheck.credit(mark);
+    }
+
+    @Test
+    public void onePlanServesAnyBuffersAndAnExactFloatProductIsRefused() {
+        int64[] mark #= ValueCheck.mark();
+        int64 m = 40L;
+        int64 n = 33L;
+        int64 k = 29L;
+        float32[] ha #= DenseTileTest.values(m * k, 3L);
+        float32[] hb #= DenseTileTest.values(k * n, 11L);
+        float32[] ha2 #= DenseTileTest.values(m * k, 29L);
+        float32[] hb2 #= DenseTileTest.values(k * n, 31L);
+        KernelBuffer<float32> a #= DenseTileTest.device(ha, m * k);
+        KernelBuffer<float32> b #= DenseTileTest.device(hb, k * n);
+        KernelBuffer<float32> a2 #= DenseTileTest.device(ha2, m * k);
+        KernelBuffer<float32> b2 #= DenseTileTest.device(hb2, k * n);
+        KernelBuffer<float32> first = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> other = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> again = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (m * n));
+        Product<epilogue: Plain> stored = heap Product<epilogue: Plain>();
+        ProductPlan<float32> p #= stored.prepare();
+        KernelStream s #= KernelStream.current();
+        p.run(s, first, a, b, m, n, k);
+        p.run(s, other, a2, b2, m, n, k);
+        p.run(s, again, a, b, m, n, k);
+        Gemm.tiled16<float32>(want, a, b, m, n, k);
+        s.sync();
+        Assert.isTrue(DenseTileTest.same("first buffers", first, want, m * n));
+        Assert.isTrue(DenseTileTest.same("the same buffers again", again, want, m * n));
+        Assert.equals(1L, p.selections());
+        Product<order: Exact> exact = heap Product<order: Exact>();
+        boolean refused = false;
+        try {
+            ProductPlan<float32> never #= exact.prepare();
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            refused = msg.contains("Contract");
+        }
+        Assert.isTrue(refused);
+        ValueCheck.credit(mark);
+    }
+}

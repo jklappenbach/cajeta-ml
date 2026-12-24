@@ -7,14 +7,14 @@ import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import dev.cajeta.unit.Assert;
 import dev.cajeta.ml.kernels.Gemm;
-import dev.cajeta.ml.kernels.gemm.dense.Accumulate;
+import dev.cajeta.ml.kernels.pattern.piece.Added;
 import dev.cajeta.ml.kernels.gemm.dense.Across;
 import dev.cajeta.ml.kernels.gemm.dense.Along;
-import dev.cajeta.ml.kernels.gemm.dense.ColumnBias;
-import dev.cajeta.ml.kernels.gemm.dense.ColumnBiasRelu;
+import dev.cajeta.ml.kernels.pattern.piece.ColumnBias;
+import dev.cajeta.ml.kernels.pattern.piece.ColumnBiasRelu;
 import dev.cajeta.ml.kernels.gemm.dense.DenseTile128;
-import dev.cajeta.ml.kernels.gemm.dense.GeluErfSlope;
-import dev.cajeta.ml.kernels.gemm.dense.Plain;
+import dev.cajeta.ml.kernels.pattern.piece.GeluErfSlope;
+import dev.cajeta.ml.kernels.pattern.piece.Plain;
 import dev.cajeta.ml.kernels.testing.ValueCheck;
 
 /** kernel-patterns 10a.1.1 to 10a.1.3: the dense product's templated wide tile against `Gemm`'s hand tile, bit for bit. */
@@ -146,8 +146,8 @@ public class DenseTileTest {
         s.sync();
         Assert.isTrue(DenseTileTest.same("GELU slope", got, want, m * n));
 
-        Accumulate noAcc = null;
-        DenseTile128<Along, Across, Accumulate, float32> acc = heap DenseTile128<Along, Across, Accumulate, float32>();
+        Added noAcc = null;
+        DenseTile128<Along, Across, Added, float32> acc = heap DenseTile128<Along, Across, Added, float32>();
         want.upload(hcell);
         got.upload(hcell);
         Gemm.tiled128Acc<float32>(want, a, b, m, n, k);
