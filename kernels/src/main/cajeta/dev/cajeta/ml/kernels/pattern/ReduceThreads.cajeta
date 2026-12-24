@@ -6,11 +6,11 @@ import cajeta.xpu.KernelStream;
 import cajeta.xpu.KernelThread;
 
 /**
- * Reduce, GPU form for runs that lie across the data: one thread owns one chunk and works the fixed
- * shape ({@link ReduceShape}) through in order, so the lanes of a wave read neighbouring runs.
+ * Reduce over equal segments, GPU form for runs that lie across the data: one thread owns one chunk and works
+ * the fixed shape ({@link ReduceShape}) through in order, so the lanes of a wave read neighbouring runs.
  */
 @Unfused(deep = true)
-public final class ReduceThreads<R, V, B, E, A> implements ReduceLevel<R, E, A> {
+public final class ReduceThreads<R, V, E, A> implements ReduceLevel<R, E, A> {
     public ReduceThreads() { return; }
 
     /** One lane's partial of the chunk: elements `i`, `i + 32`, `i + 64` and `i + 96` before `end`, from the identity. */
@@ -30,21 +30,29 @@ public final class ReduceThreads<R, V, B, E, A> implements ReduceLevel<R, E, A> 
         return acc;
     }
 
+    /** Thread `g` works chunk `g / segs` of segment `g mod segs`; a chunk is `per` elements. One chunk a segment has bounds every thread shares. */
     @Kernel(targets = {"gpu"})
-    public static void threads(KernelBuffer<A> part, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, KernelBuffer<int32> cut, uint32 segLen, uint32 chunks, uint32 blocks, R p) {
+    public static void threads(KernelBuffer<A> part, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, uint32 segLen, uint32 chunks, uint32 segs, uint32 per, R p) {
         uint32 g = KernelThread.globalIdX();
-        if (g < blocks) {
-            uint32 segs = blocks / chunks;
-            uint32 ch = g / segs;
-            uint32 b = (g - ch * segs) * chunks + ch;
-            int64 base = V.start(p0, p1, B.base(cut, segLen, chunks, blocks, b));
-            int64 first = B.first(cut, segLen, chunks, blocks, b);
-            int64 end = B.last(cut, segLen, chunks, blocks, b);
-            A q0 = p.combine(p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 0L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 16L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 8L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 24L, end, p))), p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 4L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 20L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 12L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 28L, end, p))));
-            A q1 = p.combine(p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 2L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 18L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 10L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 26L, end, p))), p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 6L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 22L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 14L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 30L, end, p))));
-            A q2 = p.combine(p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 1L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 17L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 9L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 25L, end, p))), p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 5L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 21L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 13L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 29L, end, p))));
-            A q3 = p.combine(p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 3L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 19L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 11L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 27L, end, p))), p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 7L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 23L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 15L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 31L, end, p))));
-            part[b] = p.combine(p.combine(q0, q1), p.combine(q2, q3));
+        if (g < segs * chunks) {
+            if (chunks == (uint32) 1) {
+                int64 base = V.startOf(p0, p1, g);
+                int64 first = 0L;
+                int64 end = (int64) segLen;
+                A e0 = p.combine(p.combine(p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 0L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 16L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 8L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 24L, end, p))), p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 4L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 20L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 12L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 28L, end, p)))), p.combine(p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 2L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 18L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 10L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 26L, end, p))), p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 6L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 22L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 14L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 30L, end, p)))));
+                A e1 = p.combine(p.combine(p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 1L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 17L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 9L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 25L, end, p))), p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 5L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 21L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 13L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 29L, end, p)))), p.combine(p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 3L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 19L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 11L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 27L, end, p))), p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 7L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 23L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 15L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 31L, end, p)))));
+                part[g] = p.combine(e0, e1);
+            } else {
+                uint32 ch = g / segs;
+                uint32 seg = g - ch * segs;
+                int64 base = V.startOf(p0, p1, seg);
+                int64 first = (int64) (ch * per);
+                int64 end = first + (int64) per;
+                if (end > (int64) segLen) { end = (int64) segLen; }
+                A e0 = p.combine(p.combine(p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 0L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 16L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 8L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 24L, end, p))), p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 4L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 20L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 12L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 28L, end, p)))), p.combine(p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 2L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 18L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 10L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 26L, end, p))), p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 6L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 22L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 14L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 30L, end, p)))));
+                A e1 = p.combine(p.combine(p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 1L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 17L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 9L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 25L, end, p))), p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 5L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 21L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 13L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 29L, end, p)))), p.combine(p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 3L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 19L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 11L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 27L, end, p))), p.combine(p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 7L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 23L, end, p)), p.combine(ReduceThreads.lane(x, aux, p0, p1, base, first + 15L, end, p), ReduceThreads.lane(x, aux, p0, p1, base, first + 31L, end, p)))));
+                part[seg * chunks + ch] = p.combine(e0, e1);
+            }
         }
     }
 
@@ -52,6 +60,6 @@ public final class ReduceThreads<R, V, B, E, A> implements ReduceLevel<R, E, A> 
 
     /** The partials of `blocks` chunks (`chunks` a segment) into `part`; queued on `s`. */
     public void runOn(KernelStream s, KernelBuffer<A> part, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, KernelBuffer<int32> cut, uint32 segLen, uint32 chunks, uint32 blocks, R p) {
-        threads.launch(s, grid: [(blocks + 255) / 256], block: [256])(part, x, aux, p0, p1, cut, segLen, chunks, blocks, p);
+        threads.launch(s, grid: [(blocks + 255) / 256], block: [256])(part, x, aux, p0, p1, segLen, chunks, blocks / chunks, (segLen + chunks - 1) / chunks, p);
     }
 }

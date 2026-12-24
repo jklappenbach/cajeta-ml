@@ -7,16 +7,41 @@ import cajeta.xpu.KernelThread;
 import cajeta.xpu.Vector;
 
 /**
- * Reduce, cpu form for runs that lie across the data: {@link ReduceRows}' work item, with the chunks of
- * neighbouring runs in one workgroup, so a core reads each line of the data once for all of them.
+ * Reduce over equal segments, cpu form for runs that lie across the data: a work item owns one chunk of 16
+ * neighbouring runs and keeps each lane partial of the fixed shape ({@link ReduceShape}) as a vector across
+ * the runs, so every load is 16 elements side by side. Runs that do not lie side by side go one at a time.
  */
 @Unfused(deep = true)
-public final class ReduceRowsAcross<R, V, B, E, A> implements ReduceLevel<R, E, A> {
+public final class ReduceRowsAcross<R, V, E, A> implements ReduceLevel<R, E, A> {
     public ReduceRowsAcross() { return; }
 
     @Device
     static Vector<A,16> each(Vector<A,16> a, Vector<A,16> b, R p) {
         return heap Vector<A,16>(p.combine(a[0], b[0]), p.combine(a[1], b[1]), p.combine(a[2], b[2]), p.combine(a[3], b[3]), p.combine(a[4], b[4]), p.combine(a[5], b[5]), p.combine(a[6], b[6]), p.combine(a[7], b[7]), p.combine(a[8], b[8]), p.combine(a[9], b[9]), p.combine(a[10], b[10]), p.combine(a[11], b[11]), p.combine(a[12], b[12]), p.combine(a[13], b[13]), p.combine(a[14], b[14]), p.combine(a[15], b[15]));
+    }
+
+    /** Element `i` of the 16 runs that start at `base`, `base + 1`, ... */
+    @Device
+    static Vector<A,16> wide(KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, int64 base, int64 i, R p) {
+        return heap Vector<A,16>(p.lift(V.at<E>(x, aux, p0, p1, base + 0L, i), i), p.lift(V.at<E>(x, aux, p0, p1, base + 1L, i), i), p.lift(V.at<E>(x, aux, p0, p1, base + 2L, i), i), p.lift(V.at<E>(x, aux, p0, p1, base + 3L, i), i), p.lift(V.at<E>(x, aux, p0, p1, base + 4L, i), i), p.lift(V.at<E>(x, aux, p0, p1, base + 5L, i), i), p.lift(V.at<E>(x, aux, p0, p1, base + 6L, i), i), p.lift(V.at<E>(x, aux, p0, p1, base + 7L, i), i), p.lift(V.at<E>(x, aux, p0, p1, base + 8L, i), i), p.lift(V.at<E>(x, aux, p0, p1, base + 9L, i), i), p.lift(V.at<E>(x, aux, p0, p1, base + 10L, i), i), p.lift(V.at<E>(x, aux, p0, p1, base + 11L, i), i), p.lift(V.at<E>(x, aux, p0, p1, base + 12L, i), i), p.lift(V.at<E>(x, aux, p0, p1, base + 13L, i), i), p.lift(V.at<E>(x, aux, p0, p1, base + 14L, i), i), p.lift(V.at<E>(x, aux, p0, p1, base + 15L, i), i));
+    }
+
+    /** One lane's partials for 16 runs: elements `i`, `i + 32`, `i + 64` and `i + 96` before `end`, from the identity. */
+    @Device
+    static Vector<A,16> lane(KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, int64 base, int64 i, int64 end, R p) {
+        A id = p.identity();
+        Vector<A,16> acc = heap Vector<A,16>(id, id, id, id, id, id, id, id, id, id, id, id, id, id, id, id);
+        if (i < end) {
+            acc = ReduceRowsAcross.each(acc, ReduceRowsAcross.wide(x, aux, p0, p1, base, i, p), p);
+            if (i + 32L < end) {
+                acc = ReduceRowsAcross.each(acc, ReduceRowsAcross.wide(x, aux, p0, p1, base, i + 32L, p), p);
+                if (i + 64L < end) {
+                    acc = ReduceRowsAcross.each(acc, ReduceRowsAcross.wide(x, aux, p0, p1, base, i + 64L, p), p);
+                    if (i + 96L < end) { acc = ReduceRowsAcross.each(acc, ReduceRowsAcross.wide(x, aux, p0, p1, base, i + 96L, p), p); }
+                }
+            }
+        }
+        return acc;
     }
 
     @Device
@@ -36,32 +61,56 @@ public final class ReduceRowsAcross<R, V, B, E, A> implements ReduceLevel<R, E, 
         return heap Vector<A,16>(ReduceRowsAcross.one(a[0], x, aux, p0, p1, base, i + 0L, end, p), ReduceRowsAcross.one(a[1], x, aux, p0, p1, base, i + 1L, end, p), ReduceRowsAcross.one(a[2], x, aux, p0, p1, base, i + 2L, end, p), ReduceRowsAcross.one(a[3], x, aux, p0, p1, base, i + 3L, end, p), ReduceRowsAcross.one(a[4], x, aux, p0, p1, base, i + 4L, end, p), ReduceRowsAcross.one(a[5], x, aux, p0, p1, base, i + 5L, end, p), ReduceRowsAcross.one(a[6], x, aux, p0, p1, base, i + 6L, end, p), ReduceRowsAcross.one(a[7], x, aux, p0, p1, base, i + 7L, end, p), ReduceRowsAcross.one(a[8], x, aux, p0, p1, base, i + 8L, end, p), ReduceRowsAcross.one(a[9], x, aux, p0, p1, base, i + 9L, end, p), ReduceRowsAcross.one(a[10], x, aux, p0, p1, base, i + 10L, end, p), ReduceRowsAcross.one(a[11], x, aux, p0, p1, base, i + 11L, end, p), ReduceRowsAcross.one(a[12], x, aux, p0, p1, base, i + 12L, end, p), ReduceRowsAcross.one(a[13], x, aux, p0, p1, base, i + 13L, end, p), ReduceRowsAcross.one(a[14], x, aux, p0, p1, base, i + 14L, end, p), ReduceRowsAcross.one(a[15], x, aux, p0, p1, base, i + 15L, end, p));
     }
 
+    /** The partial of elements `first` to `end` of the one run that starts at `base`. */
+    @Device
+    static A alone(KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, int64 base, int64 first, int64 end, R p) {
+        int64 i = first;
+        A id = p.identity();
+        Vector<A,16> a0 = heap Vector<A,16>(id, id, id, id, id, id, id, id, id, id, id, id, id, id, id, id);
+        Vector<A,16> a1 = a0;
+        while (i + 32L <= end) {
+            a0 = ReduceRowsAcross.each(a0, ReduceRowsAcross.lift16(x, aux, p0, p1, base, i, p), p);
+            a1 = ReduceRowsAcross.each(a1, ReduceRowsAcross.lift16(x, aux, p0, p1, base, i + 16L, p), p);
+            i = i + 32L;
+        }
+        a0 = ReduceRowsAcross.tail16(a0, x, aux, p0, p1, base, i, end, p);
+        a1 = ReduceRowsAcross.tail16(a1, x, aux, p0, p1, base, i + 16L, end, p);
+        Vector<A,16> d = ReduceRowsAcross.each(a0, a1, p);
+        A e0 = p.combine(p.combine(p.combine(d[0], d[8]), p.combine(d[4], d[12])),
+            p.combine(p.combine(d[2], d[10]), p.combine(d[6], d[14])));
+        A e1 = p.combine(p.combine(p.combine(d[1], d[9]), p.combine(d[5], d[13])),
+            p.combine(p.combine(d[3], d[11]), p.combine(d[7], d[15])));
+        return p.combine(e0, e1);
+    }
+
+    /** Item `g` works chunk `g / groups` of the 16 segments from `(g mod groups) * 16`; a chunk is `per` elements. */
     @Kernel(targets = {"cpu"})
-    public static void across(KernelBuffer<A> part, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, KernelBuffer<int32> cut, uint32 segLen, uint32 chunks, uint32 blocks, R p) {
+    public static void across(KernelBuffer<A> part, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, uint32 segLen, uint32 chunks, uint32 segs, uint32 groups, uint32 per, R p) {
         uint32 g = KernelThread.globalIdX();
-        if (g < blocks) {
-            uint32 segs = blocks / chunks;
-            uint32 ch = g / segs;
-            uint32 b = (g - ch * segs) * chunks + ch;
-            int64 base = V.start(p0, p1, B.base(cut, segLen, chunks, blocks, b));
-            int64 i = B.first(cut, segLen, chunks, blocks, b);
-            int64 end = B.last(cut, segLen, chunks, blocks, b);
-            A id = p.identity();
-            Vector<A,16> a0 = heap Vector<A,16>(id, id, id, id, id, id, id, id, id, id, id, id, id, id, id, id);
-            Vector<A,16> a1 = a0;
-            while (i + 32L <= end) {
-                a0 = ReduceRowsAcross.each(a0, ReduceRowsAcross.lift16(x, aux, p0, p1, base, i, p), p);
-                a1 = ReduceRowsAcross.each(a1, ReduceRowsAcross.lift16(x, aux, p0, p1, base, i + 16L, p), p);
-                i = i + 32L;
+        if (g < groups * chunks) {
+            uint32 ch = g / groups;
+            uint32 seg = (g - ch * groups) * (uint32) 16;
+            int64 first = (int64) (ch * per);
+            int64 end = first + (int64) per;
+            if (end > (int64) segLen) { end = (int64) segLen; }
+            int64 base = V.startOf(p0, p1, seg);
+            boolean together = seg + (uint32) 16 <= segs;
+            if (together) { together = V.startOf(p0, p1, seg + (uint32) 15) - base == 15L; }
+            if (together) {
+                Vector<A,16> e0 = ReduceRowsAcross.each(ReduceRowsAcross.each(ReduceRowsAcross.each(ReduceRowsAcross.each(ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 0L, end, p), ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 16L, end, p), p), ReduceRowsAcross.each(ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 8L, end, p), ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 24L, end, p), p), p), ReduceRowsAcross.each(ReduceRowsAcross.each(ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 4L, end, p), ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 20L, end, p), p), ReduceRowsAcross.each(ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 12L, end, p), ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 28L, end, p), p), p), p), ReduceRowsAcross.each(ReduceRowsAcross.each(ReduceRowsAcross.each(ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 2L, end, p), ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 18L, end, p), p), ReduceRowsAcross.each(ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 10L, end, p), ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 26L, end, p), p), p), ReduceRowsAcross.each(ReduceRowsAcross.each(ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 6L, end, p), ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 22L, end, p), p), ReduceRowsAcross.each(ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 14L, end, p), ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 30L, end, p), p), p), p), p);
+                Vector<A,16> e1 = ReduceRowsAcross.each(ReduceRowsAcross.each(ReduceRowsAcross.each(ReduceRowsAcross.each(ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 1L, end, p), ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 17L, end, p), p), ReduceRowsAcross.each(ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 9L, end, p), ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 25L, end, p), p), p), ReduceRowsAcross.each(ReduceRowsAcross.each(ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 5L, end, p), ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 21L, end, p), p), ReduceRowsAcross.each(ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 13L, end, p), ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 29L, end, p), p), p), p), ReduceRowsAcross.each(ReduceRowsAcross.each(ReduceRowsAcross.each(ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 3L, end, p), ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 19L, end, p), p), ReduceRowsAcross.each(ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 11L, end, p), ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 27L, end, p), p), p), ReduceRowsAcross.each(ReduceRowsAcross.each(ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 7L, end, p), ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 23L, end, p), p), ReduceRowsAcross.each(ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 15L, end, p), ReduceRowsAcross.lane(x, aux, p0, p1, base, first + 31L, end, p), p), p), p), p);
+                Vector<A,16> r = ReduceRowsAcross.each(e0, e1, p);
+                uint32 at = seg * chunks + ch;
+                part[at] = r[0]; part[at + chunks * (uint32) 1] = r[1]; part[at + chunks * (uint32) 2] = r[2]; part[at + chunks * (uint32) 3] = r[3]; part[at + chunks * (uint32) 4] = r[4]; part[at + chunks * (uint32) 5] = r[5]; part[at + chunks * (uint32) 6] = r[6]; part[at + chunks * (uint32) 7] = r[7]; part[at + chunks * (uint32) 8] = r[8]; part[at + chunks * (uint32) 9] = r[9]; part[at + chunks * (uint32) 10] = r[10]; part[at + chunks * (uint32) 11] = r[11]; part[at + chunks * (uint32) 12] = r[12]; part[at + chunks * (uint32) 13] = r[13]; part[at + chunks * (uint32) 14] = r[14]; part[at + chunks * (uint32) 15] = r[15];
+            } else {
+                uint32 k = 0;
+                while (k < (uint32) 16) {
+                    if (seg + k < segs) {
+                        part[(seg + k) * chunks + ch] = ReduceRowsAcross.alone(x, aux, p0, p1, V.startOf(p0, p1, seg + k), first, end, p);
+                    }
+                    k = k + 1;
+                }
             }
-            a0 = ReduceRowsAcross.tail16(a0, x, aux, p0, p1, base, i, end, p);
-            a1 = ReduceRowsAcross.tail16(a1, x, aux, p0, p1, base, i + 16L, end, p);
-            Vector<A,16> d = ReduceRowsAcross.each(a0, a1, p);
-            A e0 = p.combine(p.combine(p.combine(d[0], d[8]), p.combine(d[4], d[12])),
-                p.combine(p.combine(d[2], d[10]), p.combine(d[6], d[14])));
-            A e1 = p.combine(p.combine(p.combine(d[1], d[9]), p.combine(d[5], d[13])),
-                p.combine(p.combine(d[3], d[11]), p.combine(d[7], d[15])));
-            part[b] = p.combine(e0, e1);
         }
     }
 
@@ -69,6 +118,8 @@ public final class ReduceRowsAcross<R, V, B, E, A> implements ReduceLevel<R, E, 
 
     /** The partials of `blocks` chunks (`chunks` a segment) into `part`; queued on `s`. */
     public void runOn(KernelStream s, KernelBuffer<A> part, KernelBuffer<E> x, KernelBuffer<int32> aux, uint32 p0, uint32 p1, KernelBuffer<int32> cut, uint32 segLen, uint32 chunks, uint32 blocks, R p) {
-        across.launch(s, grid: [(blocks + 15) / 16], block: [16])(part, x, aux, p0, p1, cut, segLen, chunks, blocks, p);
+        uint32 segs = blocks / chunks;
+        uint32 groups = (segs + 15) / 16;
+        across.launch(s, grid: [(groups * chunks + 7) / 8], block: [8])(part, x, aux, p0, p1, segLen, chunks, segs, groups, (segLen + chunks - 1) / chunks, p);
     }
 }

@@ -17,17 +17,30 @@ public final class Axis {
 
     /** The form of `Reduce` that keeps neighbouring runs together: a thread a chunk on a GPU, a workgroup of chunks on the cpu. */
     public static #ReduceLevel<R, E, A> across<R, E, A>(boolean cpu) {
-        if (cpu) { return heap ReduceRowsAcross<R, Axis, Even, E, A>(); }
-        return heap ReduceThreads<R, Axis, Even, E, A>();
+        if (cpu) { return heap ReduceRowsAcross<R, Axis, E, A>(); }
+        return heap ReduceThreads<R, Axis, E, A>();
     }
 
     /** Where the run that starts at element `base` begins: its first element's index, worked out once. */
     @Device
     public static int64 start(uint32 p0, uint32 p1, int64 base) {
+        if (base < 4294967296L) {
+            uint32 low = (uint32) base;
+            uint32 near = low / p1;
+            uint32 block = near / p0;
+            return (int64) block * (int64) p1 * (int64) p0 + (int64) (near - block * p0);
+        }
         int64 run = base / (int64) p1;
         int64 o = run / (int64) p0;
         int64 j = run - o * (int64) p0;
         return o * (int64) p1 * (int64) p0 + j;
+    }
+
+    /** Where run `run` begins; what the across forms call, one divide. */
+    @Device
+    public static int64 startOf(uint32 p0, uint32 p1, uint32 run) {
+        uint32 block = run / p0;
+        return (int64) block * (int64) p1 * (int64) p0 + (int64) (run - block * p0);
     }
 
     /** Element `i` of the run whose `start` is `base`. */
