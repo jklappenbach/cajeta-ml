@@ -1071,4 +1071,31 @@ public class GradBackGpuTest {
         GradBackGpuTest.sameGrad("sum", h.valueOf(h.sum(b)), t.valueOf(total));
         GradBackGpuTest.sameGrad("mean", h.valueOf(h.mean(b)), t.valueOf(avg));
     }
+
+    @Test
+    public void axisReductionsRunThroughThePatternPlans() {
+        int64[] xs = [5L, 37L, 24L];
+        Tensor<float32> x #= GradBackGpuTest.fill(xs, 23L, false);
+        Tensor<float32> xd #= GradBackGpuTest.onDevice(x);
+        GradTape<float32> t = heap GradTape<float32>();
+        GradTensor a = t.leaf(xd, false);
+        int64 before = DevicePlans.runs();
+        GradTensor total = t.sumAxis(a, 1);
+        Assert.equals(before + 1L, DevicePlans.runs());
+        GradTensor avg = t.meanAxis(a, 1);
+        Assert.equals(before + 3L, DevicePlans.runs());
+        GradTensor top = t.maxAxis(a, 1);
+        Assert.equals(before + 4L, DevicePlans.runs());
+        GradTensor last = t.sumAxis(a, 2);
+        Assert.equals(before + 5L, DevicePlans.runs());
+        GradTensor lead = t.sumAxis(a, 0);
+        Assert.equals(before + 6L, DevicePlans.runs());
+        GradTape<float32> h = heap GradTape<float32>();
+        GradTensor b = h.leaf(x, false);
+        GradBackGpuTest.sameGrad("sum along the middle axis", h.valueOf(h.sumAxis(b, 1)), t.valueOf(total));
+        GradBackGpuTest.sameGrad("mean along the middle axis", h.valueOf(h.meanAxis(b, 1)), t.valueOf(avg));
+        GradBackGpuTest.sameGrad("max along the middle axis", h.valueOf(h.maxAxis(b, 1)), t.valueOf(top));
+        GradBackGpuTest.sameGrad("sum along the last axis", h.valueOf(h.sumAxis(b, 2)), t.valueOf(last));
+        GradBackGpuTest.sameGrad("sum along the first axis", h.valueOf(h.sumAxis(b, 0)), t.valueOf(lead));
+    }
 }
