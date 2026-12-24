@@ -5,6 +5,7 @@ import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import dev.cajeta.ml.MlException;
 import dev.cajeta.ml.kernels.Elementwise;
+import dev.cajeta.ml.kernels.Reduce;
 import dev.cajeta.ml.kernels.nn.Act;
 import dev.cajeta.ml.kernels.pattern.ConvPlan;
 import dev.cajeta.ml.kernels.pattern.Patterns;
@@ -38,6 +39,55 @@ public final class DevicePlans {
     }
 
     public static void map(KernelBuffer<float64> out, KernelBuffer<float64> x, int64 n, int32 kind, float32 c) { Elementwise.map<float64>(out, x, n, kind, c); }
+
+    /** `out[i]` = the activation `kind` (Act's codes) of `x[i]`, for `n` elements; a kind with no piece runs Act's kernel. */
+    public static void act(KernelBuffer<float32> out, KernelBuffer<float32> x, int64 n, int32 kind) {
+        KernelStream s #= KernelStream.current();
+        if (kind == Act.RELU) { DevicePlans.ran = DevicePlans.ran + 1L; Patterns.relu(s, out, x, n); return; }
+        if (kind == Act.TANH) { DevicePlans.ran = DevicePlans.ran + 1L; Patterns.tanh(s, out, x, n); return; }
+        if (kind == Act.SIGMOID) { DevicePlans.ran = DevicePlans.ran + 1L; Patterns.sigmoid(s, out, x, n); return; }
+        if (kind == Act.GELU_ERF) { DevicePlans.ran = DevicePlans.ran + 1L; Patterns.geluErf(s, out, x, n); return; }
+        Act.apply<float32>(out, x, n, kind);
+    }
+
+    public static void act(KernelBuffer<float64> out, KernelBuffer<float64> x, int64 n, int32 kind) { Act.apply<float64>(out, x, n, kind); }
+
+    /** `out[i]` = `g[i]` times the slope of activation `kind` at `x[i]`, `y` the forward output; a kind with no piece runs Act's kernel. */
+    public static void actBack(KernelBuffer<float32> out, KernelBuffer<float32> g, KernelBuffer<float32> x, KernelBuffer<float32> y, int64 n, int32 kind) {
+        KernelStream s #= KernelStream.current();
+        if (kind == Act.RELU) { DevicePlans.ran = DevicePlans.ran + 1L; Patterns.reluBack(s, out, g, x, n); return; }
+        if (kind == Act.TANH) { DevicePlans.ran = DevicePlans.ran + 1L; Patterns.tanhBack(s, out, g, y, n); return; }
+        if (kind == Act.SIGMOID) { DevicePlans.ran = DevicePlans.ran + 1L; Patterns.sigmoidBack(s, out, g, y, n); return; }
+        if (kind == Act.GELU_ERF) { DevicePlans.ran = DevicePlans.ran + 1L; Patterns.geluErfBack(s, out, g, x, n); return; }
+        Act.backward<float32>(out, g, x, y, n, kind);
+    }
+
+    public static void actBack(KernelBuffer<float64> out, KernelBuffer<float64> g, KernelBuffer<float64> x, KernelBuffer<float64> y, int64 n, int32 kind) {
+        Act.backward<float64>(out, g, x, y, n, kind);
+    }
+
+    /** `out[g]` = the sum of segment `g` of `x` (of its squares when `squares`), `segments` segments of `segLen`. */
+    public static void sum(KernelBuffer<float32> out, KernelBuffer<float32> x, int64 segLen, int64 segments, boolean squares) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        if (squares) { Patterns.sumSq(s, out, x, segLen, segments); return; }
+        Patterns.sum(s, out, x, segLen, segments);
+    }
+
+    public static void sum(KernelBuffer<float32> out, KernelBuffer<float64> x, int64 segLen, int64 segments, boolean squares) {
+        int32 op = Reduce.SUM;
+        if (squares) { op = Reduce.SUMSQ; }
+        Reduce.segments<float64>(out, x, segLen, segments, op);
+    }
+
+    /** The sum of `x[0..n)` (of its squares when `squares`), read back to the host. */
+    public static float32 sumAll(KernelBuffer<float32> x, int64 n, boolean squares) {
+        KernelBuffer<float32> out = heap KernelBuffer<float32>(1);
+        DevicePlans.sum(out, x, n, 1L, squares);
+        float32[] h = heap float32[1];
+        out.download(h);
+        return h[0];
+    }
 
     /** `out` = the softmax of each of `rows` rows of `cols` in `x`, or its logarithm when `logForm`. */
     public static void softmax(KernelBuffer<float32> out, KernelBuffer<float32> x, int64 rows, int64 cols, boolean logForm) {

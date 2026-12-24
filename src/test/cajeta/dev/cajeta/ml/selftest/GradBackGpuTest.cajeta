@@ -1031,4 +1031,44 @@ public class GradBackGpuTest {
         GradBackGpuTest.sameGrad("softmax", h.valueOf(h.softmax(b)), t.valueOf(sm));
         GradBackGpuTest.sameGrad("logSoftmax", h.valueOf(h.logSoftmax(b)), t.valueOf(ls));
     }
+
+    @Test
+    public void activationsAndTheirGradientsRunThroughThePatternPlans() {
+        int64[] xs = [5L, 33L];
+        Tensor<float32> x #= GradBackGpuTest.fill(xs, 11L, false);
+        Tensor<float32> xd #= GradBackGpuTest.onDevice(x);
+        GradTape<float32> t = heap GradTape<float32>();
+        GradTensor a = t.leaf(xd, true);
+        int64 before = DevicePlans.runs();
+        GradTensor sum = t.add(t.add(t.relu(a), t.tanh(a)), t.add(t.sigmoid(a), t.gelu(a)));
+        Assert.equals(before + 4L, DevicePlans.runs());
+        GradTensor loss = t.sum(sum);
+        int64 mid = DevicePlans.runs();
+        t.backward(loss);
+        Assert.equals(mid + 4L, DevicePlans.runs());
+        GradTape<float32> h = heap GradTape<float32>();
+        GradTensor b = h.leaf(x, true);
+        GradTensor hs = h.add(h.add(h.relu(b), h.tanh(b)), h.add(h.sigmoid(b), h.gelu(b)));
+        h.backward(h.sum(hs));
+        GradBackGpuTest.sameGrad("activations", h.valueOf(hs), t.valueOf(sum));
+        GradBackGpuTest.sameGrad("activations back", h.gradOf(b), t.gradOf(a));
+    }
+
+    @Test
+    public void wholeTensorSumsRunThroughThePatternPlans() {
+        int64[] xs = [37L, 211L];
+        Tensor<float32> x #= GradBackGpuTest.fill(xs, 17L, false);
+        Tensor<float32> xd #= GradBackGpuTest.onDevice(x);
+        GradTape<float32> t = heap GradTape<float32>();
+        GradTensor a = t.leaf(xd, false);
+        int64 before = DevicePlans.runs();
+        GradTensor total = t.sum(a);
+        Assert.equals(before + 1L, DevicePlans.runs());
+        GradTensor avg = t.mean(a);
+        Assert.equals(before + 3L, DevicePlans.runs());
+        GradTape<float32> h = heap GradTape<float32>();
+        GradTensor b = h.leaf(x, false);
+        GradBackGpuTest.sameGrad("sum", h.valueOf(h.sum(b)), t.valueOf(total));
+        GradBackGpuTest.sameGrad("mean", h.valueOf(h.mean(b)), t.valueOf(avg));
+    }
 }

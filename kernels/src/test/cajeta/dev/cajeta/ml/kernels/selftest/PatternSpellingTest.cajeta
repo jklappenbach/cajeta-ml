@@ -1,5 +1,6 @@
 package dev.cajeta.ml.kernels.selftest;
 
+import cajeta.lang.Cajeta;
 import cajeta.lang.String;
 import cajeta.lang.System;
 import cajeta.xpu.KernelBuffer;
@@ -7,6 +8,7 @@ import cajeta.xpu.KernelStream;
 import cajeta.xpu.XpuLaunchException;
 import dev.cajeta.unit.Assert;
 import dev.cajeta.ml.kernels.Elementwise;
+import dev.cajeta.ml.kernels.nn.Act;
 import dev.cajeta.ml.kernels.pattern.Exact;
 import dev.cajeta.ml.kernels.pattern.Map;
 import dev.cajeta.ml.kernels.pattern.Patterns;
@@ -217,6 +219,71 @@ public class PatternSpellingTest {
             Assert.isTrue(PatternSpellingTest.mapMatches(kind, src, n, 3.0f));
             kind = kind + 1;
         }
+        Assert.equals(after, Patterns.selections());
+        ValueCheck.credit(m);
+    }
+
+    /** True when the first `n` elements of `got` and `want` have the same bits, a zero of either sign matching a zero; prints the first that differs under `what`. */
+    static boolean sameBuffers(String what, KernelBuffer<float32> got, KernelBuffer<float32> want, int64 n) {
+        float32[] g = heap float32[n];
+        float32[] w = heap float32[n];
+        got.download(g);
+        want.download(w);
+        int32 i = 0;
+        while (i < (int32) n) {
+            if (!PatternReduceTest.sameBits(g[i], w[i]) && !(g[i] == 0.0f && w[i] == 0.0f)) {
+                System.stdout.println("  " + what + " [" + i + "] pattern " + g[i] + " hand " + w[i] + " bits " + Cajeta.f32ToBits(g[i]) + " " + Cajeta.f32ToBits(w[i]));
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    /** Runs the facade's one-step activation `kind` and its gradient beside `Act`'s kernels; true when both give the same bits. */
+    static boolean actMatches(int32 kind, float32[] src, float32[] cot, int64 n) {
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> g = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> y = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> yw = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> d = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> dw = heap KernelBuffer<float32>((uint64) n);
+        x.upload(src);
+        g.upload(cot);
+        KernelStream s #= KernelStream.current();
+        if (kind == Act.RELU) { Patterns.relu(s, y, x, n); Patterns.reluBack(s, d, g, x, n); }
+        if (kind == Act.TANH) { Patterns.tanh(s, y, x, n); Patterns.tanhBack(s, d, g, y, n); }
+        if (kind == Act.SIGMOID) { Patterns.sigmoid(s, y, x, n); Patterns.sigmoidBack(s, d, g, y, n); }
+        if (kind == Act.GELU_ERF) { Patterns.geluErf(s, y, x, n); Patterns.geluErfBack(s, d, g, x, n); }
+        Act.apply<float32>(yw, x, n, kind);
+        Act.backward<float32>(dw, g, x, yw, n, kind);
+        s.sync();
+        boolean fwd = PatternSpellingTest.sameBuffers("activation " + kind, y, yw, n);
+        boolean back = PatternSpellingTest.sameBuffers("activation " + kind + " gradient", d, dw, n);
+        return fwd && back;
+    }
+
+    @Test
+    public void theOneStepActivationsGiveTheHandKernelsBitsAndSelectOnce() {
+        int64[] m #= ValueCheck.mark();
+        int64 n = 4099L;
+        float32[] src = heap float32[n];
+        float32[] cot = heap float32[n];
+        int32 i = 0;
+        while (i < (int32) n) {
+            src[i] = (float32) (i - (i / 193) * 193 - 96) * 0.0625f;
+            cot[i] = (float32) (i - (i / 41) * 41 - 20) * 0.03125f;
+            i = i + 1;
+        }
+        Assert.isTrue(PatternSpellingTest.actMatches(Act.RELU, src, cot, n));
+        Assert.isTrue(PatternSpellingTest.actMatches(Act.TANH, src, cot, n));
+        Assert.isTrue(PatternSpellingTest.actMatches(Act.SIGMOID, src, cot, n));
+        Assert.isTrue(PatternSpellingTest.actMatches(Act.GELU_ERF, src, cot, n));
+        int64 after = Patterns.selections();
+        Assert.isTrue(PatternSpellingTest.actMatches(Act.RELU, src, cot, n));
+        Assert.isTrue(PatternSpellingTest.actMatches(Act.TANH, src, cot, n));
+        Assert.isTrue(PatternSpellingTest.actMatches(Act.SIGMOID, src, cot, n));
+        Assert.isTrue(PatternSpellingTest.actMatches(Act.GELU_ERF, src, cot, n));
         Assert.equals(after, Patterns.selections());
         ValueCheck.credit(m);
     }

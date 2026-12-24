@@ -135,10 +135,10 @@ public final class Ops {
         KernelBuffer<E> xi = a.deviceView(name);
         int64 n = a.size();
         int64 cols = a.shapeAt(a.ndim() - 1);
-        if (op == Op.RELU)       { Act.apply<E>(xo, xi, n, Act.RELU); return #out; }
-        if (op == Op.TANH)       { Act.apply<E>(xo, xi, n, Act.TANH); return #out; }
-        if (op == Op.SIGMOID)    { Act.apply<E>(xo, xi, n, Act.SIGMOID); return #out; }
-        if (op == Op.GELU)       { Act.apply<E>(xo, xi, n, Act.GELU_ERF); return #out; }
+        if (op == Op.RELU)       { DevicePlans.act(xo, xi, n, Act.RELU); return #out; }
+        if (op == Op.TANH)       { DevicePlans.act(xo, xi, n, Act.TANH); return #out; }
+        if (op == Op.SIGMOID)    { DevicePlans.act(xo, xi, n, Act.SIGMOID); return #out; }
+        if (op == Op.GELU)       { DevicePlans.act(xo, xi, n, Act.GELU_ERF); return #out; }
         if (op == Op.NEG)        { DevicePlans.map(xo, xi, n, Elementwise.NEG, 0.0f); return #out; }
         if (op == Op.EXP)        { DevicePlans.map(xo, xi, n, Elementwise.EXP, 0.0f); return #out; }
         if (op == Op.LOG)        { DevicePlans.map(xo, xi, n, Elementwise.LOG, 0.0f); return #out; }
@@ -156,7 +156,7 @@ public final class Ops {
         int64[] sh = [1];
         Tensor<E> out #= Ewise.deviceOf<E>(sh);
         KernelBuffer<float32> f = heap KernelBuffer<float32>(1);
-        Reduce.segments<E>(f, a.deviceView(name), n, 1L, Reduce.SUM);
+        DevicePlans.sum(f, a.deviceView(name), n, 1L, false);
         Convert.into<float32, E>(out.deviceView(name), f, 1L);
         if (mean) { DevicePlans.map(out.deviceView(name), out.deviceView(name), 1L, Elementwise.SCALE, 1.0f / (float32) n); }
         return #out;
@@ -714,7 +714,7 @@ public final class Ops {
             if (op == Op.SIGMOID) { kind = Act.SIGMOID; }
             if (op == Op.GELU) { kind = Act.GELU_ERF; }
             Tensor<E> out #= Ewise.deviceLike<E>(g);
-            Act.backward<E>(out.deviceView("actBack"), g.deviceView("actBack"), x.deviceView("actBack"), y.deviceView("actBack"), g.size(), kind);
+            DevicePlans.actBack(out.deviceView("actBack"), g.deviceView("actBack"), x.deviceView("actBack"), y.deviceView("actBack"), g.size(), kind);
             return #out;
         }
         if (op == Op.RELU) {

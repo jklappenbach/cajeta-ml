@@ -10,7 +10,6 @@ import dev.cajeta.ml.grad.Ops;
 import dev.cajeta.ml.grad.DevicePlans;
 import dev.cajeta.ml.kernels.Elementwise;
 import dev.cajeta.ml.kernels.Optim;
-import dev.cajeta.ml.kernels.Reduce;
 import dev.cajeta.ml.nn.Module;
 import dev.cajeta.ml.nn.Nets;
 import dev.cajeta.ml.nn.Parameter;
@@ -150,7 +149,7 @@ public class BackpropTrainer {
         float64 sq = 0.0;
         int32 i = 0;
         while (i < (int32) grads.count()) {
-            sq = sq + (float64) Reduce.all<float32>(grads[i].deviceView("clip"), grads[i].size(), Reduce.SUMSQ);
+            sq = sq + (float64) DevicePlans.sumAll(grads[i].deviceView("clip"), grads[i].size(), true);
             i = i + 1;
         }
         float64 total = Math.sqrt(sq);
@@ -174,7 +173,7 @@ public class BackpropTrainer {
         int32 i = 0;
         while (i < (int32) nt) {
             KernelBuffer<float32> slot #= parts.slice((uint64) i, 1);
-            Reduce.segments<float32>(slot, grads[i].deviceView("clip"), grads[i].size(), 1L, Reduce.SUMSQ);
+            DevicePlans.sum(slot, grads[i].deviceView("clip"), grads[i].size(), 1L, true);
             i = i + 1;
         }
         Optim.formClipScale(scale, parts, nt, maxNorm);
