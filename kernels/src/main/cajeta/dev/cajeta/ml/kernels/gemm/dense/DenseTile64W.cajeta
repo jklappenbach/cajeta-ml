@@ -1,0 +1,181 @@
+package dev.cajeta.ml.kernels.gemm.dense;
+
+import cajeta.lang.String;
+import cajeta.xpu.Barrier;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Occupancy;
+import cajeta.xpu.Shared;
+import cajeta.xpu.Workgroup;
+
+/**
+ * `DenseTile64` for vulkan (kernel-patterns spec 17.2.2, 17.2.3): the same sums in the same order, with the staging
+ * loop choosing its walk from the strides at run time as `Gemm.gemmTiled64Batched` does. RADV unrolls the sixteen K
+ * steps after that staging loop and not after `DenseTile64`'s, which the scores product pays 1 to 3% for.
+ */
+public final class DenseTile64W<LA, RB, Epi, E> {
+    public DenseTile64W() { return; }
+
+    /** The bound cell at `at` where the epilogue reads one, else zero. */
+    @Device
+    static float32 cellOf(KernelBuffer<E> aux, uint32 at) {
+        if (Epi.cells() == 1) { return (float32) aux[at]; }
+        return 0.0f;
+    }
+
+    @Kernel(targets = {"vulkan"})
+    @Occupancy(maxThreads = 256)
+    public static void tile(KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, uint32 m, uint32 n, uint32 k,
+                            uint32 heads, uint32 aout, uint32 ain, uint32 arow, uint32 acol,
+                            uint32 bout, uint32 bin, uint32 brow, uint32 bcol,
+                            uint32 cout, uint32 cin, uint32 crow, uint32 ccol, KernelBuffer<E> aux, Epi p) {
+        Shared<float32> sa = shared float32[1088];
+        Shared<float32> sb = shared float32[1088];
+        uint32 t = KernelThread.x();
+        uint32 tx = t % 16;
+        uint32 ty = t / 16;
+        uint32 ntiles = (n + 63) / 64;
+        uint32 tiles = ((m + 63) / 64) * ntiles;
+        uint32 wid = Workgroup.x();
+        uint32 bt = wid / tiles;
+        uint32 rem = wid - bt * tiles;
+        uint32 mi = rem / ntiles;
+        uint32 nj = rem - mi * ntiles;
+        uint32 bo = bt / heads;
+        uint32 bi = bt - bo * heads;
+        uint32 abase = bo * aout + bi * ain;
+        uint32 bbase = bo * bout + bi * bin;
+        uint32 cbase = bo * cout + bi * cin;
+        uint32 m0 = mi * 64;
+        uint32 n0 = nj * 64;
+        float32 c00 = 0.0f;
+        float32 c01 = 0.0f;
+        float32 c02 = 0.0f;
+        float32 c03 = 0.0f;
+        float32 c10 = 0.0f;
+        float32 c11 = 0.0f;
+        float32 c12 = 0.0f;
+        float32 c13 = 0.0f;
+        float32 c20 = 0.0f;
+        float32 c21 = 0.0f;
+        float32 c22 = 0.0f;
+        float32 c23 = 0.0f;
+        float32 c30 = 0.0f;
+        float32 c31 = 0.0f;
+        float32 c32 = 0.0f;
+        float32 c33 = 0.0f;
+        uint32 ta = 0;
+        uint32 tb = 0;
+        if (acol != 1) { ta = 1; }
+        if (bcol != 1) { tb = 1; }
+        uint32 k0 = 0;
+        while (k0 < k) {
+            uint32 idx = t;
+            while (idx < 1024) {
+                uint32 ar = idx / 16;
+                uint32 ak = idx - ar * 16;
+                if (ta != 0) {
+                    ak = idx / 64;
+                    ar = idx - ak * 64;
+                }
+                float32 va = 0.0f;
+                if (m0 + ar < m && k0 + ak < k) {
+                    va = (float32) a[abase + (m0 + ar) * arow + (k0 + ak) * acol];
+                }
+                sa[ak * 68 + ar] = va;
+                uint32 bk = idx / 64;
+                uint32 bc = idx - bk * 64;
+                if (tb != 0) {
+                    bc = idx / 16;
+                    bk = idx - bc * 16;
+                }
+                float32 vb = 0.0f;
+                if (k0 + bk < k && n0 + bc < n) {
+                    vb = (float32) b[bbase + (k0 + bk) * brow + (n0 + bc) * bcol];
+                }
+                sb[bk * 68 + bc] = vb;
+                idx = idx + 256;
+            }
+            Barrier.workgroup();
+            uint32 kk = 0;
+            while (kk < 16) {
+                float32 a0 = sa[kk * 68 + ty];
+                float32 a1 = sa[kk * 68 + ty + 16];
+                float32 a2 = sa[kk * 68 + ty + 32];
+                float32 a3 = sa[kk * 68 + ty + 48];
+                float32 b0 = sb[kk * 68 + tx];
+                float32 b1 = sb[kk * 68 + tx + 16];
+                float32 b2 = sb[kk * 68 + tx + 32];
+                float32 b3 = sb[kk * 68 + tx + 48];
+                c00 = c00 + a0 * b0;
+                c01 = c01 + a0 * b1;
+                c02 = c02 + a0 * b2;
+                c03 = c03 + a0 * b3;
+                c10 = c10 + a1 * b0;
+                c11 = c11 + a1 * b1;
+                c12 = c12 + a1 * b2;
+                c13 = c13 + a1 * b3;
+                c20 = c20 + a2 * b0;
+                c21 = c21 + a2 * b1;
+                c22 = c22 + a2 * b2;
+                c23 = c23 + a2 * b3;
+                c30 = c30 + a3 * b0;
+                c31 = c31 + a3 * b1;
+                c32 = c32 + a3 * b2;
+                c33 = c33 + a3 * b3;
+                kk = kk + 1;
+            }
+            Barrier.workgroup();
+            k0 = k0 + 16;
+        }
+        uint32 r0 = m0 + ty;
+        uint32 r1 = r0 + 16;
+        uint32 r2 = r0 + 32;
+        uint32 r3 = r0 + 48;
+        uint32 q0 = n0 + tx;
+        uint32 q1 = q0 + 16;
+        uint32 q2 = q0 + 32;
+        uint32 q3 = q0 + 48;
+        float32 bq0 = 0.0f;
+        if (Epi.columns() == 1 && q0 < n) { bq0 = (float32) aux[q0]; }
+        float32 bq1 = 0.0f;
+        if (Epi.columns() == 1 && q1 < n) { bq1 = (float32) aux[q1]; }
+        float32 bq2 = 0.0f;
+        if (Epi.columns() == 1 && q2 < n) { bq2 = (float32) aux[q2]; }
+        float32 bq3 = 0.0f;
+        if (Epi.columns() == 1 && q3 < n) { bq3 = (float32) aux[q3]; }
+        if (r0 < m && q0 < n) { c[cbase + r0 * crow + q0 * ccol] = (E) p.apply(c00, bq0, DenseTile64W.cellOf(aux, cbase + r0 * crow + q0 * ccol)); }
+        if (r0 < m && q1 < n) { c[cbase + r0 * crow + q1 * ccol] = (E) p.apply(c01, bq1, DenseTile64W.cellOf(aux, cbase + r0 * crow + q1 * ccol)); }
+        if (r0 < m && q2 < n) { c[cbase + r0 * crow + q2 * ccol] = (E) p.apply(c02, bq2, DenseTile64W.cellOf(aux, cbase + r0 * crow + q2 * ccol)); }
+        if (r0 < m && q3 < n) { c[cbase + r0 * crow + q3 * ccol] = (E) p.apply(c03, bq3, DenseTile64W.cellOf(aux, cbase + r0 * crow + q3 * ccol)); }
+        if (r1 < m && q0 < n) { c[cbase + r1 * crow + q0 * ccol] = (E) p.apply(c10, bq0, DenseTile64W.cellOf(aux, cbase + r1 * crow + q0 * ccol)); }
+        if (r1 < m && q1 < n) { c[cbase + r1 * crow + q1 * ccol] = (E) p.apply(c11, bq1, DenseTile64W.cellOf(aux, cbase + r1 * crow + q1 * ccol)); }
+        if (r1 < m && q2 < n) { c[cbase + r1 * crow + q2 * ccol] = (E) p.apply(c12, bq2, DenseTile64W.cellOf(aux, cbase + r1 * crow + q2 * ccol)); }
+        if (r1 < m && q3 < n) { c[cbase + r1 * crow + q3 * ccol] = (E) p.apply(c13, bq3, DenseTile64W.cellOf(aux, cbase + r1 * crow + q3 * ccol)); }
+        if (r2 < m && q0 < n) { c[cbase + r2 * crow + q0 * ccol] = (E) p.apply(c20, bq0, DenseTile64W.cellOf(aux, cbase + r2 * crow + q0 * ccol)); }
+        if (r2 < m && q1 < n) { c[cbase + r2 * crow + q1 * ccol] = (E) p.apply(c21, bq1, DenseTile64W.cellOf(aux, cbase + r2 * crow + q1 * ccol)); }
+        if (r2 < m && q2 < n) { c[cbase + r2 * crow + q2 * ccol] = (E) p.apply(c22, bq2, DenseTile64W.cellOf(aux, cbase + r2 * crow + q2 * ccol)); }
+        if (r2 < m && q3 < n) { c[cbase + r2 * crow + q3 * ccol] = (E) p.apply(c23, bq3, DenseTile64W.cellOf(aux, cbase + r2 * crow + q3 * ccol)); }
+        if (r3 < m && q0 < n) { c[cbase + r3 * crow + q0 * ccol] = (E) p.apply(c30, bq0, DenseTile64W.cellOf(aux, cbase + r3 * crow + q0 * ccol)); }
+        if (r3 < m && q1 < n) { c[cbase + r3 * crow + q1 * ccol] = (E) p.apply(c31, bq1, DenseTile64W.cellOf(aux, cbase + r3 * crow + q1 * ccol)); }
+        if (r3 < m && q2 < n) { c[cbase + r3 * crow + q2 * ccol] = (E) p.apply(c32, bq2, DenseTile64W.cellOf(aux, cbase + r3 * crow + q2 * ccol)); }
+        if (r3 < m && q3 < n) { c[cbase + r3 * crow + q3 * ccol] = (E) p.apply(c33, bq3, DenseTile64W.cellOf(aux, cbase + r3 * crow + q3 * ccol)); }
+    }
+
+    public #String kernel() { return "" + tile.registeredName(); }
+
+    /**
+     * `c` = the epilogue of `a` . `b` over `batch` products, each operand laid out by strides [outer, inner, row, col]
+     * in elements; queued on `s`.
+     */
+    public void runOn(KernelStream s, KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, int64 m, int64 n, int64 k, int64 batch,
+                      int64 heads, int64[] sa, int64[] sb, int64[] sc, KernelBuffer<E> aux, Epi p) {
+        uint32 um = (uint32) m;
+        uint32 un = (uint32) n;
+        uint32 tiles = ((um + 63) / 64) * ((un + 63) / 64);
+        tile.launch(s, grid: [tiles * (uint32) batch], block: [256])(c, a, b, um, un, (uint32) k, (uint32) heads,
+            (uint32) sa[0], (uint32) sa[1], (uint32) sa[2], (uint32) sa[3], (uint32) sb[0], (uint32) sb[1], (uint32) sb[2], (uint32) sb[3],
+            (uint32) sc[0], (uint32) sc[1], (uint32) sc[2], (uint32) sc[3], aux, p);
+    }
+}

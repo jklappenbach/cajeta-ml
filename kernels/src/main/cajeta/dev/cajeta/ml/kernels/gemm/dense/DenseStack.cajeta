@@ -1,20 +1,27 @@
 package dev.cajeta.ml.kernels.gemm.dense;
 
 import cajeta.lang.String;
+import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 
 /**
  * A prepared stack of dense products (kernel-patterns spec 17.2.2, 17.2.3): `batch` products in one launch, the
  * left operands read through stager `LA` and the right through `RB`, each in place by its strides, with epilogue `Epi`.
+ * It runs the 64 x 64 tile built for the backend.
  */
 public final class DenseStack<LA, RB, Epi, E> {
     DenseTile64<LA, RB, Epi, E> tile;
+    DenseTile64W<LA, RB, Epi, E> walked;
+    boolean walks;
     Epi piece;
     KernelBuffer<E> none;
 
     public DenseStack() {
         this.tile #= heap DenseTile64<LA, RB, Epi, E>();
+        this.walked #= heap DenseTile64W<LA, RB, Epi, E>();
+        String other #= this.walked.kernel();
+        this.walks = Device.kernelAvailable(other);
         this.piece = null;
         this.none #= heap KernelBuffer<E>((uint64) 1L);
     }
@@ -22,7 +29,11 @@ public final class DenseStack<LA, RB, Epi, E> {
     /** Keeps `p`, an epilogue made at a call with the values it captured; the runs that follow pass it to the kernel. */
     public void hold(Epi p) { this.piece #= p; }
 
-    public #String kernel() { return this.tile.kernel(); }
+    /** The tile built for this backend: `DenseTile64W` on vulkan, `DenseTile64` elsewhere. */
+    public #String kernel() {
+        if (this.walks) { return this.walked.kernel(); }
+        return this.tile.kernel();
+    }
 
     /**
      * `c` (batch x m x n) = the epilogue of `a` . `b` for each of `batch` stacked products, each operand stored as
@@ -43,6 +54,7 @@ public final class DenseStack<LA, RB, Epi, E> {
                            int64 heads, int64[] sa, int64[] sb, int64[] sc, KernelBuffer<E> aux) {
         KernelBuffer<E> bound = aux;
         if (bound == null) { bound = this.none; }
+        if (this.walks) { this.walked.runOn(s, c, a, b, m, n, k, batch, heads, sa, sb, sc, bound, this.piece); return; }
         this.tile.runOn(s, c, a, b, m, n, k, batch, heads, sa, sb, sc, bound, this.piece);
     }
 }
