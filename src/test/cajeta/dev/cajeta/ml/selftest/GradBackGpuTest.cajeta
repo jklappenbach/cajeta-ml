@@ -1034,6 +1034,25 @@ public class GradBackGpuTest {
     }
 
     @Test
+    public void softmaxGradientsRunThroughThePatternPlans() {
+        int64[] xs = [6L, 40L];
+        Tensor<float32> x #= GradBackGpuTest.fill(xs, 3L, false);
+        Tensor<float32> xd #= GradBackGpuTest.onDevice(x);
+        GradTape<float32> t = heap GradTape<float32>();
+        GradTensor a = t.leaf(xd, true);
+        GradTensor loss = t.sum(t.mul(t.add(t.softmax(a), t.logSoftmax(a)), a));
+        int64 hand = Device.kernelLaunchCount("softmaxBack_float32");
+        int64 before = DevicePlans.runs();
+        t.backward(loss);
+        Assert.equals(hand, Device.kernelLaunchCount("softmaxBack_float32"));
+        Assert.isTrue(DevicePlans.runs() >= before + 2L);
+        GradTape<float32> h = heap GradTape<float32>();
+        GradTensor b = h.leaf(x, true);
+        h.backward(h.sum(h.mul(h.add(h.softmax(b), h.logSoftmax(b)), b)));
+        GradBackGpuTest.sameGrad("softmax back", h.gradOf(b), t.gradOf(a));
+    }
+
+    @Test
     public void activationsAndTheirGradientsRunThroughThePatternPlans() {
         int64[] xs = [5L, 33L];
         Tensor<float32> x #= GradBackGpuTest.fill(xs, 11L, false);

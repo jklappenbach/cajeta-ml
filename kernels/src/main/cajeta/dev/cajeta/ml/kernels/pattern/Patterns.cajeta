@@ -16,6 +16,8 @@ import dev.cajeta.ml.kernels.pattern.piece.L2Scale;
 import dev.cajeta.ml.kernels.pattern.piece.LayerBackOut;
 import dev.cajeta.ml.kernels.pattern.piece.LayerBackSums;
 import dev.cajeta.ml.kernels.pattern.piece.Log;
+import dev.cajeta.ml.kernels.pattern.piece.LogSoftBackOut;
+import dev.cajeta.ml.kernels.pattern.piece.LogSoftBackSum;
 import dev.cajeta.ml.kernels.pattern.piece.LogSoftmaxOut;
 import dev.cajeta.ml.kernels.pattern.piece.Relu;
 import dev.cajeta.ml.kernels.pattern.piece.Tanh;
@@ -32,6 +34,8 @@ import dev.cajeta.ml.kernels.pattern.piece.Pow;
 import dev.cajeta.ml.kernels.pattern.piece.Recip;
 import dev.cajeta.ml.kernels.pattern.piece.RmsScale;
 import dev.cajeta.ml.kernels.pattern.piece.Scale;
+import dev.cajeta.ml.kernels.pattern.piece.SoftBackOut;
+import dev.cajeta.ml.kernels.pattern.piece.SoftBackSum;
 import dev.cajeta.ml.kernels.pattern.piece.SoftmaxOut;
 import dev.cajeta.ml.kernels.pattern.piece.Sqrt;
 import dev.cajeta.ml.kernels.pattern.piece.Sum;
@@ -55,6 +59,8 @@ public final class Patterns {
     static RowPlan<float32> l2RowsPlan;
     static CellPlan<float32> l2RowsBackPlan;
     static CellPlan<float32> layerNormBackPlan;
+    static CellPlan<float32> softmaxBackPlan;
+    static CellPlan<float32> logSoftmaxBackPlan;
     static UnaryPlan<float32> negPlan;
     static UnaryPlan<float32> scalePlan;
     static UnaryPlan<float32> recipPlan;
@@ -196,6 +202,23 @@ public final class Patterns {
                                      KernelBuffer<float32> mean, KernelBuffer<float32> invstd, int64 rows, int64 cols) {
         if (Patterns.layerNormBackPlan == null) { Patterns.layerNormBackPlan #= Patterns.layerNormBack(); Patterns.made = Patterns.made + 1L; }
         Patterns.layerNormBackPlan.run(s, dx, rows, cols, 0.0f, g, x, w, mean, invstd);
+    }
+
+    /** The VJP of the row softmax, or of the row log-softmax when `logForm`. */
+    public static #CellPlan<float32> softmaxBack(boolean logForm) {
+        if (logForm) { return heap CellChainPlan<LogSoftBackSum, LogSoftBackOut, Rows, Stable, float32>(); }
+        return heap CellChainPlan<SoftBackSum, SoftBackOut, Rows, Stable, float32>();
+    }
+
+    /** `out` = y (g - <g, y>) for each of `rows` rows of `cols`, `y` the softmax; g - exp(y) sum g when `logForm`, `y` the log-softmax; queued on `s`. */
+    public static void softmaxBack(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> y, KernelBuffer<float32> g, int64 rows, int64 cols, boolean logForm) {
+        if (logForm) {
+            if (Patterns.logSoftmaxBackPlan == null) { Patterns.logSoftmaxBackPlan #= Patterns.softmaxBack(true); Patterns.made = Patterns.made + 1L; }
+            Patterns.logSoftmaxBackPlan.run(s, out, rows, cols, 0.0f, y, g);
+            return;
+        }
+        if (Patterns.softmaxBackPlan == null) { Patterns.softmaxBackPlan #= Patterns.softmaxBack(false); Patterns.made = Patterns.made + 1L; }
+        Patterns.softmaxBackPlan.run(s, out, rows, cols, 0.0f, y, g);
     }
 
     /** Each element through `Neg.apply(value, c)`. */

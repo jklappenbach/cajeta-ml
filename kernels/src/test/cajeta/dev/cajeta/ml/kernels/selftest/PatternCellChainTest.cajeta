@@ -3,10 +3,12 @@ package dev.cajeta.ml.kernels.selftest;
 import cajeta.lang.Cajeta;
 import cajeta.lang.String;
 import cajeta.lang.System;
+import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.XpuLaunchException;
 import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.nn.Act;
 import dev.cajeta.ml.kernels.nn.Norm;
 import dev.cajeta.ml.kernels.pattern.CellChain;
 import dev.cajeta.ml.kernels.pattern.CellPlan;
@@ -15,9 +17,11 @@ import dev.cajeta.ml.kernels.pattern.piece.L2BackOut;
 import dev.cajeta.ml.kernels.pattern.piece.L2BackSums;
 import dev.cajeta.ml.kernels.pattern.piece.LayerBackOut;
 import dev.cajeta.ml.kernels.pattern.piece.LayerBackSums;
+import dev.cajeta.ml.kernels.pattern.piece.SoftBackOut;
+import dev.cajeta.ml.kernels.pattern.piece.SoftBackSum;
 import dev.cajeta.ml.kernels.testing.ValueCheck;
 
-/** kernel-patterns spec 6.5 to 6.8, 6.13: a chain over cells of several operands gives the hand row kernels' bits. */
+/** kernel-patterns spec 6.5 to 6.8, 6.13: a chain over cells of several operands gives the hand row kernels' bits where it takes their form, and their values where it takes a faster one. */
 public class PatternCellChainTest {
     public PatternCellChainTest() { return; }
 
@@ -55,16 +59,24 @@ public class PatternCellChainTest {
         KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (rows * cols));
         KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (rows * cols));
         KernelStream s #= KernelStream.current();
+        KernelBuffer<float32> again = heap KernelBuffer<float32>((uint64) (rows * cols));
         Patterns.l2RowsBack(s, got, x, y, g, rows, cols, 0.00000001f);
+        Patterns.l2RowsBack(s, again, x, y, g, rows, cols, 0.00000001f);
         Norm.l2rowsBack<float32>(want, x, y, g, rows, cols, 0.00000001f);
         s.sync();
-        PatternCellChainTest.same("l2 vjp " + rows + "x" + cols, got, want, rows * cols);
+        CellChain<L2BackSums, L2BackOut> op = heap CellChain<L2BackSums, L2BackOut>();
+        CellPlan<float32> p #= op.prepare();
+        String what = "l2 vjp " + rows + "x" + cols;
+        if (PatternCellChainTest.grouped(p, cols)) { PatternCellChainTest.same(what, got, want, rows * cols); }
+        PatternCellChainTest.near(what, got, again, want, rows * cols, PatternCellChainTest.slack(cols));
     }
 
     @Test
     public void theL2RowVjpChainGivesTheHandKernelsBits() {
         int64[] m #= ValueCheck.mark();
         PatternCellChainTest.l2Back(3L, 1L);
+        PatternCellChainTest.l2Back(9L, 100L);
+        PatternCellChainTest.l2Back(17L, 128L);
         PatternCellChainTest.l2Back(5L, 255L);
         PatternCellChainTest.l2Back(4L, 256L);
         PatternCellChainTest.l2Back(7L, 1003L);
@@ -81,16 +93,24 @@ public class PatternCellChainTest {
         KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (rows * cols));
         KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (rows * cols));
         KernelStream s #= KernelStream.current();
+        KernelBuffer<float32> again = heap KernelBuffer<float32>((uint64) (rows * cols));
         Patterns.layerNormBack(s, got, g, x, w, mean, inv, rows, cols);
+        Patterns.layerNormBack(s, again, g, x, w, mean, inv, rows, cols);
         Norm.layerBack<float32>(want, g, x, w, mean, inv, rows, cols);
         s.sync();
-        PatternCellChainTest.same("layer norm vjp " + rows + "x" + cols, got, want, rows * cols);
+        CellChain<LayerBackSums, LayerBackOut> op = heap CellChain<LayerBackSums, LayerBackOut>();
+        CellPlan<float32> p #= op.prepare();
+        String what = "layer norm vjp " + rows + "x" + cols;
+        if (PatternCellChainTest.grouped(p, cols)) { PatternCellChainTest.same(what, got, want, rows * cols); }
+        PatternCellChainTest.near(what, got, again, want, rows * cols, PatternCellChainTest.slack(cols));
     }
 
     @Test
     public void theLayerNormVjpChainGivesTheHandKernelsBits() {
         int64[] m #= ValueCheck.mark();
         PatternCellChainTest.layerBack(3L, 1L);
+        PatternCellChainTest.layerBack(9L, 100L);
+        PatternCellChainTest.layerBack(17L, 128L);
         PatternCellChainTest.layerBack(5L, 255L);
         PatternCellChainTest.layerBack(4L, 256L);
         PatternCellChainTest.layerBack(7L, 1003L);
@@ -128,5 +148,143 @@ public class PatternCellChainTest {
         String ka #= pa.kernel();
         String kb #= pb.kernel();
         Assert.isTrue(ka.contains("L2BackSums") && kb.contains("LayerBackSums") && !ka.equals(kb));
+    }
+
+    /** True when the chain's kernel for rows of `cols` is the workgroup form, the shape of the hand row kernels. */
+    static boolean grouped(CellPlan<float32> p, int64 cols) {
+        String k #= p.kernelFor(cols);
+        return k.contains("CellChainGroup");
+    }
+
+    /** The share of the largest value that a row sum of `cols` terms may move when its order changes. */
+    static float32 slack(int64 cols) {
+        float32 tol = 0.000001f * (float32) cols;
+        if (tol < 0.00001f) { tol = 0.00001f; }
+        return tol;
+    }
+
+    /** Asserts `got` is within `tol` of `want`, as a share of the largest value wanted, and holds `again`'s bits. */
+    static void near(String what, KernelBuffer<float32> got, KernelBuffer<float32> again, KernelBuffer<float32> want, int64 n, float32 tol) {
+        float32[] hg = heap float32[n];
+        float32[] ha = heap float32[n];
+        float32[] hw = heap float32[n];
+        got.download(hg);
+        again.download(ha);
+        want.download(hw);
+        float32 peak = 1.0f;
+        int64 i = 0L;
+        while (i < n) {
+            float32 mag = hw[(int32) i];
+            if (mag < 0.0f) { mag = 0.0f - mag; }
+            if (mag > peak) { peak = mag; }
+            i = i + 1L;
+        }
+        int64 bad = 0L;
+        i = 0L;
+        while (i < n) {
+            float32 d = hg[(int32) i] - hw[(int32) i];
+            if (d < 0.0f) { d = 0.0f - d; }
+            if (d > tol * peak || Cajeta.f32ToBits(hg[(int32) i]) != Cajeta.f32ToBits(ha[(int32) i])) {
+                if (bad == 0L) { System.stdout.println(what + " at " + i + ": got " + hg[(int32) i] + " again " + ha[(int32) i] + " hand " + hw[(int32) i]); }
+                bad = bad + 1L;
+            }
+            i = i + 1L;
+        }
+        Assert.equals(0L, bad);
+    }
+
+    /** The softmax VJP chain against `Act.softmaxBackward`: its values, and its bits for the log form where the two take one form (that sum has no product to fuse). */
+    static void softBack(int64 rows, int64 cols, boolean logForm) {
+        float32 lift = 0.0f;
+        if (logForm) { lift = -3.1f; }
+        KernelBuffer<float32> y #= PatternCellChainTest.filled(rows * cols, 3L, lift);
+        KernelBuffer<float32> g #= PatternCellChainTest.filled(rows * cols, 23L, 0.0f);
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> again = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelStream s #= KernelStream.current();
+        Patterns.softmaxBack(s, got, y, g, rows, cols, logForm);
+        Patterns.softmaxBack(s, again, y, g, rows, cols, logForm);
+        Act.softmaxBackward<float32>(want, y, g, rows, cols, logForm);
+        s.sync();
+        String what = "softmax vjp " + rows + "x" + cols + (logForm ? " log" : "");
+        CellPlan<float32> p #= Patterns.softmaxBack(logForm);
+        String form #= p.kernelFor(cols);
+        boolean oneForm = form.contains("CellChainWave") || (form.contains("CellChainGroup") && cols > 16L * (int64) Device.waveSize());
+        if (logForm && oneForm) { PatternCellChainTest.same(what, got, want, rows * cols); }
+        PatternCellChainTest.near(what, got, again, want, rows * cols, PatternCellChainTest.slack(cols));
+    }
+
+    @Test
+    public void theSoftmaxVjpChainsMatchTheHandKernel() {
+        int64[] m #= ValueCheck.mark();
+        boolean logForm = false;
+        int32 form = 0;
+        while (form < 2) {
+            PatternCellChainTest.softBack(3L, 1L, logForm);
+            PatternCellChainTest.softBack(9L, 100L, logForm);
+            PatternCellChainTest.softBack(17L, 128L, logForm);
+            PatternCellChainTest.softBack(8L, 512L, logForm);
+            PatternCellChainTest.softBack(5L, 1003L, logForm);
+            PatternCellChainTest.softBack(4L, 2048L, logForm);
+            PatternCellChainTest.softBack(33L, 4096L, logForm);
+            logForm = true;
+            form = form + 1;
+        }
+        ValueCheck.credit(m);
+    }
+
+    /** Spec 6.8: a caller's own stage whose combine is not a sum joins its lanes in pairs, in every form. */
+    @Test
+    public void aStageThatIsNotASumGivesTheHostsBits() {
+        int64[] m #= ValueCheck.mark();
+        CellChain<RowPeak, BelowPeak> op = heap CellChain<RowPeak, BelowPeak>();
+        CellPlan<float32> p #= op.prepare();
+        int64[] colsOf = [1L, 100L, 128L, 191L, 256L, 1003L];
+        int32 t = 0;
+        while (t < 6) {
+            int64 cols = colsOf[t];
+            int64 rows = 11L;
+            KernelBuffer<float32> x #= PatternCellChainTest.filled(rows * cols, 3L, 0.0f);
+            KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (rows * cols));
+            KernelStream s #= KernelStream.current();
+            p.run(s, got, rows, cols, 0.0f, x);
+            s.sync();
+            float32[] hx = heap float32[rows * cols];
+            float32[] hg = heap float32[rows * cols];
+            x.download(hx);
+            got.download(hg);
+            int64 bad = 0L;
+            int64 r = 0L;
+            while (r < rows) {
+                float32 peak = hx[(int32) (r * cols)];
+                int64 j = 1L;
+                while (j < cols) {
+                    if (hx[(int32) (r * cols + j)] > peak) { peak = hx[(int32) (r * cols + j)]; }
+                    j = j + 1L;
+                }
+                j = 0L;
+                while (j < cols) {
+                    if (Cajeta.f32ToBits(hg[(int32) (r * cols + j)]) != Cajeta.f32ToBits(hx[(int32) (r * cols + j)] - peak)) { bad = bad + 1L; }
+                    j = j + 1L;
+                }
+                r = r + 1L;
+            }
+            if (bad != 0L) { System.stdout.println("row peak " + rows + "x" + cols + ": " + bad + " differ"); }
+            Assert.equals(0L, bad);
+            t = t + 1;
+        }
+        ValueCheck.credit(m);
+    }
+
+    /** Spec 6.4: a chain is one kernel a run; the row length picks the form and short rows on a GPU take the wave form. */
+    @Test
+    public void theRowLengthPicksTheForm() {
+        CellChain<SoftBackSum, SoftBackOut> op = heap CellChain<SoftBackSum, SoftBackOut>();
+        CellPlan<float32> p #= op.prepare();
+        String narrow #= p.kernelFor(8L);
+        String wide #= p.kernelFor(1000000L);
+        Assert.isTrue(wide.contains("CellChainGroup") || wide.contains("CellChainRows"));
+        Assert.isTrue(narrow.contains("CellChainWave") || narrow.equals(wide));
     }
 }

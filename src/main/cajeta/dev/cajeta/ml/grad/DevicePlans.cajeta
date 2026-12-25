@@ -233,6 +233,17 @@ public final class DevicePlans {
         Norm.l2rowsBack<float64>(out, x, y, g, rows, cols, eps);
     }
 
+    /** `out` = the row softmax VJP of `g` from the softmax `y`, or the log-softmax VJP from the log-softmax `y` when `logForm`. */
+    public static void softmaxBack(KernelBuffer<float32> out, KernelBuffer<float32> y, KernelBuffer<float32> g, int64 rows, int64 cols, boolean logForm) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.softmaxBack(s, out, y, g, rows, cols, logForm);
+    }
+
+    public static void softmaxBack(KernelBuffer<float64> out, KernelBuffer<float64> y, KernelBuffer<float64> g, int64 rows, int64 cols, boolean logForm) {
+        Act.softmaxBackward<float64>(out, y, g, rows, cols, logForm);
+    }
+
     /** `dx` = the layer norm input VJP of `g` over `rows` rows of `cols` from `x`, the scale `w` and each row's saved `mean` and `invstd`. */
     public static void layerBack(KernelBuffer<float32> dx, KernelBuffer<float32> g, KernelBuffer<float32> x, KernelBuffer<float32> w,
                                  KernelBuffer<float32> mean, KernelBuffer<float32> invstd, int64 rows, int64 cols) {

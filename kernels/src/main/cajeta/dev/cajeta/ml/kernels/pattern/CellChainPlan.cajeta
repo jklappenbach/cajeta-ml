@@ -1,13 +1,19 @@
 package dev.cajeta.ml.kernels.pattern;
 
 import cajeta.lang.String;
+import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.XpuLaunchException;
 
-/** A prepared {@link CellChain}: the form for this device, and the places of a run's buffers in the cell. */
+/** A prepared {@link CellChain}: the form for a cpu, or a GPU's two with rows shorter than six wave widths taking the wave form, and the places of a run's buffers in the cell. */
 public final class CellChainPlan<S, F, V, O, E> implements CellPlan<E> {
+    CellChainRows<S, F, E> serial;
     CellChainGroup<S, F, E> group;
+    boolean byRows;
+    int32 any;
+    CellChainWave<S, F, E> wave;
+    int64 waveCols;
     int32 operands;
     int32 columns;
     int32 rowValues;
@@ -22,8 +28,18 @@ public final class CellChainPlan<S, F, V, O, E> implements CellPlan<E> {
         if (this.operands < 1 || this.operands > 3) { throw heap XpuLaunchException("CellChain: a cell holds 1 to 3 operands, and this chain reads " + this.operands); }
         if (this.columns > 2) { throw heap XpuLaunchException("CellChain: a cell holds at most 2 column values, and this chain reads " + this.columns); }
         if (this.rowValues > 2) { throw heap XpuLaunchException("CellChain: a cell holds at most 2 row values, and this chain reads " + this.rowValues); }
-        String gk #= this.group.kernel();
-        RawPlan check #= Raw.prepare(gk);
+        this.serial #= heap CellChainRows<S, F, E>();
+        this.any = O.allowsDeviceShape();
+        String rk #= this.serial.kernel();
+        this.byRows = Raw.serves(rk);
+        if (!this.byRows) {
+            String gk #= this.group.kernel();
+            RawPlan check #= Raw.prepare(gk);
+        }
+        this.wave #= heap CellChainWave<S, F, E>();
+        String wk #= this.wave.kernel();
+        this.waveCols = 0L;
+        if (Raw.serves(wk)) { this.waveCols = 6L * (int64) Device.waveSize() - 1L; }
     }
 
     static int32 most(int32 a, int32 b) {
@@ -34,7 +50,13 @@ public final class CellChainPlan<S, F, V, O, E> implements CellPlan<E> {
     /** A chain over cells reads through `Rows` and binds nothing. */
     public void bind(ViewArgs args) { args.expect(V.kind()); }
 
-    public #String kernel() { return this.group.kernel(); }
+    public #String kernel() { return this.kernelFor(1000000L); }
+
+    public #String kernelFor(int64 cols) {
+        if (this.byRows) { return this.serial.kernel(); }
+        if (cols <= this.waveCols) { return this.wave.kernel(); }
+        return this.group.kernel();
+    }
 
     public boolean virtualWave() { return false; }
 
@@ -77,6 +99,8 @@ public final class CellChainPlan<S, F, V, O, E> implements CellPlan<E> {
         if (this.columns > 1) { c1 = this.pick(col + 1, given, b0, b1, b2, b3, b4, b5, b6); }
         if (this.rowValues > 0) { v0 = this.pick(row, given, b0, b1, b2, b3, b4, b5, b6); }
         if (this.rowValues > 1) { v1 = this.pick(row + 1, given, b0, b1, b2, b3, b4, b5, b6); }
+        if (this.byRows) { this.serial.runOn(s, out, b0, x1, x2, c0, c1, v0, v1, (uint32) rows, (uint32) cols, c); return; }
+        if (cols <= this.waveCols) { this.wave.runOn(s, out, b0, x1, x2, c0, c1, v0, v1, (uint32) rows, (uint32) cols, c); return; }
         this.group.runOn(s, out, b0, x1, x2, c0, c1, v0, v1, (uint32) rows, (uint32) cols, c);
     }
 
