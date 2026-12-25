@@ -7,6 +7,7 @@ import cajeta.xpu.KernelStream;
 import dev.cajeta.ml.MlException;
 import dev.cajeta.ml.kernels.Elementwise;
 import dev.cajeta.ml.kernels.Reduce;
+import dev.cajeta.ml.kernels.nn.Norm;
 import dev.cajeta.ml.kernels.nn.Act;
 import dev.cajeta.ml.kernels.pattern.Columns;
 import dev.cajeta.ml.kernels.pattern.ConvPlan;
@@ -206,6 +207,17 @@ public final class DevicePlans {
     public static void softmax(KernelBuffer<float64> out, KernelBuffer<float64> x, int64 rows, int64 cols, boolean logForm) {
         if (logForm) { Act.logSoftmaxRows<float64>(out, x, rows, cols); return; }
         Act.softmaxRows<float64>(out, x, rows, cols);
+    }
+
+    /** `out` = each of `rows` rows of `cols` in `x` scaled to unit L2 norm, the norm floored at `eps`. */
+    public static void l2rows(KernelBuffer<float32> out, KernelBuffer<float32> x, int64 rows, int64 cols, float32 eps) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.l2Rows(s, out, x, rows, cols, eps);
+    }
+
+    public static void l2rows(KernelBuffer<float64> out, KernelBuffer<float64> x, int64 rows, int64 cols, float32 eps) {
+        Norm.l2rows<float64>(out, x, rows, cols, eps);
     }
 
     /** A window of `kh` by `kw` taps with one stride and one padding for both axes. */

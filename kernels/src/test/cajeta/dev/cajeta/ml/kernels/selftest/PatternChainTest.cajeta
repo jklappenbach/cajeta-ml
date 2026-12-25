@@ -8,6 +8,7 @@ import cajeta.xpu.KernelStream;
 import dev.cajeta.unit.Assert;
 import dev.cajeta.ml.kernels.nn.Act;
 import dev.cajeta.ml.kernels.nn.Norm;
+import dev.cajeta.ml.kernels.pattern.Patterns;
 import dev.cajeta.ml.kernels.pattern.RowChain;
 import dev.cajeta.ml.kernels.pattern.RowChain2;
 import dev.cajeta.ml.kernels.pattern.RowChain2Plan;
@@ -163,5 +164,51 @@ public class PatternChainTest {
             Assert.equals(before + 1L, Device.kernelLaunchCount(kn));
             k = k + 1;
         }
+    }
+
+    /** Asserts the L2 row chain equals `Norm.l2rows` within `tol` relative, keeps a zero row zero, and repeats bit for bit. */
+    static void l2Case(int64 rows, int64 cols, float32 tol) {
+        float32[] hx #= PatternChainTest.values(rows * cols, 9L);
+        int64 z = 0L;
+        while (z < cols) { hx[(int32) z] = 0.0f; z = z + 1L; }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> ref = heap KernelBuffer<float32>((uint64) (rows * cols));
+        x.upload(hx);
+        KernelStream s #= KernelStream.current();
+        Patterns.l2Rows(s, a, x, rows, cols, 0.00000001f);
+        Patterns.l2Rows(s, b, x, rows, cols, 0.00000001f);
+        Norm.l2rows<float32>(ref, x, rows, cols, 0.00000001f);
+        s.sync();
+        float32[] ha = heap float32[rows * cols];
+        float32[] hb = heap float32[rows * cols];
+        float32[] hr = heap float32[rows * cols];
+        a.download(ha);
+        b.download(hb);
+        ref.download(hr);
+        int64 i = 0L;
+        while (i < rows * cols) {
+            float32 d = ha[(int32) i] - hr[(int32) i];
+            if (d < 0.0f) { d = 0.0f - d; }
+            float32 m = hr[(int32) i];
+            if (m < 0.0f) { m = 0.0f - m; }
+            boolean ok = d <= tol * m && Cajeta.f32ToBits(ha[(int32) i]) == Cajeta.f32ToBits(hb[(int32) i]);
+            if (i < cols) { ok = ok && ha[(int32) i] == 0.0f; }
+            if (!ok) { System.stdout.println("l2 " + rows + "x" + cols + " at " + i + ": got " + ha[(int32) i] + " again " + hb[(int32) i] + " hand " + hr[(int32) i]); }
+            Assert.isTrue(ok);
+            i = i + 1L;
+        }
+    }
+
+    @Test
+    public void theL2RowChainMatchesTheHandKernel() {
+        int64[] m #= ValueCheck.mark();
+        PatternChainTest.l2Case(3L, 1L, 0.00001f);
+        PatternChainTest.l2Case(5L, 255L, 0.00001f);
+        PatternChainTest.l2Case(4L, 256L, 0.00001f);
+        PatternChainTest.l2Case(7L, 1003L, 0.00001f);
+        PatternChainTest.l2Case(33L, 4096L, 0.00001f);
+        ValueCheck.credit(m);
     }
 }
