@@ -2,7 +2,9 @@ package dev.cajeta.ml.kernels.gemm.dense;
 
 import cajeta.lang.String;
 import cajeta.time.Clock;
+import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelFacts;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.ShapeFilter;
 import cajeta.xpu.ShapeProbe;
@@ -17,6 +19,7 @@ import dev.cajeta.ml.kernels.pattern.piece.Plain;
  * operand read through stager `LA` and the right through `RB`. It runs every shape, splits K where the output has
  * few tiles, and owns its partial planes, its scratch and its choices. A right operand stored along K has two
  * members: read in place, or copied to the other layout in the plan's scratch for the as-stored tile (17.2.1).
+ * A split product with its left operand in columns runs `DenseSlice128` where that is built and does not spill.
  */
 public final class DenseProduct<LA, RB, Epi, E> {
     /** The member that reads both operands in place. */
@@ -27,6 +30,8 @@ public final class DenseProduct<LA, RB, Epi, E> {
     DenseTile128<LA, RB, Plain, E> sliced;
     DenseTile128<LA, Across, Epi, E> turned;
     DenseTile128<LA, Across, Plain, E> turnedSliced;
+    DenseSlice128<LA, RB, E> slicedLong;
+    boolean longSlices;
     DenseJoin<Epi, E> joined;
     Epi piece;
     Plain plain;
@@ -44,6 +49,9 @@ public final class DenseProduct<LA, RB, Epi, E> {
         this.sliced #= heap DenseTile128<LA, RB, Plain, E>();
         this.turned #= heap DenseTile128<LA, Across, Epi, E>();
         this.turnedSliced #= heap DenseTile128<LA, Across, Plain, E>();
+        this.slicedLong #= heap DenseSlice128<LA, RB, E>();
+        String longer #= this.slicedLong.kernel();
+        this.longSlices = LA.turns() == 0 && DenseProduct.pays(longer);
         this.joined #= heap DenseJoin<Epi, E>();
         this.piece = null;
         this.plain = null;
@@ -65,6 +73,16 @@ public final class DenseProduct<LA, RB, Epi, E> {
 
     /** Keeps `p`, an epilogue made at a call with the values it captured; the runs that follow pass it to the kernels. */
     public void hold(Epi p) { this.piece #= p; }
+
+    /** Whether `kernel` is built here and builds without spilling. */
+    static boolean pays(String kernel) {
+        if (!Device.kernelAvailable(kernel)) { return false; }
+        KernelFacts kf #= KernelFacts.measured(kernel, 0);
+        return kf.spillBytes == 0;
+    }
+
+    /** Whether a split product read in place runs the slice tile: the left operand in columns, where that tile is built and does not spill. */
+    public boolean runsLongSlices() { return this.longSlices; }
 
     /** The kernel an unsplit product reads in place with. */
     public #String kernel() { return this.whole.kernel(); }
@@ -162,6 +180,7 @@ public final class DenseProduct<LA, RB, Epi, E> {
             this.partsCap = need;
         }
         if (which == DenseProduct.TURNED) { this.turnedSliced.runSlices(s, this.parts, a, right, m, n, k, chunk, used, this.none, this.plain); }
+        else if (this.longSlices) { this.slicedLong.runSlices(s, this.parts, a, right, m, n, k, chunk, used); }
         else { this.sliced.runSlices(s, this.parts, a, right, m, n, k, chunk, used, this.none, this.plain); }
         this.joined.runOn(s, c, this.parts, m, n, used, bound, this.piece);
     }

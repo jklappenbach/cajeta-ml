@@ -3,6 +3,7 @@ package dev.cajeta.ml.kernels.selftest;
 import cajeta.lang.Cajeta;
 import cajeta.lang.String;
 import cajeta.lang.System;
+import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import dev.cajeta.unit.Assert;
@@ -12,6 +13,7 @@ import dev.cajeta.ml.kernels.gemm.dense.Across;
 import dev.cajeta.ml.kernels.gemm.dense.Along;
 import dev.cajeta.ml.kernels.pattern.piece.ColumnBias;
 import dev.cajeta.ml.kernels.pattern.piece.ColumnBiasRelu;
+import dev.cajeta.ml.kernels.gemm.dense.DenseSlice128;
 import dev.cajeta.ml.kernels.gemm.dense.DenseTile128;
 import dev.cajeta.ml.kernels.gemm.dense.DenseTileSmall;
 import dev.cajeta.ml.kernels.gemm.Linear;
@@ -211,6 +213,37 @@ public class DenseTileTest {
         DenseTileTest.small(40L, 33L, 29L);
         DenseTileTest.small(64L, 50L, 200L);
         DenseTileTest.small(5L, 7L, 3L);
+        ValueCheck.credit(mark);
+    }
+
+    /** The slice tile against the rolled tile's planes through stagers `LA` and `RB`, K in two slices; skipped where it is not built. */
+    static void sliced<LA, RB>(String what, int64 m, int64 n, int64 k) {
+        DenseSlice128<LA, RB, float32> u = heap DenseSlice128<LA, RB, float32>();
+        String name #= u.kernel();
+        if (!Device.kernelAvailable(name)) { return; }
+        DenseTile128<LA, RB, Plain, float32> r = heap DenseTile128<LA, RB, Plain, float32>();
+        float32[] ha #= DenseTileTest.values(m * k, 3L);
+        float32[] hb #= DenseTileTest.values(k * n, 11L);
+        KernelBuffer<float32> a #= DenseTileTest.device(ha, m * k);
+        KernelBuffer<float32> b #= DenseTileTest.device(hb, k * n);
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (2L * m * n));
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (2L * m * n));
+        Plain none = null;
+        KernelStream s #= KernelStream.current();
+        uint32 chunk = (uint32) (((k + 1L) / 2L + 15L) / 16L * 16L);
+        u.runSlices(s, got, a, b, m, n, k, chunk, (uint32) 2);
+        r.runSlices(s, want, a, b, m, n, k, chunk, (uint32) 2, a, none);
+        s.sync();
+        Assert.isTrue(DenseTileTest.same(what + " " + m + "x" + n + "x" + k, got, want, 2L * m * n));
+    }
+
+    @Test
+    public void theSliceTileGivesTheRolledTilesPlanes() {
+        int64[] mark #= ValueCheck.mark();
+        DenseTileTest.sliced<Along, Across>("as stored", 300L, 260L, 200L);
+        DenseTileTest.sliced<Across, Across>("left in columns", 256L, 256L, 2048L);
+        DenseTileTest.sliced<Along, Along>("right in columns", 256L, 384L, 1024L);
+        DenseTileTest.sliced<Across, Along>("both in columns", 130L, 131L, 37L);
         ValueCheck.credit(mark);
     }
 }
