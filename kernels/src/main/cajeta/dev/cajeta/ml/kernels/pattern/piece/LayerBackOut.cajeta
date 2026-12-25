@@ -1,0 +1,28 @@
+package dev.cajeta.ml.kernels.pattern.piece;
+
+import cajeta.xpu.Vector;
+import dev.cajeta.ml.kernels.pattern.Cells;
+
+/** Finish stage of the layer norm input VJP: invstd / d * (d dxh - sum dxh - xhat sum dxh xhat), d the row length. */
+public final class LayerBackOut {
+    public LayerBackOut() { return; }
+
+    @Device
+    public static int32 operands() { return 2; }
+
+    @Device
+    public static int32 columns() { return 1; }
+
+    @Device
+    public static int32 rowValues() { return 2; }
+
+    @Device
+    public static Vector<float32,4> scale(Vector<float32,4> r, uint32 n, float32 c) { return Cells.of(r.x, r.y, (float32) n); }
+
+    @Device
+    public static float32 apply(Vector<float32,4> cell, Vector<float32,4> bound, Vector<float32,4> p, int64 i) {
+        float32 dxh = cell.x * bound.x;
+        float32 xh = (cell.y - bound.z) * bound.w;
+        return bound.w / p.z * (p.z * dxh - p.x - xh * p.y);
+    }
+}

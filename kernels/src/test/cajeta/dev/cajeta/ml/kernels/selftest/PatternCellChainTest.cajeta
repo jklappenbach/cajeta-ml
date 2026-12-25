@@ -1,0 +1,132 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.Cajeta;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.nn.Norm;
+import dev.cajeta.ml.kernels.pattern.CellChain;
+import dev.cajeta.ml.kernels.pattern.CellPlan;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.piece.L2BackOut;
+import dev.cajeta.ml.kernels.pattern.piece.L2BackSums;
+import dev.cajeta.ml.kernels.pattern.piece.LayerBackOut;
+import dev.cajeta.ml.kernels.pattern.piece.LayerBackSums;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns spec 6.5 to 6.8, 6.13: a chain over cells of several operands gives the hand row kernels' bits. */
+public class PatternCellChainTest {
+    public PatternCellChainTest() { return; }
+
+    static #KernelBuffer<float32> filled(int64 n, int64 salt, float32 lift) {
+        float32[] src = heap float32[n];
+        int64 i = 0L;
+        while (i < n) { src[(int32) i] = (float32) (((i + salt) * 7919L) % 2003L - 1001L) * 0.003f + lift; i = i + 1L; }
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) n);
+        b.upload(src);
+        return #b;
+    }
+
+    /** Asserts `got` and `want` hold the same bits over `n` elements. */
+    static void same(String what, KernelBuffer<float32> got, KernelBuffer<float32> want, int64 n) {
+        float32[] hg = heap float32[n];
+        float32[] hw = heap float32[n];
+        got.download(hg);
+        want.download(hw);
+        int64 bad = 0L;
+        int64 i = 0L;
+        while (i < n) {
+            if (Cajeta.f32ToBits(hg[(int32) i]) != Cajeta.f32ToBits(hw[(int32) i])) {
+                if (bad == 0L) { System.stdout.println(what + " at " + i + ": got " + hg[(int32) i] + " hand " + hw[(int32) i]); }
+                bad = bad + 1L;
+            }
+            i = i + 1L;
+        }
+        Assert.equals(0L, bad);
+    }
+
+    static void l2Back(int64 rows, int64 cols) {
+        KernelBuffer<float32> x #= PatternCellChainTest.filled(rows * cols, 3L, 0.0f);
+        KernelBuffer<float32> y #= PatternCellChainTest.filled(rows * cols, 11L, 0.0f);
+        KernelBuffer<float32> g #= PatternCellChainTest.filled(rows * cols, 23L, 0.0f);
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelStream s #= KernelStream.current();
+        Patterns.l2RowsBack(s, got, x, y, g, rows, cols, 0.00000001f);
+        Norm.l2rowsBack<float32>(want, x, y, g, rows, cols, 0.00000001f);
+        s.sync();
+        PatternCellChainTest.same("l2 vjp " + rows + "x" + cols, got, want, rows * cols);
+    }
+
+    @Test
+    public void theL2RowVjpChainGivesTheHandKernelsBits() {
+        int64[] m #= ValueCheck.mark();
+        PatternCellChainTest.l2Back(3L, 1L);
+        PatternCellChainTest.l2Back(5L, 255L);
+        PatternCellChainTest.l2Back(4L, 256L);
+        PatternCellChainTest.l2Back(7L, 1003L);
+        PatternCellChainTest.l2Back(33L, 4096L);
+        ValueCheck.credit(m);
+    }
+
+    static void layerBack(int64 rows, int64 cols) {
+        KernelBuffer<float32> g #= PatternCellChainTest.filled(rows * cols, 23L, 0.0f);
+        KernelBuffer<float32> x #= PatternCellChainTest.filled(rows * cols, 3L, 0.0f);
+        KernelBuffer<float32> w #= PatternCellChainTest.filled(cols, 5L, 0.0f);
+        KernelBuffer<float32> mean #= PatternCellChainTest.filled(rows, 7L, 0.0f);
+        KernelBuffer<float32> inv #= PatternCellChainTest.filled(rows, 13L, 4.0f);
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelStream s #= KernelStream.current();
+        Patterns.layerNormBack(s, got, g, x, w, mean, inv, rows, cols);
+        Norm.layerBack<float32>(want, g, x, w, mean, inv, rows, cols);
+        s.sync();
+        PatternCellChainTest.same("layer norm vjp " + rows + "x" + cols, got, want, rows * cols);
+    }
+
+    @Test
+    public void theLayerNormVjpChainGivesTheHandKernelsBits() {
+        int64[] m #= ValueCheck.mark();
+        PatternCellChainTest.layerBack(3L, 1L);
+        PatternCellChainTest.layerBack(5L, 255L);
+        PatternCellChainTest.layerBack(4L, 256L);
+        PatternCellChainTest.layerBack(7L, 1003L);
+        PatternCellChainTest.layerBack(33L, 4096L);
+        ValueCheck.credit(m);
+    }
+
+    /** Spec 6.7: a run takes the buffers its stages read and no others. */
+    @Test
+    public void aRunWithTheWrongCountOfBuffersIsRefused() {
+        int64[] m #= ValueCheck.mark();
+        CellChain<L2BackSums, L2BackOut> op = heap CellChain<L2BackSums, L2BackOut>();
+        CellPlan<float32> p #= op.prepare();
+        KernelBuffer<float32> x #= PatternCellChainTest.filled(64L, 3L, 0.0f);
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) 64L);
+        boolean refused = false;
+        try {
+            p.run(KernelStream.current(), out, 8L, 8L, 0.0f, x, x);
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            refused = msg.contains("3") && msg.contains("2");
+        }
+        Assert.isTrue(refused);
+        Assert.equals(1L, p.selections());
+        ValueCheck.credit(m);
+    }
+
+    /** Spec 6.13: the chains are fronts of the public pattern, one kernel a chain. */
+    @Test
+    public void twoChainsAreTwoKernelsOfOnePattern() {
+        CellChain<L2BackSums, L2BackOut> a = heap CellChain<L2BackSums, L2BackOut>();
+        CellChain<LayerBackSums, LayerBackOut> b = heap CellChain<LayerBackSums, LayerBackOut>();
+        CellPlan<float32> pa #= a.prepare();
+        CellPlan<float32> pb #= b.prepare();
+        String ka #= pa.kernel();
+        String kb #= pb.kernel();
+        Assert.isTrue(ka.contains("L2BackSums") && kb.contains("LayerBackSums") && !ka.equals(kb));
+    }
+}

@@ -220,6 +220,32 @@ public final class DevicePlans {
         Norm.l2rows<float64>(out, x, rows, cols, eps);
     }
 
+    /** `out` = the VJP of row L2 normalisation, (g - y <g, y>) / max(|x|, eps), over `rows` rows of `cols`; `y` the normalised `x`. */
+    public static void l2rowsBack(KernelBuffer<float32> out, KernelBuffer<float32> x, KernelBuffer<float32> y, KernelBuffer<float32> g,
+                                  int64 rows, int64 cols, float32 eps) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.l2RowsBack(s, out, x, y, g, rows, cols, eps);
+    }
+
+    public static void l2rowsBack(KernelBuffer<float64> out, KernelBuffer<float64> x, KernelBuffer<float64> y, KernelBuffer<float64> g,
+                                  int64 rows, int64 cols, float32 eps) {
+        Norm.l2rowsBack<float64>(out, x, y, g, rows, cols, eps);
+    }
+
+    /** `dx` = the layer norm input VJP of `g` over `rows` rows of `cols` from `x`, the scale `w` and each row's saved `mean` and `invstd`. */
+    public static void layerBack(KernelBuffer<float32> dx, KernelBuffer<float32> g, KernelBuffer<float32> x, KernelBuffer<float32> w,
+                                 KernelBuffer<float32> mean, KernelBuffer<float32> invstd, int64 rows, int64 cols) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.layerNormBack(s, dx, g, x, w, mean, invstd, rows, cols);
+    }
+
+    public static void layerBack(KernelBuffer<float64> dx, KernelBuffer<float64> g, KernelBuffer<float64> x, KernelBuffer<float64> w,
+                                 KernelBuffer<float64> mean, KernelBuffer<float64> invstd, int64 rows, int64 cols) {
+        Norm.layerBack<float64>(dx, g, x, w, mean, invstd, rows, cols);
+    }
+
     /** A window of `kh` by `kw` taps with one stride and one padding for both axes. */
     static #Window window(int64 kh, int64 kw, int32 stride, int32 pad) {
         Window wn #= Window.of((int32) kh, (int32) kw);

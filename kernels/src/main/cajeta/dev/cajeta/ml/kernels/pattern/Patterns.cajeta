@@ -10,7 +10,11 @@ import dev.cajeta.ml.kernels.pattern.piece.MaxWindow;
 import dev.cajeta.ml.kernels.pattern.piece.ArgMaxKey;
 import dev.cajeta.ml.kernels.pattern.piece.Exp;
 import dev.cajeta.ml.kernels.pattern.piece.ExpSum;
+import dev.cajeta.ml.kernels.pattern.piece.L2BackOut;
+import dev.cajeta.ml.kernels.pattern.piece.L2BackSums;
 import dev.cajeta.ml.kernels.pattern.piece.L2Scale;
+import dev.cajeta.ml.kernels.pattern.piece.LayerBackOut;
+import dev.cajeta.ml.kernels.pattern.piece.LayerBackSums;
 import dev.cajeta.ml.kernels.pattern.piece.Log;
 import dev.cajeta.ml.kernels.pattern.piece.LogSoftmaxOut;
 import dev.cajeta.ml.kernels.pattern.piece.Relu;
@@ -49,6 +53,8 @@ public final class Patterns {
     static RowsPlan<float32> logSoftmaxPlan;
     static RowPlan<float32> rmsNormPlan;
     static RowPlan<float32> l2RowsPlan;
+    static CellPlan<float32> l2RowsBackPlan;
+    static CellPlan<float32> layerNormBackPlan;
     static UnaryPlan<float32> negPlan;
     static UnaryPlan<float32> scalePlan;
     static UnaryPlan<float32> recipPlan;
@@ -170,6 +176,26 @@ public final class Patterns {
     public static void l2Rows(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 rows, int64 cols, float32 eps) {
         if (Patterns.l2RowsPlan == null) { Patterns.l2RowsPlan #= Patterns.l2Rows(); Patterns.made = Patterns.made + 1L; }
         Patterns.l2RowsPlan.run(s, out, x, x, rows, cols, eps);
+    }
+
+    /** The VJP of row L2 normalisation. */
+    public static #CellPlan<float32> l2RowsBack() { return heap CellChainPlan<L2BackSums, L2BackOut, Rows, Stable, float32>(); }
+
+    /** `out` = (g - y <g, y>) / max(|x|, eps) for each of `rows` rows of `cols`, `y` the normalised `x`; queued on `s`. */
+    public static void l2RowsBack(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, KernelBuffer<float32> y, KernelBuffer<float32> g,
+                                  int64 rows, int64 cols, float32 eps) {
+        if (Patterns.l2RowsBackPlan == null) { Patterns.l2RowsBackPlan #= Patterns.l2RowsBack(); Patterns.made = Patterns.made + 1L; }
+        Patterns.l2RowsBackPlan.run(s, out, rows, cols, eps, x, y, g);
+    }
+
+    /** The input VJP of layer normalisation from the saved row statistics. */
+    public static #CellPlan<float32> layerNormBack() { return heap CellChainPlan<LayerBackSums, LayerBackOut, Rows, Stable, float32>(); }
+
+    /** `dx` = the layer norm input VJP of `g` over `rows` rows of `cols` from `x`, the scale `w` and each row's `mean` and `invstd`; queued on `s`. */
+    public static void layerNormBack(KernelStream s, KernelBuffer<float32> dx, KernelBuffer<float32> g, KernelBuffer<float32> x, KernelBuffer<float32> w,
+                                     KernelBuffer<float32> mean, KernelBuffer<float32> invstd, int64 rows, int64 cols) {
+        if (Patterns.layerNormBackPlan == null) { Patterns.layerNormBackPlan #= Patterns.layerNormBack(); Patterns.made = Patterns.made + 1L; }
+        Patterns.layerNormBackPlan.run(s, dx, rows, cols, 0.0f, g, x, w, mean, invstd);
     }
 
     /** Each element through `Neg.apply(value, c)`. */

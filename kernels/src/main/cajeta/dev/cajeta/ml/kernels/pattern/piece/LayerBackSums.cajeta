@@ -1,0 +1,33 @@
+package dev.cajeta.ml.kernels.pattern.piece;
+
+import cajeta.xpu.Vector;
+import dev.cajeta.ml.kernels.pattern.Cells;
+
+/** Reduce stage of the layer norm input VJP over the cell (g, x), column w, row (mean, 1/std): the sums of dxh and dxh xhat. */
+public final class LayerBackSums {
+    public LayerBackSums() { return; }
+
+    @Device
+    public static int32 operands() { return 2; }
+
+    @Device
+    public static int32 columns() { return 1; }
+
+    @Device
+    public static int32 rowValues() { return 2; }
+
+    @Device
+    public static int32 partials() { return 2; }
+
+    @Device
+    public static Vector<float32,4> identity() { return Cells.zero(); }
+
+    @Device
+    public static Vector<float32,4> lift(Vector<float32,4> cell, Vector<float32,4> bound, int64 i) {
+        float32 dxh = cell.x * bound.x;
+        return Cells.of(dxh, dxh * ((cell.y - bound.z) * bound.w));
+    }
+
+    @Device
+    public static Vector<float32,4> combine(Vector<float32,4> a, Vector<float32,4> b) { return Cells.of(a.x + b.x, a.y + b.y); }
+}
