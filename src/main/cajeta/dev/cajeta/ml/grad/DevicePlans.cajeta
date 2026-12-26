@@ -315,6 +315,35 @@ public final class DevicePlans {
         Norm.layerBack<float64>(dx, g, x, w, mean, invstd, rows, cols);
     }
 
+    /** `dw` = the layer norm scale's gradient a column from the output's `g`, the input `x` and each row's saved `mean` and `invstd`. */
+    public static void layerScaleBack(KernelBuffer<float32> dw, KernelBuffer<float32> g, KernelBuffer<float32> x,
+                                      KernelBuffer<float32> mean, KernelBuffer<float32> invstd, int64 rows, int64 cols) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.layerNormScaleBack(s, dw, g, x, mean, invstd, rows, cols);
+    }
+
+    public static void layerScaleBack(KernelBuffer<float64> dw, KernelBuffer<float64> g, KernelBuffer<float64> x,
+                                      KernelBuffer<float64> mean, KernelBuffer<float64> invstd, int64 rows, int64 cols) { DevicePlans.refuse("layerNorm.backward"); }
+
+    /** `db` = the layer norm shift's gradient a column: the sum of `g` down its rows. */
+    public static void layerShiftBack(KernelBuffer<float32> db, KernelBuffer<float32> g, int64 rows, int64 cols) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.layerNormShiftBack(s, db, g, rows, cols);
+    }
+
+    public static void layerShiftBack(KernelBuffer<float64> db, KernelBuffer<float64> g, int64 rows, int64 cols) { DevicePlans.refuse("layerNorm.backward"); }
+
+    /** `out[0]` = the mean of the `n` values of `x`. */
+    public static void meanOf(KernelBuffer<float32> out, KernelBuffer<float32> x, int64 n) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.meanOf(s, out, x, n);
+    }
+
+    public static void meanOf(KernelBuffer<float64> out, KernelBuffer<float64> x, int64 n) { Loss.meanOf<float64>(out, x, n); }
+
     /** A window of `kh` by `kw` taps with one stride and one padding for both axes. */
     static #Window window(int64 kh, int64 kw, int32 stride, int32 pad) {
         Window wn #= Window.of((int32) kh, (int32) kw);

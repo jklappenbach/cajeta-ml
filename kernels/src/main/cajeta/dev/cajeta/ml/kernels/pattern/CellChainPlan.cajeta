@@ -1,19 +1,14 @@
 package dev.cajeta.ml.kernels.pattern;
 
 import cajeta.lang.String;
-import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.XpuLaunchException;
 
-/** A prepared {@link CellChain}: the form for a cpu, or a GPU's two with rows shorter than six wave widths taking the wave form, and the places of a run's buffers in the cell. */
+/** A prepared {@link CellChain}: the kernels its view supplies, and the places of a run's buffers in the cell. */
 public final class CellChainPlan<S, F, R, V, O, E> implements CellPlan<E> {
-    CellChainRows<S, F, R, E> serial;
-    CellChainGroup<S, F, R, E> group;
-    boolean byRows;
+    CellForms<E> forms;
     int32 any;
-    CellChainWave<S, F, R, E> wave;
-    int64 waveCols;
     int32 operands;
     int32 columns;
     int32 rowValues;
@@ -21,9 +16,7 @@ public final class CellChainPlan<S, F, R, V, O, E> implements CellPlan<E> {
     int32 extra;
 
     public CellChainPlan() {
-        if (V.kind() != ViewArgs.ROWS) { throw heap XpuLaunchException("CellChain reads through Rows; another layout was given"); }
         if (S.partials() < 1 || S.partials() > 4) { throw heap XpuLaunchException("CellChain: a stage keeps 1 to 4 partials, and this one keeps " + S.partials()); }
-        this.group #= heap CellChainGroup<S, F, R, E>();
         this.operands = CellChainPlan.most(CellChainPlan.most(S.operands(), F.operands()), R.operands());
         this.columns = CellChainPlan.most(S.columns(), F.columns());
         this.rowValues = CellChainPlan.most(CellChainPlan.most(S.rowValues(), F.rowValues()), R.rowValues());
@@ -35,18 +28,8 @@ public final class CellChainPlan<S, F, R, V, O, E> implements CellPlan<E> {
         if (this.operands < 1 || this.operands > 3) { throw heap XpuLaunchException("CellChain: a cell holds 1 to 3 operands, and this chain reads " + this.operands); }
         if (this.columns > 2) { throw heap XpuLaunchException("CellChain: a cell holds at most 2 column values, and this chain reads " + this.columns); }
         if (this.rowValues > 2) { throw heap XpuLaunchException("CellChain: a cell holds at most 2 row values, and this chain reads " + this.rowValues); }
-        this.serial #= heap CellChainRows<S, F, R, E>();
         this.any = O.allowsDeviceShape();
-        String rk #= this.serial.kernel();
-        this.byRows = Raw.serves(rk);
-        if (!this.byRows) {
-            String gk #= this.group.kernel();
-            RawPlan check #= Raw.prepare(gk);
-        }
-        this.wave #= heap CellChainWave<S, F, R, E>();
-        String wk #= this.wave.kernel();
-        this.waveCols = 0L;
-        if (Raw.serves(wk)) { this.waveCols = 6L * (int64) Device.waveSize() - 1L; }
+        this.forms #= V.cells<S, F, R, E>();
     }
 
     static int32 most(int32 a, int32 b) {
@@ -54,16 +37,12 @@ public final class CellChainPlan<S, F, R, V, O, E> implements CellPlan<E> {
         return b;
     }
 
-    /** A chain over cells reads through `Rows` and binds nothing. */
-    public void bind(ViewArgs args) { args.expect(V.kind()); }
+    /** The view's arguments for the runs that follow: `Axis.of(inner, axisLen)`; `Rows` takes none. */
+    public void bind(ViewArgs args) { this.forms.bind(args); }
 
     public #String kernel() { return this.kernelFor(1000000L); }
 
-    public #String kernelFor(int64 cols) {
-        if (this.byRows) { return this.serial.kernel(); }
-        if (cols <= this.waveCols) { return this.wave.kernel(); }
-        return this.group.kernel();
-    }
+    public #String kernelFor(int64 cols) { return this.forms.kernelFor(cols); }
 
     public boolean virtualWave() { return false; }
 
@@ -115,9 +94,7 @@ public final class CellChainPlan<S, F, R, V, O, E> implements CellPlan<E> {
                 if (ro + 1 == 1) { o1 = b1; } else if (ro + 1 == 2) { o1 = b2; } else if (ro + 1 == 3) { o1 = b3; } else if (ro + 1 == 4) { o1 = b4; } else if (ro + 1 == 5) { o1 = b5; } else if (ro + 1 == 6) { o1 = b6; } else if (ro + 1 == 7) { o1 = b7; } else if (ro + 1 == 8) { o1 = b8; }
             }
         }
-        if (this.byRows) { this.serial.runOn(s, out, b0, x1, x2, c0, c1, v0, v1, o0, o1, (uint32) rows, (uint32) cols, c); return; }
-        if (cols <= this.waveCols) { this.wave.runOn(s, out, b0, x1, x2, c0, c1, v0, v1, o0, o1, (uint32) rows, (uint32) cols, c); return; }
-        this.group.runOn(s, out, b0, x1, x2, c0, c1, v0, v1, o0, o1, (uint32) rows, (uint32) cols, c);
+        this.forms.runOn(s, out, b0, x1, x2, c0, c1, v0, v1, o0, o1, rows, cols, c);
     }
 
     public void run(KernelStream s, KernelBuffer<E> out, int64 rows, int64 cols, float32 c, KernelBuffer<E> b0) {

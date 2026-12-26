@@ -1,0 +1,240 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.Cajeta;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.Reduce;
+import dev.cajeta.ml.kernels.nn.Loss;
+import dev.cajeta.ml.kernels.nn.Norm;
+import dev.cajeta.ml.kernels.pattern.Axis;
+import dev.cajeta.ml.kernels.pattern.CellChain;
+import dev.cajeta.ml.kernels.pattern.CellPlan;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.Strided;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns spec 6.11, 6.13: a chain over cells whose row is a run along an axis, and the mean of rows. */
+public class PatternCellAxisTest {
+    public PatternCellAxisTest() { return; }
+
+    static void scaleBack(int64 rows, int64 cols) {
+        KernelBuffer<float32> g #= PatternCellChainTest.filled(rows * cols, 3L, 0.0f);
+        KernelBuffer<float32> x #= PatternCellChainTest.filled(rows * cols, 11L, 0.5f);
+        KernelBuffer<float32> mean #= PatternCellChainTest.filled(rows, 23L, 0.25f);
+        KernelBuffer<float32> invstd #= PatternCellChainTest.filled(rows, 31L, 4.0f);
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) cols);
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) cols);
+        KernelBuffer<float32> gotShift = heap KernelBuffer<float32>((uint64) cols);
+        KernelBuffer<float32> shift = heap KernelBuffer<float32>((uint64) cols);
+        KernelStream s #= KernelStream.current();
+        Patterns.layerNormScaleBack(s, got, g, x, mean, invstd, rows, cols);
+        Patterns.layerNormShiftBack(s, gotShift, g, rows, cols);
+        Norm.layerParamGrads<float32>(want, shift, g, x, mean, invstd, rows, cols);
+        s.sync();
+        PatternCellChainTest.same("layer norm scale gradient " + rows + "x" + cols, got, want, cols);
+        PatternCellChainTest.same("layer norm shift gradient " + rows + "x" + cols, gotShift, shift, cols);
+    }
+
+    /** Spec 6.11: the runs lie down the rows, whole or in slices, and the sums are the hand kernels'. */
+    @Test
+    public void theLayerNormParameterGradientsGiveTheHandKernelsBits() {
+        int64[] m #= ValueCheck.mark();
+        PatternCellAxisTest.scaleBack(1L, 1L);
+        PatternCellAxisTest.scaleBack(64L, 100L);
+        PatternCellAxisTest.scaleBack(127L, 512L);
+        PatternCellAxisTest.scaleBack(128L, 512L);
+        PatternCellAxisTest.scaleBack(1000L, 33L);
+        PatternCellAxisTest.scaleBack(4099L, 16L);
+        PatternCellAxisTest.scaleBack(5000L, 7L);
+        PatternCellAxisTest.scaleBack(130L, 16385L);
+        ValueCheck.credit(m);
+    }
+
+    static void maxBack(int64 outer, int64 axisLen, int64 inner) {
+        int64 n = outer * axisLen * inner;
+        int64 runs = outer * inner;
+        float32[] src = heap float32[n];
+        int64 i = 0L;
+        while (i < n) { src[(int32) i] = (float32) (((i + 5L) * 7919L) % 101L) * 0.5f; i = i + 1L; }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) n);
+        x.upload(src);
+        KernelBuffer<float32> mx = heap KernelBuffer<float32>((uint64) runs);
+        KernelBuffer<float32> g #= PatternCellChainTest.filled(runs, 41L, 9.0f);
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) n);
+        KernelStream s #= KernelStream.current();
+        Reduce.alongAxis<float32>(mx, x, outer, axisLen, inner, Reduce.MAX);
+        Patterns.maxAxisBack(s, got, x, mx, g, outer, axisLen, inner);
+        Reduce.alongAxisMaxBack<float32>(want, x, mx, g, outer, axisLen, inner);
+        s.sync();
+        PatternCellChainTest.same("max vjp " + outer + "x" + axisLen + "x" + inner, got, want, n);
+    }
+
+    /** Spec 6.13: each cotangent lands on the first maximum of its run and the rest is zero. */
+    @Test
+    public void theMaxVjpGivesTheHandKernelsBits() {
+        int64[] m #= ValueCheck.mark();
+        PatternCellAxisTest.maxBack(1L, 1L, 1L);
+        PatternCellAxisTest.maxBack(3L, 7L, 5L);
+        PatternCellAxisTest.maxBack(1L, 300L, 100L);
+        PatternCellAxisTest.maxBack(9L, 200L, 1L);
+        PatternCellAxisTest.maxBack(1L, 6000L, 3L);
+        PatternCellAxisTest.maxBack(1L, 9L, 20000L);
+        ValueCheck.credit(m);
+    }
+
+    /** Spec 6.13: the mean of whole numbers, which both kernels sum exactly, holds the hand kernel's bits. */
+    @Test
+    public void theMeanOfRowsGivesTheHandKernelsBits() {
+        int64[] m #= ValueCheck.mark();
+        int64[] of = [1L, 10L, 64L, 300L, 8192L, 40001L];
+        int32 t = 0;
+        while (t < 6) {
+            int64 rows = of[t];
+            float32[] keep = heap float32[rows];
+            KernelBuffer<float32> v #= PatternCellMapTest.whole(rows, 3L, keep);
+            KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) 1L);
+            KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) 1L);
+            KernelStream s #= KernelStream.current();
+            Patterns.meanOf(s, got, v, rows);
+            Loss.meanOf<float32>(want, v, rows);
+            s.sync();
+            PatternCellChainTest.same("mean of " + rows, got, want, 1L);
+            t = t + 1;
+        }
+        ValueCheck.credit(m);
+    }
+
+    static int64 differ(String what, float32 got, float32 want, int64 bad) {
+        if (Cajeta.f32ToBits(got) == Cajeta.f32ToBits(want)) { return bad; }
+        if (bad == 0L) { System.stdout.println(what + ": got " + got + " want " + want); }
+        return bad + 1L;
+    }
+
+    static void full(CellPlan<float32> p, int64 outer, int64 axisLen, int64 inner) {
+        int64 n = outer * axisLen * inner;
+        int64 runs = outer * inner;
+        float32 c = 6.0f;
+        float32[] hx = heap float32[n];
+        float32[] hy = heap float32[n];
+        float32[] hz = heap float32[n];
+        float32[] h0 = heap float32[axisLen];
+        float32[] h1 = heap float32[axisLen];
+        float32[] ha = heap float32[runs];
+        float32[] hb = heap float32[runs];
+        KernelBuffer<float32> x #= PatternCellMapTest.whole(n, 3L, hx);
+        KernelBuffer<float32> y #= PatternCellMapTest.whole(n, 5L, hy);
+        KernelBuffer<float32> z #= PatternCellMapTest.whole(n, 7L, hz);
+        KernelBuffer<float32> c0 #= PatternCellMapTest.whole(axisLen, 11L, h0);
+        KernelBuffer<float32> c1 #= PatternCellMapTest.whole(axisLen, 13L, h1);
+        KernelBuffer<float32> v0 #= PatternCellMapTest.whole(runs, 17L, ha);
+        KernelBuffer<float32> v1 #= PatternCellMapTest.whole(runs, 19L, hb);
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> r0 = heap KernelBuffer<float32>((uint64) (runs * 4L));
+        KernelBuffer<float32> r1 = heap KernelBuffer<float32>((uint64) runs);
+        KernelStream s #= KernelStream.current();
+        p.bind(Axis.of((uint32) inner, (uint32) axisLen));
+        p.run(s, out, runs, axisLen, c, x, y, z, c0, c1, v0, v1, r0, r1);
+        s.sync();
+        float32[] ho = heap float32[n];
+        float32[] h4 = heap float32[runs * 4L];
+        float32[] hr = heap float32[runs];
+        out.download(ho);
+        r0.download(h4);
+        r1.download(hr);
+        String shape #= "" + outer + "x" + axisLen + "x" + inner;
+        int64 bad = 0L;
+        int64 t = 0L;
+        while (t < runs) {
+            int64 base = (t / inner) * inner * axisLen + t % inner;
+            float32 a = ha[(int32) t];
+            float32 b = hb[(int32) t];
+            float32 s0 = 0.0f;
+            float32 s1 = 0.0f;
+            float32 s2 = 0.0f;
+            float32 s3 = 0.0f;
+            int64 k = 0L;
+            while (k < axisLen) {
+                int32 e = (int32) (base + k * inner);
+                s0 = s0 + hx[e] * h0[(int32) k];
+                s1 = s1 + hy[e] * a;
+                s2 = s2 + hz[e] + h1[(int32) k] + (float32) (k % 5L);
+                s3 = s3 + hx[e] * b;
+                k = k + 1L;
+            }
+            bad = PatternCellAxisTest.differ("row sums 0 " + shape, h4[(int32) (t * 4L)], s0, bad);
+            bad = PatternCellAxisTest.differ("row sums 1 " + shape, h4[(int32) (t * 4L + 1L)], s1, bad);
+            bad = PatternCellAxisTest.differ("row sums 2 " + shape, h4[(int32) (t * 4L + 2L)], s2, bad);
+            bad = PatternCellAxisTest.differ("row sums 3 " + shape, h4[(int32) (t * 4L + 3L)], s3, bad);
+            float32 q = b + (float32) axisLen + c;
+            if (a >= 0.0f && a < (float32) axisLen) {
+                int32 at = (int32) (base + (int64) a * inner);
+                q = q + hx[at] + 2.0f * hy[at] + 4.0f * hz[at];
+            }
+            bad = PatternCellAxisTest.differ("picked cell " + shape, hr[(int32) t], q, bad);
+            k = 0L;
+            while (k < axisLen) {
+                int32 e = (int32) (base + k * inner);
+                float32 want = hx[e] * s0 + hy[e] * s1 + hz[e] * (s2 + c) + s3 + (float32) axisLen
+                    + h0[(int32) k] - 2.0f * h1[(int32) k] + a + 3.0f * b + (float32) (k % 7L);
+                bad = PatternCellAxisTest.differ("full cell " + shape + " at " + e, ho[e], want, bad);
+                k = k + 1L;
+            }
+            t = t + 1L;
+        }
+        Assert.equals(0L, bad);
+    }
+
+    /** Spec 6.6 to 6.9a over `Axis`: a column value is bound at a place along the run and a row value a run. */
+    @Test
+    public void aFullCellAlongAnAxisGivesTheHostsBits() {
+        int64[] m #= ValueCheck.mark();
+        CellChain<AcrossSums, AcrossOut, AcrossRows, Axis> op = heap CellChain<AcrossSums, AcrossOut, AcrossRows, Axis>();
+        CellPlan<float32> p #= op.prepare();
+        PatternCellAxisTest.full(p, 1L, 1L, 1L);
+        PatternCellAxisTest.full(p, 3L, 50L, 20L);
+        PatternCellAxisTest.full(p, 2L, 9L, 5L);
+        PatternCellAxisTest.full(p, 1L, 300L, 40L);
+        PatternCellAxisTest.full(p, 5L, 130L, 3L);
+        PatternCellAxisTest.full(p, 1L, 700L, 1L);
+        PatternCellAxisTest.full(p, 2L, 257L, 48L);
+        ValueCheck.credit(m);
+    }
+
+    /** Spec 6.11: a chain over `Axis` refuses another view's arguments, naming both, and a run before any. */
+    @Test
+    public void aChainOverAnAxisChecksItsBinding() {
+        CellChain<AcrossSums, AcrossOut, AcrossRows, Axis> op = heap CellChain<AcrossSums, AcrossOut, AcrossRows, Axis>();
+        CellPlan<float32> p #= op.prepare();
+        boolean named = false;
+        try {
+            p.bind(Strided.of(1, 2));
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            named = msg.contains("Strided") && msg.contains("Axis");
+        }
+        Assert.isTrue(named);
+        KernelBuffer<float32> x #= PatternCellChainTest.filled(64L, 3L, 0.0f);
+        boolean early = false;
+        try {
+            p.run(KernelStream.current(), x, 4L, 4L, 0.0f, x, x, x, x, x, x, x, x, x);
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            early = msg.contains("bind");
+        }
+        Assert.isTrue(early);
+        p.bind(Axis.of((uint32) 4, (uint32) 4));
+        boolean length = false;
+        try {
+            p.run(KernelStream.current(), x, 4L, 8L, 0.0f, x, x, x, x, x, x, x, x, x);
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            length = msg.contains("8") && msg.contains("4");
+        }
+        Assert.isTrue(length);
+    }
+}

@@ -1,0 +1,41 @@
+package dev.cajeta.ml.kernels.pattern.piece;
+
+import cajeta.xpu.Vector;
+import dev.cajeta.ml.kernels.pattern.Cells;
+
+/** Reduce stage of the max VJP over the cell (x) and the row's saved maximum: the first place that holds it, as a multiple of 4096 and a rest so any place is exact. */
+public final class FirstPeakAt {
+    public FirstPeakAt() { return; }
+
+    @Device
+    public static int32 operands() { return 1; }
+
+    @Device
+    public static int32 columns() { return 0; }
+
+    @Device
+    public static int32 rowValues() { return 1; }
+
+    @Device
+    public static int32 partials() { return 2; }
+
+    /** 0: the lanes join by `combine` alone. */
+    @Device
+    public static int32 joins() { return 0; }
+
+    /** Past every place. */
+    @Device
+    public static Vector<float32,4> identity() { return Cells.of(4294967296.0f, 0.0f); }
+
+    @Device
+    public static Vector<float32,4> lift(Vector<float32,4> cell, Vector<float32,4> bound, int64 i) {
+        if (cell.x == bound.z) { return Cells.of((float32) ((uint32) i / 4096), (float32) ((uint32) i % 4096)); }
+        return FirstPeakAt.identity();
+    }
+
+    @Device
+    public static Vector<float32,4> combine(Vector<float32,4> a, Vector<float32,4> b) {
+        if (b.x < a.x || (b.x == a.x && b.y < a.y)) { return b; }
+        return a;
+    }
+}

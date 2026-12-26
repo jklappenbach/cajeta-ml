@@ -24,6 +24,11 @@ import dev.cajeta.ml.kernels.pattern.piece.CrossEntropyEnter;
 import dev.cajeta.ml.kernels.pattern.piece.CrossEntropyRows;
 import dev.cajeta.ml.kernels.pattern.piece.RowExpSum;
 import dev.cajeta.ml.kernels.pattern.piece.CosineSums;
+import dev.cajeta.ml.kernels.pattern.piece.AtFirstPeak;
+import dev.cajeta.ml.kernels.pattern.piece.FirstPeakAt;
+import dev.cajeta.ml.kernels.pattern.piece.LayerScaleSum;
+import dev.cajeta.ml.kernels.pattern.piece.MeanRows;
+import dev.cajeta.ml.kernels.pattern.piece.SumRows;
 import dev.cajeta.ml.kernels.pattern.piece.LayerSavedOut;
 import dev.cajeta.ml.kernels.pattern.piece.LayerSavedRows;
 import dev.cajeta.ml.kernels.pattern.piece.Log;
@@ -82,6 +87,10 @@ public final class Patterns {
     static CellPlan<float32> cosineBackAPlan;
     static CellPlan<float32> cosineBackBPlan;
     static CellPlan<float32> logSoftmaxBackPlan;
+    static CellPlan<float32> layerNormScaleBackPlan;
+    static CellPlan<float32> layerNormShiftBackPlan;
+    static CellPlan<float32> maxAxisBackPlan;
+    static CellPlan<float32> meanOfPlan;
     static UnaryPlan<float32> negPlan;
     static UnaryPlan<float32> scalePlan;
     static UnaryPlan<float32> recipPlan;
@@ -223,6 +232,48 @@ public final class Patterns {
                                      KernelBuffer<float32> mean, KernelBuffer<float32> invstd, int64 rows, int64 cols) {
         if (Patterns.layerNormBackPlan == null) { Patterns.layerNormBackPlan #= Patterns.layerNormBack(); Patterns.made = Patterns.made + 1L; }
         Patterns.layerNormBackPlan.run(s, dx, rows, cols, 0.0f, g, x, w, mean, invstd);
+    }
+
+    /** The VJP of layer normalisation for its scale, from the saved row statistics: a chain down the rows. */
+    public static #CellPlan<float32> layerNormScaleBack() { return heap CellChainPlan<LayerScaleSum, Unmapped, SumRows, Axis, Stable, float32>(); }
+
+    /** `dw[j]` = the sum over `rows` rows of g (x - mean) invstd in column `j`; queued on `s`. */
+    public static void layerNormScaleBack(KernelStream s, KernelBuffer<float32> dw, KernelBuffer<float32> g, KernelBuffer<float32> x, KernelBuffer<float32> mean, KernelBuffer<float32> invstd, int64 rows, int64 cols) {
+        if (Patterns.layerNormScaleBackPlan == null) { Patterns.layerNormScaleBackPlan #= Patterns.layerNormScaleBack(); Patterns.made = Patterns.made + 1L; }
+        ViewArgs along = stack ViewArgs(ViewArgs.AXIS, null, (uint32) cols, (uint32) rows);
+        Patterns.layerNormScaleBackPlan.bind(along);
+        Patterns.layerNormScaleBackPlan.run(s, dw, cols, rows, 0.0f, g, x, mean, invstd);
+    }
+
+    /** The VJP of layer normalisation for its shift: each column's sum. */
+    public static #CellPlan<float32> layerNormShiftBack() { return heap CellChainPlan<RowMean, Unmapped, SumRows, Axis, Stable, float32>(); }
+
+    /** `db[j]` = the sum over `rows` rows of g in column `j`; queued on `s`. */
+    public static void layerNormShiftBack(KernelStream s, KernelBuffer<float32> db, KernelBuffer<float32> g, int64 rows, int64 cols) {
+        if (Patterns.layerNormShiftBackPlan == null) { Patterns.layerNormShiftBackPlan #= Patterns.layerNormShiftBack(); Patterns.made = Patterns.made + 1L; }
+        ViewArgs along = stack ViewArgs(ViewArgs.AXIS, null, (uint32) cols, (uint32) rows);
+        Patterns.layerNormShiftBackPlan.bind(along);
+        Patterns.layerNormShiftBackPlan.run(s, db, cols, rows, 0.0f, g);
+    }
+
+    /** The VJP of the largest along an axis. */
+    public static #CellPlan<float32> maxAxisBack() { return heap CellChainPlan<FirstPeakAt, AtFirstPeak, NoRowOutputs, Axis, Stable, float32>(); }
+
+    /** `out` (outer x axisLen x inner) = `g[o * inner + j]` at the first element of each run of `x` that equals its largest, `mx`, and 0 elsewhere; queued on `s`. */
+    public static void maxAxisBack(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, KernelBuffer<float32> mx, KernelBuffer<float32> g, int64 outer, int64 axisLen, int64 inner) {
+        if (Patterns.maxAxisBackPlan == null) { Patterns.maxAxisBackPlan #= Patterns.maxAxisBack(); Patterns.made = Patterns.made + 1L; }
+        ViewArgs along = stack ViewArgs(ViewArgs.AXIS, null, (uint32) inner, (uint32) axisLen);
+        Patterns.maxAxisBackPlan.bind(along);
+        Patterns.maxAxisBackPlan.run(s, out, outer * inner, axisLen, 0.0f, x, mx, g);
+    }
+
+    /** The mean of one row of values. */
+    public static #CellPlan<float32> meanOf() { return heap CellChainPlan<RowMean, Unmapped, MeanRows, Rows, Stable, float32>(); }
+
+    /** `out[0]` = the mean of the `n` values of `x`; queued on `s`. */
+    public static void meanOf(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 n) {
+        if (Patterns.meanOfPlan == null) { Patterns.meanOfPlan #= Patterns.meanOf(); Patterns.made = Patterns.made + 1L; }
+        Patterns.meanOfPlan.run(s, out, 1L, n, 0.0f, x);
     }
 
     /** Layer normalisation that also writes each row's mean and 1 / std. */

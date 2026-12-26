@@ -1052,6 +1052,41 @@ public class GradBackGpuTest {
         GradBackGpuTest.sameGrad("softmax back", h.gradOf(b), t.gradOf(a));
     }
 
+    static int64 handLayerGrads() {
+        return Device.kernelLaunchCount("layernormParamGrads_float32") + Device.kernelLaunchCount("layernormParamPart_float32")
+            + Device.kernelLaunchCount("layernormParamJoin_float32");
+    }
+
+    /** kernel-patterns 6.13: the scale's and the shift's gradients are one plan run each, short columns and long. */
+    @Test
+    public void layerNormParameterGradientsRunThroughThePatternPlans() {
+        int64[] of = [6L, 300L];
+        int32 i = 0;
+        while (i < 2) {
+            int64[] xs = [of[i], 40L];
+            int64[] rs = [of[i]];
+            Tensor<float32> g #= GradBackGpuTest.fill(xs, 3L, false);
+            Tensor<float32> x #= GradBackGpuTest.fill(xs, 29L, false);
+            Tensor<float32> mean #= GradBackGpuTest.fill(rs, 31L, false);
+            Tensor<float32> invstd #= GradBackGpuTest.fill(rs, 37L, true);
+            Tensor<float32> gd #= GradBackGpuTest.onDevice(g);
+            Tensor<float32> xd #= GradBackGpuTest.onDevice(x);
+            Tensor<float32> md #= GradBackGpuTest.onDevice(mean);
+            Tensor<float32> vd #= GradBackGpuTest.onDevice(invstd);
+            int64 hand = GradBackGpuTest.handLayerGrads();
+            int64 before = DevicePlans.runs();
+            Tensor<float32> dwD #= Ops.layerNormBackScale<float32>(gd, xd, md, vd);
+            Tensor<float32> dbD #= Ops.layerNormBackShift<float32>(gd);
+            Assert.equals(before + 2L, DevicePlans.runs());
+            Assert.equals(hand, GradBackGpuTest.handLayerGrads());
+            Tensor<float32> dw #= Ops.layerNormBackScale<float32>(g, x, mean, invstd);
+            Tensor<float32> db #= Ops.layerNormBackShift<float32>(g);
+            GradBackGpuTest.sameGrad("layer norm scale gradient", dw, dwD);
+            GradBackGpuTest.sameGrad("layer norm shift gradient", db, dbD);
+            i = i + 1;
+        }
+    }
+
     @Test
     public void lossGradientsRunThroughThePatternPlans() {
         int64[] xs = [6L, 40L];

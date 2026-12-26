@@ -20,8 +20,6 @@ import dev.cajeta.ml.kernels.nn.BatchNorm;
 import dev.cajeta.ml.kernels.nn.Conv;
 import dev.cajeta.ml.kernels.nn.Dropout;
 import dev.cajeta.ml.kernels.nn.Embed;
-import dev.cajeta.ml.kernels.nn.Loss;
-import dev.cajeta.ml.kernels.nn.Norm;
 import dev.cajeta.ml.kernels.nn.Pool;
 import dev.cajeta.ml.kernels.pattern.ConvPlan;
 import dev.cajeta.ml.kernels.pattern.PoolPlan;
@@ -865,19 +863,6 @@ public final class Ops {
         return #dbeta;
     }
 
-    /** Both layernorm parameter VJPs on the device from x and the saved row statistics; `wantScale` picks dgamma over dbeta. */
-    static #Tensor<E> layerParamGradsGpu<E extends Floating>(Tensor<E> g, Tensor<E> x, Tensor<E> mean, Tensor<E> invstd, boolean wantScale) {
-        int64 d = g.shapeAt(g.ndim() - 1);
-        int64[] ds = [d];
-        Tensor<E> dw #= Ewise.deviceOf<E>(ds);
-        Tensor<E> db #= Ewise.deviceOf<E>(ds);
-        Norm.layerParamGrads<E>(dw.deviceView("layerNorm.backward"), db.deviceView("layerNorm.backward"),
-            g.deviceView("layerNorm.backward"), x.deviceView("layerNorm.backward"), mean.deviceView("layerNorm.backward"),
-            invstd.deviceView("layerNorm.backward"), g.size() / d, d);
-        if (wantScale) { return #dw; }
-        return #db;
-    }
-
     /** C-order strides of `shape`. */
     static #int64[] contig(int64[] shape) {
         int32 nd = (int32) shape.count();
@@ -1479,7 +1464,11 @@ public final class Ops {
         Ops.requireSame<E>("layerNorm.backward", g, x);
         if (g.isOnGpu()) {
             Ops.requireF32<E>("layerNorm.backward");
-            Tensor<E> dw #= Ops.layerParamGradsGpu<E>(g, x, mean, invstd, true);
+            int64 d = g.shapeAt(g.ndim() - 1);
+            int64[] ds = [d];
+            Tensor<E> dw #= Ewise.deviceOf<E>(ds);
+            DevicePlans.layerScaleBack(dw.deviceView("layerNorm.backward"), g.deviceView("layerNorm.backward"), x.deviceView("layerNorm.backward"),
+                mean.deviceView("layerNorm.backward"), invstd.deviceView("layerNorm.backward"), g.size() / d, d);
             return #dw;
         }
         return StructKernels.layerNormBackScale<E>(g, x, mean, invstd);
@@ -1488,7 +1477,10 @@ public final class Ops {
     public static #Tensor<E> layerNormBackShift<E extends Floating>(Tensor<E> g) {
         if (g.isOnGpu()) {
             Ops.requireF32<E>("layerNorm.backward");
-            Tensor<E> db #= Ops.layerParamGradsGpu<E>(g, g, g, g, false);
+            int64 d = g.shapeAt(g.ndim() - 1);
+            int64[] ds = [d];
+            Tensor<E> db #= Ewise.deviceOf<E>(ds);
+            DevicePlans.layerShiftBack(db.deviceView("layerNorm.backward"), g.deviceView("layerNorm.backward"), g.size() / d, d);
             return #db;
         }
         return StructKernels.layerNormBackShift<E>(g);
@@ -1556,7 +1548,7 @@ public final class Ops {
             DevicePlans.crossEntropyRows(lse.deviceView("crossEntropy"), rowLoss.deviceView("crossEntropy"), logits.deviceView("crossEntropy"), targets.deviceView("crossEntropy"), rows, cls);
             // No sync: the row-loss temporary goes back to the device block cache, and its next
             // use is ordered after this launch on the same stream (spela-kernels 2.1.1).
-            Loss.meanOf<E>(out.deviceView("crossEntropy"), rowLoss.deviceView("crossEntropy"), rows);
+            DevicePlans.meanOf(out.deviceView("crossEntropy"), rowLoss.deviceView("crossEntropy"), rows);
             return #out;
         }
         return StructKernels.crossEntropy<E>(logits, targets, lse);

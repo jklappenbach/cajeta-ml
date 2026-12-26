@@ -1,0 +1,71 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+
+/** A chain over cells through {@link Axis}: a run whole, or few long runs as slices joined in order through a buffer kept between runs. */
+public final class CellAxisForms<S, F, R, E> implements CellForms<E> {
+    CellAxisKernels<S, F, R, E> forms;
+    boolean cpu;
+    uint32 inner;
+    uint32 axisLen;
+    KernelBuffer<float32> part;
+    uint64 partCap;
+
+    public CellAxisForms() {
+        this.forms #= heap CellAxisKernels<S, F, R, E>();
+        String ck #= this.forms.cpuKernel();
+        this.cpu = Raw.serves(ck);
+        if (!this.cpu) {
+            String gk #= this.forms.gpuKernel();
+            RawPlan check #= Raw.prepare(gk);
+        }
+        this.inner = 0;
+        this.axisLen = 0;
+        this.partCap = (uint64) 64L;
+        this.part #= heap KernelBuffer<float32>(this.partCap);
+    }
+
+    /** The `Axis.of(inner, axisLen)` the runs that follow lie along. */
+    public void bind(ViewArgs args) {
+        args.expect(ViewArgs.AXIS);
+        this.inner = args.first();
+        this.axisLen = args.second();
+    }
+
+    public #String kernelFor(int64 cols) {
+        if (this.cpu) { return this.forms.cpuKernel(); }
+        return this.forms.gpuKernel();
+    }
+
+    /** Slices for `runs` runs of `cols` elements: 1 when the runs fill a device, else about 32k lanes with slices of at least 64 elements, up to 256. */
+    public static uint32 splits(int64 runs, int64 cols) {
+        if (runs >= 16384L) { return 1; }
+        int64 want = (32768L + runs - 1L) / runs;
+        int64 most = cols / 64L;
+        if (want > most) { want = most; }
+        if (want > 256L) { want = 256L; }
+        if (want < 1L) { want = 1L; }
+        return (uint32) want;
+    }
+
+    public void runOn(^KernelStream s, ^KernelBuffer<E> out, ^KernelBuffer<E> x0, ^KernelBuffer<E> x1, ^KernelBuffer<E> x2,
+                      ^KernelBuffer<E> c0, ^KernelBuffer<E> c1, ^KernelBuffer<E> v0, ^KernelBuffer<E> v1, ^KernelBuffer<E> o0, ^KernelBuffer<E> o1, int64 rows, int64 cols, float32 c) {
+        if (this.inner == 0) { throw heap XpuLaunchException("CellChain over Axis: bind Axis.of(inner, axisLen) before a run"); }
+        if (cols != (int64) this.axisLen) { throw heap XpuLaunchException("CellChain over Axis: the run asks for " + cols + " elements a row and the axis bound holds " + this.axisLen); }
+        uint32 k = CellAxisForms.splits(rows, cols);
+        if (k <= 1) {
+            this.forms.runWhole(s, this.cpu, out, this.part, x0, x1, x2, c0, c1, v0, v1, o0, o1, (uint32) rows, this.inner, this.axisLen, c);
+            return;
+        }
+        uint64 need = (uint64) (rows * (int64) k * (int64) S.partials());
+        if (need > this.partCap) {
+            s.sync();
+            this.part #= heap KernelBuffer<float32>(need);
+            this.partCap = need;
+        }
+        this.forms.runSliced(s, this.cpu, out, this.part, x0, x1, x2, c0, c1, v0, v1, o0, o1, (uint32) rows, this.inner, this.axisLen, k, c);
+    }
+}
