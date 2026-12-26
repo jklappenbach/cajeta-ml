@@ -15,6 +15,7 @@ import dev.cajeta.ml.kernels.pattern.CellChain;
 import dev.cajeta.ml.kernels.pattern.CellPlan;
 import dev.cajeta.ml.kernels.pattern.Patterns;
 import dev.cajeta.ml.kernels.pattern.Strided;
+import dev.cajeta.ml.kernels.pattern.piece.Unmapped;
 import dev.cajeta.ml.kernels.testing.ValueCheck;
 
 /** kernel-patterns spec 6.11, 6.13: a chain over cells whose row is a run along an axis, and the mean of rows. */
@@ -202,6 +203,123 @@ public class PatternCellAxisTest {
         PatternCellAxisTest.full(p, 5L, 130L, 3L);
         PatternCellAxisTest.full(p, 1L, 700L, 1L);
         PatternCellAxisTest.full(p, 2L, 257L, 48L);
+        ValueCheck.credit(m);
+    }
+
+    /** Two partials a run over whole numbers, whose sums are exact, against the host's. */
+    static void pair(CellPlan<float32> p, int64 outer, int64 axisLen, int64 inner) {
+        int64 n = outer * axisLen * inner;
+        int64 runs = outer * inner;
+        float32[] hx = heap float32[n];
+        float32[] hy = heap float32[n];
+        float32[] got = heap float32[runs * 2L];
+        KernelBuffer<float32> x #= PatternCellMapTest.whole(n, 3L, hx);
+        KernelBuffer<float32> y #= PatternCellMapTest.whole(n, 5L, hy);
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) (runs * 2L));
+        KernelStream s #= KernelStream.current();
+        p.bind(Axis.of((uint32) inner, (uint32) axisLen));
+        p.run(s, out, runs, axisLen, 0.0f, x, y);
+        s.sync();
+        out.download(got);
+        int64 bad = 0L;
+        int64 r = 0L;
+        while (r < runs) {
+            int64 o = r / inner;
+            int64 at = o * axisLen * inner + (r - o * inner);
+            float32 a = 0.0f;
+            float32 b = 0.0f;
+            int64 k = 0L;
+            while (k < axisLen) {
+                a = a + (hx[at] + hy[at]);
+                b = b + (hx[at] - hy[at]);
+                at = at + inner;
+                k = k + 1L;
+            }
+            bad = PatternCellAxisTest.differ("pair x+y, run " + r, got[r * 2L], a, bad);
+            bad = PatternCellAxisTest.differ("pair x-y, run " + r, got[r * 2L + 1L], b, bad);
+            r = r + 1L;
+        }
+        Assert.equals(0L, bad);
+    }
+
+    /** Spec 6.8, 6.11: two partials a run over runs that lie 64 side by side, over fewer, over a last few, and over slices. */
+    @Test
+    public void twoPartialsAlongAnAxisGiveTheHostsBits() {
+        int64[] m #= ValueCheck.mark();
+        CellChain<AcrossPair, Unmapped, PairRows, Axis> op = heap CellChain<AcrossPair, Unmapped, PairRows, Axis>();
+        CellPlan<float32> p #= op.prepare();
+        PatternCellAxisTest.pair(p, 2L, 100L, 80L);
+        PatternCellAxisTest.pair(p, 1L, 37L, 256L);
+        PatternCellAxisTest.pair(p, 3L, 9L, 20L);
+        PatternCellAxisTest.pair(p, 70L, 50L, 1L);
+        PatternCellAxisTest.pair(p, 1L, 300L, 90L);
+        ValueCheck.credit(m);
+    }
+
+    /** `sumAxis` and `meanAxis` against the host's sums in order: to the bit when `exact`, else within a run's rounding. A mean has a device's division, which Vulkan rounds within 2.5 units. */
+    static void axisSums(int64 outer, int64 axisLen, int64 inner, boolean exact) {
+        int64 n = outer * axisLen * inner;
+        int64 runs = outer * inner;
+        KernelBuffer<float32> x #= PatternCellChainTest.filled(n, 17L, 0.0f);
+        KernelBuffer<float32> sum = heap KernelBuffer<float32>((uint64) runs);
+        KernelBuffer<float32> mean = heap KernelBuffer<float32>((uint64) runs);
+        KernelStream s #= KernelStream.current();
+        Patterns.sumAxis(s, sum, x, outer, axisLen, inner);
+        Patterns.meanAxis(s, mean, x, outer, axisLen, inner);
+        s.sync();
+        float32[] hx = heap float32[n];
+        float32[] hs = heap float32[runs];
+        float32[] hm = heap float32[runs];
+        x.download(hx);
+        sum.download(hs);
+        mean.download(hm);
+        String what = outer + "x" + axisLen + "x" + inner;
+        int64 bad = 0L;
+        int64 r = 0L;
+        while (r < runs) {
+            int64 o = r / inner;
+            int64 at = o * axisLen * inner + (r - o * inner);
+            float32 a = 0.0f;
+            float32 size = 0.0f;
+            int64 k = 0L;
+            while (k < axisLen) {
+                float32 v = hx[at];
+                a = a + v;
+                if (v < 0.0f) { size = size - v; } else { size = size + v; }
+                at = at + inner;
+                k = k + 1L;
+            }
+            float32 m = a / (float32) axisLen;
+            if (exact) {
+                bad = PatternCellAxisTest.differ("sum " + what + " run " + r, hs[r], a, bad);
+                float32 off = hm[r] - m;
+                float32 room = (m < 0.0f ? 0.0f - m : m) * 0.0000005f;
+                if (off > room || off < 0.0f - room) { bad = PatternCellAxisTest.differ("mean " + what + " run " + r, hm[r], m, bad); }
+            } else {
+                float32 tol = size * 0.000001f + 0.000001f;
+                float32 ds = hs[r] - a;
+                float32 dm = (hm[r] - m) * (float32) axisLen;
+                if (ds > tol || ds < 0.0f - tol || dm > tol || dm < 0.0f - tol) {
+                    if (bad == 0L) { System.stdout.println("sum " + what + " run " + r + ": got " + hs[r] + ", mean " + hm[r] + "; want " + a + ", " + m); }
+                    bad = bad + 1L;
+                }
+            }
+            r = r + 1L;
+        }
+        Assert.equals(0L, bad);
+    }
+
+    /** Runs that lie side by side, or are short, are summed whole and in order; long runs a few elements apart take the `Reduce` shape. */
+    @Test
+    public void axisSumsAndMeansKeepTheirOrderWhereRunsAreWhole() {
+        int64[] m #= ValueCheck.mark();
+        PatternCellAxisTest.axisSums(3L, 50L, 20L, true);
+        PatternCellAxisTest.axisSums(2L, 100L, 64L, true);
+        PatternCellAxisTest.axisSums(40L, 32L, 3L, true);
+        PatternCellAxisTest.axisSums(1L, 200L, 16400L, true);
+        PatternCellAxisTest.axisSums(1L, 1000L, 33L, false);
+        PatternCellAxisTest.axisSums(9L, 300L, 4L, false);
+        PatternCellAxisTest.axisSums(7L, 90L, 1L, false);
         ValueCheck.credit(m);
     }
 

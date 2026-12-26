@@ -220,145 +220,227 @@ public final class CellAxisKernels<S, F, R, E> {
         }
     }
 
-    /** The cpu form of `lanes` and `slices`: a work item owns one slice of 16 neighbouring runs, a vector a partial, and finishes them when there is one slice. */
+    /** Partial `q` of `a` joined with `b`. */
+    @Device
+    static float32 joined(int32 q, Vector<float32,4> a, Vector<float32,4> b) {
+        Vector<float32,4> j = S.combine(a, b);
+        if (q == 1) { return j.y; }
+        if (q == 2) { return j.z; }
+        if (q == 3) { return j.w; }
+        return j.x;
+    }
+
+    /** Partial `q` of 16 neighbouring runs from `run` after element `k` of each, the first at `at`. */
+    @Device
+    static Vector<float32,16> stepped(int32 q, Vector<float32,16> px, Vector<float32,16> py, Vector<float32,16> pz, Vector<float32,16> pw, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, int64 run, int64 at, uint32 k) {
+        return heap Vector<float32,16>(
+            CellAxisKernels.joined(q, Cells.of(px[0], py[0], pz[0], pw[0]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 0L, at + 0L, k)),
+            CellAxisKernels.joined(q, Cells.of(px[1], py[1], pz[1], pw[1]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 1L, at + 1L, k)),
+            CellAxisKernels.joined(q, Cells.of(px[2], py[2], pz[2], pw[2]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 2L, at + 2L, k)),
+            CellAxisKernels.joined(q, Cells.of(px[3], py[3], pz[3], pw[3]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 3L, at + 3L, k)),
+            CellAxisKernels.joined(q, Cells.of(px[4], py[4], pz[4], pw[4]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 4L, at + 4L, k)),
+            CellAxisKernels.joined(q, Cells.of(px[5], py[5], pz[5], pw[5]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 5L, at + 5L, k)),
+            CellAxisKernels.joined(q, Cells.of(px[6], py[6], pz[6], pw[6]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 6L, at + 6L, k)),
+            CellAxisKernels.joined(q, Cells.of(px[7], py[7], pz[7], pw[7]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 7L, at + 7L, k)),
+            CellAxisKernels.joined(q, Cells.of(px[8], py[8], pz[8], pw[8]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 8L, at + 8L, k)),
+            CellAxisKernels.joined(q, Cells.of(px[9], py[9], pz[9], pw[9]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 9L, at + 9L, k)),
+            CellAxisKernels.joined(q, Cells.of(px[10], py[10], pz[10], pw[10]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 10L, at + 10L, k)),
+            CellAxisKernels.joined(q, Cells.of(px[11], py[11], pz[11], pw[11]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 11L, at + 11L, k)),
+            CellAxisKernels.joined(q, Cells.of(px[12], py[12], pz[12], pw[12]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 12L, at + 12L, k)),
+            CellAxisKernels.joined(q, Cells.of(px[13], py[13], pz[13], pw[13]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 13L, at + 13L, k)),
+            CellAxisKernels.joined(q, Cells.of(px[14], py[14], pz[14], pw[14]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 14L, at + 14L, k)),
+            CellAxisKernels.joined(q, Cells.of(px[15], py[15], pz[15], pw[15]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 15L, at + 15L, k)));
+    }
+
+    @Device
+    static Vector<float32,16> all(float32 v) { return heap Vector<float32,16>(v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v); }
+
+    /** Writes what the chain gives for 16 neighbouring runs from `run`, or their partials of `slice` when there are several slices. */
+    @Device
+    static void settled(KernelBuffer<E> out, KernelBuffer<float32> part, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> o0, KernelBuffer<E> o1,
+                        int64 run, int64 base, uint32 runs, uint32 inner, uint32 axisLen, uint32 splits, uint32 slice, float32 c, Vector<float32,16> px, Vector<float32,16> py, Vector<float32,16> pz, Vector<float32,16> pw) {
+        uint32 seg = (uint32) run;
+        int64 step = (int64) inner;
+        if (splits == 1) {
+            CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 0L, base + 0L, inner, axisLen, Cells.of(px[0], py[0], pz[0], pw[0]), c);
+            CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 1L, base + 1L, inner, axisLen, Cells.of(px[1], py[1], pz[1], pw[1]), c);
+            CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 2L, base + 2L, inner, axisLen, Cells.of(px[2], py[2], pz[2], pw[2]), c);
+            CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 3L, base + 3L, inner, axisLen, Cells.of(px[3], py[3], pz[3], pw[3]), c);
+            CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 4L, base + 4L, inner, axisLen, Cells.of(px[4], py[4], pz[4], pw[4]), c);
+            CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 5L, base + 5L, inner, axisLen, Cells.of(px[5], py[5], pz[5], pw[5]), c);
+            CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 6L, base + 6L, inner, axisLen, Cells.of(px[6], py[6], pz[6], pw[6]), c);
+            CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 7L, base + 7L, inner, axisLen, Cells.of(px[7], py[7], pz[7], pw[7]), c);
+            CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 8L, base + 8L, inner, axisLen, Cells.of(px[8], py[8], pz[8], pw[8]), c);
+            CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 9L, base + 9L, inner, axisLen, Cells.of(px[9], py[9], pz[9], pw[9]), c);
+            CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 10L, base + 10L, inner, axisLen, Cells.of(px[10], py[10], pz[10], pw[10]), c);
+            CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 11L, base + 11L, inner, axisLen, Cells.of(px[11], py[11], pz[11], pw[11]), c);
+            CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 12L, base + 12L, inner, axisLen, Cells.of(px[12], py[12], pz[12], pw[12]), c);
+            CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 13L, base + 13L, inner, axisLen, Cells.of(px[13], py[13], pz[13], pw[13]), c);
+            CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 14L, base + 14L, inner, axisLen, Cells.of(px[14], py[14], pz[14], pw[14]), c);
+            CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 15L, base + 15L, inner, axisLen, Cells.of(px[15], py[15], pz[15], pw[15]), c);
+            if (R.elements() > 0) {
+                Vector<float32,4> f0 = F.scale(Cells.of(px[0], py[0], pz[0], pw[0]), axisLen, c);
+                Vector<float32,4> f1 = F.scale(Cells.of(px[1], py[1], pz[1], pw[1]), axisLen, c);
+                Vector<float32,4> f2 = F.scale(Cells.of(px[2], py[2], pz[2], pw[2]), axisLen, c);
+                Vector<float32,4> f3 = F.scale(Cells.of(px[3], py[3], pz[3], pw[3]), axisLen, c);
+                Vector<float32,4> f4 = F.scale(Cells.of(px[4], py[4], pz[4], pw[4]), axisLen, c);
+                Vector<float32,4> f5 = F.scale(Cells.of(px[5], py[5], pz[5], pw[5]), axisLen, c);
+                Vector<float32,4> f6 = F.scale(Cells.of(px[6], py[6], pz[6], pw[6]), axisLen, c);
+                Vector<float32,4> f7 = F.scale(Cells.of(px[7], py[7], pz[7], pw[7]), axisLen, c);
+                Vector<float32,4> f8 = F.scale(Cells.of(px[8], py[8], pz[8], pw[8]), axisLen, c);
+                Vector<float32,4> f9 = F.scale(Cells.of(px[9], py[9], pz[9], pw[9]), axisLen, c);
+                Vector<float32,4> f10 = F.scale(Cells.of(px[10], py[10], pz[10], pw[10]), axisLen, c);
+                Vector<float32,4> f11 = F.scale(Cells.of(px[11], py[11], pz[11], pw[11]), axisLen, c);
+                Vector<float32,4> f12 = F.scale(Cells.of(px[12], py[12], pz[12], pw[12]), axisLen, c);
+                Vector<float32,4> f13 = F.scale(Cells.of(px[13], py[13], pz[13], pw[13]), axisLen, c);
+                Vector<float32,4> f14 = F.scale(Cells.of(px[14], py[14], pz[14], pw[14]), axisLen, c);
+                Vector<float32,4> f15 = F.scale(Cells.of(px[15], py[15], pz[15], pw[15]), axisLen, c);
+                uint32 i = 0;
+                int64 to = base;
+                while (i < axisLen) {
+                    out[to + 0L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 0L, to + 0L, i, f0);
+                    out[to + 1L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 1L, to + 1L, i, f1);
+                    out[to + 2L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 2L, to + 2L, i, f2);
+                    out[to + 3L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 3L, to + 3L, i, f3);
+                    out[to + 4L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 4L, to + 4L, i, f4);
+                    out[to + 5L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 5L, to + 5L, i, f5);
+                    out[to + 6L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 6L, to + 6L, i, f6);
+                    out[to + 7L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 7L, to + 7L, i, f7);
+                    out[to + 8L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 8L, to + 8L, i, f8);
+                    out[to + 9L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 9L, to + 9L, i, f9);
+                    out[to + 10L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 10L, to + 10L, i, f10);
+                    out[to + 11L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 11L, to + 11L, i, f11);
+                    out[to + 12L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 12L, to + 12L, i, f12);
+                    out[to + 13L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 13L, to + 13L, i, f13);
+                    out[to + 14L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 14L, to + 14L, i, f14);
+                    out[to + 15L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 15L, to + 15L, i, f15);
+                    to = to + step;
+                    i = i + 1;
+                }
+            }
+        } else {
+            uint32 plane = slice * runs + seg;
+            part.vstore((int64) plane, px);
+            if (S.partials() > 1) {
+                plane = (1 * splits + slice) * runs + seg;
+                part.vstore((int64) plane, py);
+            }
+            if (S.partials() > 2) {
+                plane = (2 * splits + slice) * runs + seg;
+                part.vstore((int64) plane, pz);
+            }
+            if (S.partials() > 3) {
+                plane = (3 * splits + slice) * runs + seg;
+                part.vstore((int64) plane, pw);
+            }
+        }
+    }
+
+    /** Slice `slice`, elements `first` to `end`, of up to 16 runs from `seg`: a vector a partial when they lie side by side, else one run at a time. */
+    @Device
+    static void band(KernelBuffer<E> out, KernelBuffer<float32> part, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> o0, KernelBuffer<E> o1,
+                     uint32 seg, uint32 runs, uint32 inner, uint32 axisLen, uint32 splits, uint32 slice, uint32 first, uint32 end, float32 c) {
+        if (seg + 16 <= runs && seg % inner + 16 <= inner) {
+            int64 run = (int64) seg;
+            int64 base = (int64) CellAxisKernels.begins(seg, inner, axisLen);
+            Vector<float32,4> id = S.identity();
+            Vector<float32,16> px = CellAxisKernels.all(id.x);
+            Vector<float32,16> py = CellAxisKernels.all(id.y);
+            Vector<float32,16> pz = CellAxisKernels.all(id.z);
+            Vector<float32,16> pw = CellAxisKernels.all(id.w);
+            uint32 k = first;
+            int64 at = base + (int64) (first * inner);
+            while (k < end) {
+                Vector<float32,16> nx = CellAxisKernels.stepped(0, px, py, pz, pw, x0, x1, x2, c0, c1, v0, v1, run, at, k);
+                Vector<float32,16> ny = py;
+                Vector<float32,16> nz = pz;
+                Vector<float32,16> nw = pw;
+                if (S.partials() > 1) { ny = CellAxisKernels.stepped(1, px, py, pz, pw, x0, x1, x2, c0, c1, v0, v1, run, at, k); }
+                if (S.partials() > 2) { nz = CellAxisKernels.stepped(2, px, py, pz, pw, x0, x1, x2, c0, c1, v0, v1, run, at, k); }
+                if (S.partials() > 3) { nw = CellAxisKernels.stepped(3, px, py, pz, pw, x0, x1, x2, c0, c1, v0, v1, run, at, k); }
+                px = nx;
+                py = ny;
+                pz = nz;
+                pw = nw;
+                at = at + (int64) inner;
+                k = k + 1;
+            }
+            CellAxisKernels.settled(out, part, x0, x1, x2, c0, c1, v0, v1, o0, o1, run, base, runs, inner, axisLen, splits, slice, c, px, py, pz, pw);
+        } else {
+            uint32 t = seg;
+            uint32 last = seg + 16;
+            if (last > runs) { last = runs; }
+            while (t < last) {
+                uint32 start = CellAxisKernels.begins(t, inner, axisLen);
+                Vector<float32,4> res = CellAxisKernels.reduced(x0, x1, x2, c0, c1, v0, v1, t, start, inner, first, end);
+                if (splits == 1) {
+                    CellAxisKernels.finish(out, x0, x1, x2, c0, c1, v0, v1, o0, o1, t, start, inner, axisLen, res, c);
+                } else {
+                    part[slice * runs + t] = res.x;
+                    if (S.partials() > 1) { part[(splits + slice) * runs + t] = res.y; }
+                    if (S.partials() > 2) { part[(2 * splits + slice) * runs + t] = res.z; }
+                    if (S.partials() > 3) { part[(3 * splits + slice) * runs + t] = res.w; }
+                }
+                t = t + 1;
+            }
+        }
+    }
+
+    /** The cpu form of `lanes` and `slices`: a work item owns one slice of 64 neighbouring runs and finishes them when there is one slice. Where they lie side by side it takes four vectors of runs at once, so their sums overlap. */
     @Kernel(targets = {"cpu"})
     public static void bands(KernelBuffer<E> out, KernelBuffer<float32> part, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> o0, KernelBuffer<E> o1,
                              uint32 runs, uint32 inner, uint32 axisLen, uint32 splits, float32 c) {
         uint32 g = KernelThread.globalIdX();
-        uint32 groups = (runs + 15) / 16;
+        uint32 groups = (runs + 63) / 64;
         if (g < groups * splits) {
             uint32 slice = g / groups;
-            uint32 seg = (g - slice * groups) * 16;
+            uint32 seg = (g - slice * groups) * 64;
             uint32 per = (axisLen + splits - 1) / splits;
             uint32 first = slice * per;
             uint32 end = first + per;
             if (first > axisLen) { first = axisLen; }
             if (end > axisLen) { end = axisLen; }
-            uint32 near = seg % inner;
-            if (seg + 16 <= runs && near + 16 <= inner) {
+            if (S.partials() < 3 && seg + 64 <= runs && seg % inner + 64 <= inner) {
                 int64 run = (int64) seg;
                 int64 base = (int64) CellAxisKernels.begins(seg, inner, axisLen);
-                int64 step = (int64) inner;
                 Vector<float32,4> id = S.identity();
-                Vector<float32,16> px = heap Vector<float32,16>(id.x, id.x, id.x, id.x, id.x, id.x, id.x, id.x, id.x, id.x, id.x, id.x, id.x, id.x, id.x, id.x);
-                Vector<float32,16> py = heap Vector<float32,16>(id.y, id.y, id.y, id.y, id.y, id.y, id.y, id.y, id.y, id.y, id.y, id.y, id.y, id.y, id.y, id.y);
-                Vector<float32,16> pz = heap Vector<float32,16>(id.z, id.z, id.z, id.z, id.z, id.z, id.z, id.z, id.z, id.z, id.z, id.z, id.z, id.z, id.z, id.z);
-                Vector<float32,16> pw = heap Vector<float32,16>(id.w, id.w, id.w, id.w, id.w, id.w, id.w, id.w, id.w, id.w, id.w, id.w, id.w, id.w, id.w, id.w);
+                Vector<float32,16> pz = CellAxisKernels.all(id.z);
+                Vector<float32,16> pw = CellAxisKernels.all(id.w);
+                Vector<float32,16> px0 = CellAxisKernels.all(id.x);
+                Vector<float32,16> py0 = CellAxisKernels.all(id.y);
+                Vector<float32,16> px1 = CellAxisKernels.all(id.x);
+                Vector<float32,16> py1 = CellAxisKernels.all(id.y);
+                Vector<float32,16> px2 = CellAxisKernels.all(id.x);
+                Vector<float32,16> py2 = CellAxisKernels.all(id.y);
+                Vector<float32,16> px3 = CellAxisKernels.all(id.x);
+                Vector<float32,16> py3 = CellAxisKernels.all(id.y);
                 uint32 k = first;
                 int64 at = base + (int64) (first * inner);
                 while (k < end) {
-                    Vector<float32,4> j0 = S.combine(Cells.of(px[0], py[0], pz[0], pw[0]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 0L, at + 0L, k));
-                    Vector<float32,4> j1 = S.combine(Cells.of(px[1], py[1], pz[1], pw[1]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 1L, at + 1L, k));
-                    Vector<float32,4> j2 = S.combine(Cells.of(px[2], py[2], pz[2], pw[2]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 2L, at + 2L, k));
-                    Vector<float32,4> j3 = S.combine(Cells.of(px[3], py[3], pz[3], pw[3]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 3L, at + 3L, k));
-                    Vector<float32,4> j4 = S.combine(Cells.of(px[4], py[4], pz[4], pw[4]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 4L, at + 4L, k));
-                    Vector<float32,4> j5 = S.combine(Cells.of(px[5], py[5], pz[5], pw[5]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 5L, at + 5L, k));
-                    Vector<float32,4> j6 = S.combine(Cells.of(px[6], py[6], pz[6], pw[6]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 6L, at + 6L, k));
-                    Vector<float32,4> j7 = S.combine(Cells.of(px[7], py[7], pz[7], pw[7]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 7L, at + 7L, k));
-                    Vector<float32,4> j8 = S.combine(Cells.of(px[8], py[8], pz[8], pw[8]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 8L, at + 8L, k));
-                    Vector<float32,4> j9 = S.combine(Cells.of(px[9], py[9], pz[9], pw[9]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 9L, at + 9L, k));
-                    Vector<float32,4> j10 = S.combine(Cells.of(px[10], py[10], pz[10], pw[10]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 10L, at + 10L, k));
-                    Vector<float32,4> j11 = S.combine(Cells.of(px[11], py[11], pz[11], pw[11]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 11L, at + 11L, k));
-                    Vector<float32,4> j12 = S.combine(Cells.of(px[12], py[12], pz[12], pw[12]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 12L, at + 12L, k));
-                    Vector<float32,4> j13 = S.combine(Cells.of(px[13], py[13], pz[13], pw[13]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 13L, at + 13L, k));
-                    Vector<float32,4> j14 = S.combine(Cells.of(px[14], py[14], pz[14], pw[14]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 14L, at + 14L, k));
-                    Vector<float32,4> j15 = S.combine(Cells.of(px[15], py[15], pz[15], pw[15]), CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, run + 15L, at + 15L, k));
-                    px = heap Vector<float32,16>(j0.x, j1.x, j2.x, j3.x, j4.x, j5.x, j6.x, j7.x, j8.x, j9.x, j10.x, j11.x, j12.x, j13.x, j14.x, j15.x);
-                    py = heap Vector<float32,16>(j0.y, j1.y, j2.y, j3.y, j4.y, j5.y, j6.y, j7.y, j8.y, j9.y, j10.y, j11.y, j12.y, j13.y, j14.y, j15.y);
-                    pz = heap Vector<float32,16>(j0.z, j1.z, j2.z, j3.z, j4.z, j5.z, j6.z, j7.z, j8.z, j9.z, j10.z, j11.z, j12.z, j13.z, j14.z, j15.z);
-                    pw = heap Vector<float32,16>(j0.w, j1.w, j2.w, j3.w, j4.w, j5.w, j6.w, j7.w, j8.w, j9.w, j10.w, j11.w, j12.w, j13.w, j14.w, j15.w);
-                    at = at + step;
+                    Vector<float32,16> nx0 = CellAxisKernels.stepped(0, px0, py0, pz, pw, x0, x1, x2, c0, c1, v0, v1, run + 0L, at + 0L, k);
+                    if (S.partials() > 1) { py0 = CellAxisKernels.stepped(1, px0, py0, pz, pw, x0, x1, x2, c0, c1, v0, v1, run + 0L, at + 0L, k); }
+                    px0 = nx0;
+                    Vector<float32,16> nx1 = CellAxisKernels.stepped(0, px1, py1, pz, pw, x0, x1, x2, c0, c1, v0, v1, run + 16L, at + 16L, k);
+                    if (S.partials() > 1) { py1 = CellAxisKernels.stepped(1, px1, py1, pz, pw, x0, x1, x2, c0, c1, v0, v1, run + 16L, at + 16L, k); }
+                    px1 = nx1;
+                    Vector<float32,16> nx2 = CellAxisKernels.stepped(0, px2, py2, pz, pw, x0, x1, x2, c0, c1, v0, v1, run + 32L, at + 32L, k);
+                    if (S.partials() > 1) { py2 = CellAxisKernels.stepped(1, px2, py2, pz, pw, x0, x1, x2, c0, c1, v0, v1, run + 32L, at + 32L, k); }
+                    px2 = nx2;
+                    Vector<float32,16> nx3 = CellAxisKernels.stepped(0, px3, py3, pz, pw, x0, x1, x2, c0, c1, v0, v1, run + 48L, at + 48L, k);
+                    if (S.partials() > 1) { py3 = CellAxisKernels.stepped(1, px3, py3, pz, pw, x0, x1, x2, c0, c1, v0, v1, run + 48L, at + 48L, k); }
+                    px3 = nx3;
+                    at = at + (int64) inner;
                     k = k + 1;
                 }
-                if (splits == 1) {
-                    CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 0L, base + 0L, inner, axisLen, Cells.of(px[0], py[0], pz[0], pw[0]), c);
-                    CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 1L, base + 1L, inner, axisLen, Cells.of(px[1], py[1], pz[1], pw[1]), c);
-                    CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 2L, base + 2L, inner, axisLen, Cells.of(px[2], py[2], pz[2], pw[2]), c);
-                    CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 3L, base + 3L, inner, axisLen, Cells.of(px[3], py[3], pz[3], pw[3]), c);
-                    CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 4L, base + 4L, inner, axisLen, Cells.of(px[4], py[4], pz[4], pw[4]), c);
-                    CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 5L, base + 5L, inner, axisLen, Cells.of(px[5], py[5], pz[5], pw[5]), c);
-                    CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 6L, base + 6L, inner, axisLen, Cells.of(px[6], py[6], pz[6], pw[6]), c);
-                    CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 7L, base + 7L, inner, axisLen, Cells.of(px[7], py[7], pz[7], pw[7]), c);
-                    CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 8L, base + 8L, inner, axisLen, Cells.of(px[8], py[8], pz[8], pw[8]), c);
-                    CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 9L, base + 9L, inner, axisLen, Cells.of(px[9], py[9], pz[9], pw[9]), c);
-                    CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 10L, base + 10L, inner, axisLen, Cells.of(px[10], py[10], pz[10], pw[10]), c);
-                    CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 11L, base + 11L, inner, axisLen, Cells.of(px[11], py[11], pz[11], pw[11]), c);
-                    CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 12L, base + 12L, inner, axisLen, Cells.of(px[12], py[12], pz[12], pw[12]), c);
-                    CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 13L, base + 13L, inner, axisLen, Cells.of(px[13], py[13], pz[13], pw[13]), c);
-                    CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 14L, base + 14L, inner, axisLen, Cells.of(px[14], py[14], pz[14], pw[14]), c);
-                    CellAxisKernels.rowOut(x0, x1, x2, v0, v1, o0, o1, run + 15L, base + 15L, inner, axisLen, Cells.of(px[15], py[15], pz[15], pw[15]), c);
-                    if (R.elements() > 0) {
-                        Vector<float32,4> f0 = F.scale(Cells.of(px[0], py[0], pz[0], pw[0]), axisLen, c);
-                        Vector<float32,4> f1 = F.scale(Cells.of(px[1], py[1], pz[1], pw[1]), axisLen, c);
-                        Vector<float32,4> f2 = F.scale(Cells.of(px[2], py[2], pz[2], pw[2]), axisLen, c);
-                        Vector<float32,4> f3 = F.scale(Cells.of(px[3], py[3], pz[3], pw[3]), axisLen, c);
-                        Vector<float32,4> f4 = F.scale(Cells.of(px[4], py[4], pz[4], pw[4]), axisLen, c);
-                        Vector<float32,4> f5 = F.scale(Cells.of(px[5], py[5], pz[5], pw[5]), axisLen, c);
-                        Vector<float32,4> f6 = F.scale(Cells.of(px[6], py[6], pz[6], pw[6]), axisLen, c);
-                        Vector<float32,4> f7 = F.scale(Cells.of(px[7], py[7], pz[7], pw[7]), axisLen, c);
-                        Vector<float32,4> f8 = F.scale(Cells.of(px[8], py[8], pz[8], pw[8]), axisLen, c);
-                        Vector<float32,4> f9 = F.scale(Cells.of(px[9], py[9], pz[9], pw[9]), axisLen, c);
-                        Vector<float32,4> f10 = F.scale(Cells.of(px[10], py[10], pz[10], pw[10]), axisLen, c);
-                        Vector<float32,4> f11 = F.scale(Cells.of(px[11], py[11], pz[11], pw[11]), axisLen, c);
-                        Vector<float32,4> f12 = F.scale(Cells.of(px[12], py[12], pz[12], pw[12]), axisLen, c);
-                        Vector<float32,4> f13 = F.scale(Cells.of(px[13], py[13], pz[13], pw[13]), axisLen, c);
-                        Vector<float32,4> f14 = F.scale(Cells.of(px[14], py[14], pz[14], pw[14]), axisLen, c);
-                        Vector<float32,4> f15 = F.scale(Cells.of(px[15], py[15], pz[15], pw[15]), axisLen, c);
-                        uint32 i = 0;
-                        int64 to = base;
-                        while (i < axisLen) {
-                            out[to + 0L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 0L, to + 0L, i, f0);
-                            out[to + 1L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 1L, to + 1L, i, f1);
-                            out[to + 2L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 2L, to + 2L, i, f2);
-                            out[to + 3L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 3L, to + 3L, i, f3);
-                            out[to + 4L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 4L, to + 4L, i, f4);
-                            out[to + 5L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 5L, to + 5L, i, f5);
-                            out[to + 6L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 6L, to + 6L, i, f6);
-                            out[to + 7L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 7L, to + 7L, i, f7);
-                            out[to + 8L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 8L, to + 8L, i, f8);
-                            out[to + 9L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 9L, to + 9L, i, f9);
-                            out[to + 10L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 10L, to + 10L, i, f10);
-                            out[to + 11L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 11L, to + 11L, i, f11);
-                            out[to + 12L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 12L, to + 12L, i, f12);
-                            out[to + 13L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 13L, to + 13L, i, f13);
-                            out[to + 14L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 14L, to + 14L, i, f14);
-                            out[to + 15L] = (E) CellAxisKernels.mapped(x0, x1, x2, c0, c1, v0, v1, run + 15L, to + 15L, i, f15);
-                            to = to + step;
-                            i = i + 1;
-                        }
-                    }
-                } else {
-                    uint32 plane = slice * runs + seg;
-                    part.vstore((int64) plane, px);
-                    if (S.partials() > 1) {
-                        plane = (1 * splits + slice) * runs + seg;
-                        part.vstore((int64) plane, py);
-                    }
-                    if (S.partials() > 2) {
-                        plane = (2 * splits + slice) * runs + seg;
-                        part.vstore((int64) plane, pz);
-                    }
-                    if (S.partials() > 3) {
-                        plane = (3 * splits + slice) * runs + seg;
-                        part.vstore((int64) plane, pw);
-                    }
-                }
+                CellAxisKernels.settled(out, part, x0, x1, x2, c0, c1, v0, v1, o0, o1, run + 0L, base + 0L, runs, inner, axisLen, splits, slice, c, px0, py0, pz, pw);
+                CellAxisKernels.settled(out, part, x0, x1, x2, c0, c1, v0, v1, o0, o1, run + 16L, base + 16L, runs, inner, axisLen, splits, slice, c, px1, py1, pz, pw);
+                CellAxisKernels.settled(out, part, x0, x1, x2, c0, c1, v0, v1, o0, o1, run + 32L, base + 32L, runs, inner, axisLen, splits, slice, c, px2, py2, pz, pw);
+                CellAxisKernels.settled(out, part, x0, x1, x2, c0, c1, v0, v1, o0, o1, run + 48L, base + 48L, runs, inner, axisLen, splits, slice, c, px3, py3, pz, pw);
             } else {
-                uint32 t = seg;
-                uint32 last = seg + 16;
-                if (last > runs) { last = runs; }
-                while (t < last) {
-                    uint32 start = CellAxisKernels.begins(t, inner, axisLen);
-                    Vector<float32,4> res = CellAxisKernels.reduced(x0, x1, x2, c0, c1, v0, v1, t, start, inner, first, end);
-                    if (splits == 1) {
-                        CellAxisKernels.finish(out, x0, x1, x2, c0, c1, v0, v1, o0, o1, t, start, inner, axisLen, res, c);
-                    } else {
-                        part[slice * runs + t] = res.x;
-                        if (S.partials() > 1) { part[(splits + slice) * runs + t] = res.y; }
-                        if (S.partials() > 2) { part[(2 * splits + slice) * runs + t] = res.z; }
-                        if (S.partials() > 3) { part[(3 * splits + slice) * runs + t] = res.w; }
-                    }
-                    t = t + 1;
+                uint32 u = 0;
+                while (u < 64) {
+                    if (seg + u < runs) { CellAxisKernels.band(out, part, x0, x1, x2, c0, c1, v0, v1, o0, o1, seg + u, runs, inner, axisLen, splits, slice, first, end, c); }
+                    u = u + 16;
                 }
             }
         }
@@ -372,7 +454,7 @@ public final class CellAxisKernels<S, F, R, E> {
     public void runWhole(^KernelStream s, boolean cpu, ^KernelBuffer<E> out, ^KernelBuffer<float32> part, ^KernelBuffer<E> x0, ^KernelBuffer<E> x1, ^KernelBuffer<E> x2, ^KernelBuffer<E> c0, ^KernelBuffer<E> c1, ^KernelBuffer<E> v0, ^KernelBuffer<E> v1,
                          ^KernelBuffer<E> o0, ^KernelBuffer<E> o1, uint32 runs, uint32 inner, uint32 axisLen, float32 c) {
         if (cpu) {
-            bands.launch(s, grid: [((runs + 15) / 16 + 7) / 8], block: [8])(out, part, x0, x1, x2, c0, c1, v0, v1, o0, o1, runs, inner, axisLen, 1, c);
+            bands.launch(s, grid: [((runs + 63) / 64 + 1) / 2], block: [2])(out, part, x0, x1, x2, c0, c1, v0, v1, o0, o1, runs, inner, axisLen, 1, c);
             return;
         }
         lanes.launch(s, grid: [(runs + 255) / 256], block: [256])(out, x0, x1, x2, c0, c1, v0, v1, o0, o1, runs, inner, axisLen, c);
@@ -382,7 +464,7 @@ public final class CellAxisKernels<S, F, R, E> {
     public void runSliced(^KernelStream s, boolean cpu, ^KernelBuffer<E> out, ^KernelBuffer<float32> part, ^KernelBuffer<E> x0, ^KernelBuffer<E> x1, ^KernelBuffer<E> x2, ^KernelBuffer<E> c0, ^KernelBuffer<E> c1, ^KernelBuffer<E> v0, ^KernelBuffer<E> v1,
                           ^KernelBuffer<E> o0, ^KernelBuffer<E> o1, uint32 runs, uint32 inner, uint32 axisLen, uint32 splits, float32 c) {
         if (cpu) {
-            bands.launch(s, grid: [((runs + 15) / 16 * splits + 7) / 8], block: [8])(out, part, x0, x1, x2, c0, c1, v0, v1, o0, o1, runs, inner, axisLen, splits, c);
+            bands.launch(s, grid: [((runs + 63) / 64 * splits + 1) / 2], block: [2])(out, part, x0, x1, x2, c0, c1, v0, v1, o0, o1, runs, inner, axisLen, splits, c);
         } else {
             slices.launch(s, grid: [(runs * splits + 255) / 256], block: [256])(part, x0, x1, x2, c0, c1, v0, v1, runs, inner, axisLen, splits);
         }

@@ -88,7 +88,8 @@ public final class Patterns {
     static CellPlan<float32> cosineBackBPlan;
     static CellPlan<float32> logSoftmaxBackPlan;
     static CellPlan<float32> layerNormScaleBackPlan;
-    static CellPlan<float32> layerNormShiftBackPlan;
+    static CellPlan<float32> sumRunsPlan;
+    static CellPlan<float32> meanRunsPlan;
     static CellPlan<float32> maxAxisBackPlan;
     static CellPlan<float32> meanOfPlan;
     static UnaryPlan<float32> negPlan;
@@ -141,12 +142,45 @@ public final class Patterns {
     /** The sum along the middle axis of a dense block, in the fixed shape: the same bits on every device. */
     public static #SegmentPlan<float32, float32> sumAxis() { return heap ReducePlan<Sum, Axis, Exact, float32, float32>(Device.waveSize()); }
 
+    /** The sum of each run along an axis, whole or in slices, joined in order: the same bits on every device. */
+    public static #CellPlan<float32> sumRuns() { return heap CellChainPlan<RowMean, Unmapped, SumRows, Axis, Stable, float32>(); }
+
+    /** The mean of each run along an axis. */
+    public static #CellPlan<float32> meanRuns() { return heap CellChainPlan<RowMean, Unmapped, MeanRows, Axis, Stable, float32>(); }
+
+    /** True where a chain a run beats `Reduce` along an axis: the runs lie at least 16 side by side, or are short. By shape alone, so a sum has one answer everywhere. */
+    static boolean byRuns(int64 outer, int64 axisLen, int64 inner) {
+        return (inner >= 16L || axisLen <= 32L) && outer * axisLen * inner < 4294967296L;
+    }
+
+    /** `out[r]` = the sum of run `r` of `runs`, `inner` side by side, each of `axisLen` elements; queued on `s`. */
+    static void sumRuns(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 runs, int64 axisLen, int64 inner) {
+        if (Patterns.sumRunsPlan == null) { Patterns.sumRunsPlan #= Patterns.sumRuns(); Patterns.made = Patterns.made + 1L; }
+        ViewArgs along = stack ViewArgs(ViewArgs.AXIS, null, (uint32) inner, (uint32) axisLen);
+        Patterns.sumRunsPlan.bind(along);
+        Patterns.sumRunsPlan.run(s, out, runs, axisLen, 0.0f, x);
+    }
+
     /** `out[o * inner + j]` = the sum over `k` of `x[(o * axisLen + k) * inner + j]`, queued on `s`. */
     public static void sumAxis(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 outer, int64 axisLen, int64 inner) {
         if (inner == 1L) { Patterns.sum(s, out, x, axisLen, outer); return; }
+        if (Patterns.byRuns(outer, axisLen, inner)) { Patterns.sumRuns(s, out, x, outer * inner, axisLen, inner); return; }
         if (Patterns.sumAxisPlan == null) { Patterns.sumAxisPlan #= Patterns.sumAxis(); Patterns.made = Patterns.made + 1L; }
         Patterns.sumAxisPlan.bind(Axis.of((uint32) inner, (uint32) axisLen));
         Patterns.sumAxisPlan.run(s, out, x, axisLen, outer * inner);
+    }
+
+    /** `out[o * inner + j]` = the mean over `k` of `x[(o * axisLen + k) * inner + j]`; queued on `s`. */
+    public static void meanAxis(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, int64 outer, int64 axisLen, int64 inner) {
+        if (inner > 1L && Patterns.byRuns(outer, axisLen, inner)) {
+            if (Patterns.meanRunsPlan == null) { Patterns.meanRunsPlan #= Patterns.meanRuns(); Patterns.made = Patterns.made + 1L; }
+            ViewArgs along = stack ViewArgs(ViewArgs.AXIS, null, (uint32) inner, (uint32) axisLen);
+            Patterns.meanRunsPlan.bind(along);
+            Patterns.meanRunsPlan.run(s, out, outer * inner, axisLen, 0.0f, x);
+            return;
+        }
+        Patterns.sumAxis(s, out, x, outer, axisLen, inner);
+        Patterns.scale(s, out, out, outer * inner, 1.0f / (float32) axisLen);
     }
 
     /** The largest along the middle axis of a dense block. */
@@ -245,15 +279,9 @@ public final class Patterns {
         Patterns.layerNormScaleBackPlan.run(s, dw, cols, rows, 0.0f, g, x, mean, invstd);
     }
 
-    /** The VJP of layer normalisation for its shift: each column's sum. */
-    public static #CellPlan<float32> layerNormShiftBack() { return heap CellChainPlan<RowMean, Unmapped, SumRows, Axis, Stable, float32>(); }
-
     /** `db[j]` = the sum over `rows` rows of g in column `j`; queued on `s`. */
     public static void layerNormShiftBack(KernelStream s, KernelBuffer<float32> db, KernelBuffer<float32> g, int64 rows, int64 cols) {
-        if (Patterns.layerNormShiftBackPlan == null) { Patterns.layerNormShiftBackPlan #= Patterns.layerNormShiftBack(); Patterns.made = Patterns.made + 1L; }
-        ViewArgs along = stack ViewArgs(ViewArgs.AXIS, null, (uint32) cols, (uint32) rows);
-        Patterns.layerNormShiftBackPlan.bind(along);
-        Patterns.layerNormShiftBackPlan.run(s, db, cols, rows, 0.0f, g);
+        Patterns.sumRuns(s, db, g, cols, rows, cols);
     }
 
     /** The VJP of the largest along an axis. */
