@@ -44,6 +44,8 @@ public class Q4kGemmTest {
         float32[] gb #= heap float32[tokens * outDim];
         BlockGemmRef<Q4kBlock> g = heap BlockGemmRef<Q4kBlock>();
         int64[] m #= ValueCheck.mark();
+        ChosenBound bound = heap ChosenBound();
+        op.onChoice(bound);
         int32 pass = 0;
         while (pass < 2) {
             ya.upload(seedY);
@@ -54,14 +56,7 @@ public class Q4kGemmTest {
             st.sync();
             ya.download(ga);
             yb.download(gb);
-            i = 0L;
-            while (i < tokens * outDim) {
-                float32 d = ga[i] - gb[i];
-                if (d < 0.0f) { d = 0.0f - d; }
-                float32 mag = ga[i] < 0.0f ? 0.0f - ga[i] : ga[i];
-                Assert.isTrue(d <= 0.001f * (1.0f + mag));
-                i = i + 1L;
-            }
+            bound.check("Q4k by name", ga, gb, tokens * outDim);
             pass = pass + 1;
         }
         ValueCheck.credit(m);
@@ -101,6 +96,8 @@ public class Q4kGemmTest {
         float32[] gb #= heap float32[tp * outDim];
         BlockGemmRef<Q4kBlock> g = heap BlockGemmRef<Q4kBlock>();
         int64[] m #= ValueCheck.mark();
+        ChosenBound bound = heap ChosenBound();
+        op.onChoice(bound);
         int32 pass = 0;
         while (pass < 2) {
             ya.upload(seedA);
@@ -111,14 +108,7 @@ public class Q4kGemmTest {
             st.sync();
             ya.download(ga);
             yb.download(gb);
-            i = 0L;
-            while (i < tokens * outDim) {
-                float32 d = ga[i] - gb[i];
-                if (d < 0.0f) { d = 0.0f - d; }
-                float32 mag = ga[i] < 0.0f ? 0.0f - ga[i] : ga[i];
-                Assert.isTrue(d <= 0.001f * (1.0f + mag));
-                i = i + 1L;
-            }
+            bound.check("Q4k by name", ga, gb, tokens * outDim);
             pass = pass + 1;
         }
         ValueCheck.credit(m);

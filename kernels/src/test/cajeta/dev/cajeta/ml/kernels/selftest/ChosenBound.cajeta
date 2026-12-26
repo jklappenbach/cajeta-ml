@@ -1,0 +1,39 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.Math;
+import cajeta.lang.String;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.tune.TileChoiceListener;
+
+/**
+ * The bound a GEMM run by name is held to: 0.1 percent a value, or, once the tuner has picked a cooperative-matrix tile,
+ * that tile's own, 0.5 percent of the output's root mean square ({@link CoopTileCheck}; kernel-drivers 10.5.9).
+ */
+public final class ChosenBound implements TileChoiceListener {
+    boolean coop;
+
+    public ChosenBound() { this.coop = false; }
+
+    public void chose(String family, String kernel, int64 rows, int64 outDim, int64 cols, int32 marginPerMille, boolean cached, boolean timed) {
+        if (kernel.contains("Coop")) { this.coop = true; }
+    }
+
+    /** Fails, naming the first value, unless the `n` values of `got` are within the bound of `want`. */
+    public void check(String what, float32[] want, float32[] got, int64 n) {
+        float64 sq = 0.0;
+        int64 i = 0L;
+        while (i < n) { sq = sq + (float64) want[i] * (float64) want[i]; i = i + 1L; }
+        float32 room = 0.0f;
+        if (this.coop) { room = 0.005f * (float32) Math.sqrt(sq / (float64) n); }
+        i = 0L;
+        while (i < n) {
+            float32 d = want[i] - got[i];
+            if (d < 0.0f) { d = 0.0f - d; }
+            float32 mag = want[i] < 0.0f ? 0.0f - want[i] : want[i];
+            float32 most = 0.001f * (1.0f + mag);
+            if (room > most) { most = room; }
+            if (d > most) { Assert.fail(what + " value " + i + ": " + got[i] + " against " + want[i] + ", cooperative tile chosen: " + this.coop); }
+            i = i + 1L;
+        }
+    }
+}

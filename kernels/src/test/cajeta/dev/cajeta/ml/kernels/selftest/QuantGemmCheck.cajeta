@@ -48,6 +48,8 @@ public final class QuantGemmCheck<P> {
         float32[] gb #= heap float32[tp * outDim];
         BlockGemmRef<P> g = heap BlockGemmRef<P>();
         int64[] m #= ValueCheck.mark();
+        ChosenBound bound = heap ChosenBound();
+        op.onChoice(bound);
         KernelStream st #= KernelStream.current();
         op.prewarm(st, w, xp, tokens, outDim, cols);
         int32 pass = 0;
@@ -59,16 +61,10 @@ public final class QuantGemmCheck<P> {
             st.sync();
             ya.download(ga);
             yb.download(gb);
-            i = 0L;
-            while (i < tokens * outDim) {
-                float32 d = ga[i] - gb[i];
-                if (d < 0.0f) { d = 0.0f - d; }
-                float32 mag = ga[i] < 0.0f ? 0.0f - ga[i] : ga[i];
-                if (d > 0.001f * (1.0f + mag)) { Assert.fail(fmt + " value " + i + ": entry " + gb[i] + " against " + ga[i]); }
-                i = i + 1L;
-            }
+            bound.check(fmt, ga, gb, tokens * outDim);
             pass = pass + 1;
         }
+        op.onChoice(null);
         ValueCheck.credit(m);
     }
 }

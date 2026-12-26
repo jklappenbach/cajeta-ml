@@ -127,20 +127,15 @@ public class Q6kBlockTest {
         float32[] gb #= heap float32[tokens * outDim];
         BlockGemmRef<Q6kBlock> g = heap BlockGemmRef<Q6kBlock>();
         int64[] m #= ValueCheck.mark();
+        ChosenBound bound = heap ChosenBound();
+        op.onChoice(bound);
         KernelStream st #= KernelStream.current();
         g.run(ya, wf, xp, outDim, tokens, bpr, outDim, false);
         op.run(st, yb, w, xp, tokens, outDim, cols, false);
         st.sync();
         ya.download(ga);
         yb.download(gb);
-        int64 i = 0L;
-        while (i < tokens * outDim) {
-            float32 d = ga[i] - gb[i];
-            if (d < 0.0f) { d = 0.0f - d; }
-            float32 mag = ga[i] < 0.0f ? 0.0f - ga[i] : ga[i];
-            Assert.isTrue(d <= 0.001f * (1.0f + mag));
-            i = i + 1L;
-        }
+        bound.check("Q6k by name", ga, gb, tokens * outDim);
         ValueCheck.credit(m);
     }
 }
