@@ -9,16 +9,28 @@ import cajeta.xpu.KernelStream;
 import cajeta.xpu.XpuLaunchException;
 import dev.cajeta.unit.Assert;
 import dev.cajeta.ml.kernels.nn.Act;
+import dev.cajeta.ml.kernels.nn.Loss;
 import dev.cajeta.ml.kernels.nn.Norm;
 import dev.cajeta.ml.kernels.pattern.CellChain;
+import dev.cajeta.ml.kernels.pattern.CellChain2;
 import dev.cajeta.ml.kernels.pattern.CellPlan;
 import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.piece.CosineRows;
+import dev.cajeta.ml.kernels.pattern.piece.CosineSums;
+import dev.cajeta.ml.kernels.pattern.piece.CrossEntropyRows;
+import dev.cajeta.ml.kernels.pattern.piece.RowExpSum;
 import dev.cajeta.ml.kernels.pattern.piece.L2BackOut;
 import dev.cajeta.ml.kernels.pattern.piece.L2BackSums;
 import dev.cajeta.ml.kernels.pattern.piece.LayerBackOut;
 import dev.cajeta.ml.kernels.pattern.piece.LayerBackSums;
+import dev.cajeta.ml.kernels.pattern.piece.LayerSavedOut;
+import dev.cajeta.ml.kernels.pattern.piece.LayerSavedRows;
+import dev.cajeta.ml.kernels.pattern.piece.RowMean;
+import dev.cajeta.ml.kernels.pattern.piece.RowPeakOf;
+import dev.cajeta.ml.kernels.pattern.piece.RowSpread;
 import dev.cajeta.ml.kernels.pattern.piece.SoftBackOut;
 import dev.cajeta.ml.kernels.pattern.piece.SoftBackSum;
+import dev.cajeta.ml.kernels.pattern.piece.Unmapped;
 import dev.cajeta.ml.kernels.testing.ValueCheck;
 
 /** kernel-patterns spec 6.5 to 6.8, 6.13: a chain over cells of several operands gives the hand row kernels' bits where it takes their form, and their values where it takes a faster one. */
@@ -275,6 +287,199 @@ public class PatternCellChainTest {
             t = t + 1;
         }
         ValueCheck.credit(m);
+    }
+
+    /** The cosine rows chain against `Loss.cosineRows`: a value a row, three a row, and no output an element. */
+    static void cosine(int64 rows, int64 cols) {
+        KernelBuffer<float32> a #= PatternCellChainTest.filled(rows * cols, 3L, 0.0f);
+        KernelBuffer<float32> b #= PatternCellChainTest.filled(rows * cols, 11L, 0.0f);
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> again = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> gotCache = heap KernelBuffer<float32>((uint64) (rows * 3L));
+        KernelBuffer<float32> againCache = heap KernelBuffer<float32>((uint64) (rows * 3L));
+        KernelBuffer<float32> wantCache = heap KernelBuffer<float32>((uint64) (rows * 3L));
+        KernelStream s #= KernelStream.current();
+        Patterns.cosineRows(s, got, gotCache, a, b, rows, cols, 0.00000001f);
+        Patterns.cosineRows(s, again, againCache, a, b, rows, cols, 0.00000001f);
+        Loss.cosineRows<float32>(want, wantCache, a, b, rows, cols, 0.00000001f);
+        s.sync();
+        CellChain<CosineSums, Unmapped, CosineRows> op = heap CellChain<CosineSums, Unmapped, CosineRows>();
+        CellPlan<float32> p #= op.prepare();
+        String what = "cosine rows " + rows + "x" + cols;
+        if (PatternCellChainTest.grouped(p, cols)) {
+            PatternCellChainTest.same(what, got, want, rows);
+            PatternCellChainTest.same(what + " cache", gotCache, wantCache, rows * 3L);
+        }
+        PatternCellChainTest.near(what, got, again, want, rows, PatternCellChainTest.slack(cols));
+        PatternCellChainTest.near(what + " cache", gotCache, againCache, wantCache, rows * 3L, PatternCellChainTest.slack(cols));
+    }
+
+    /** Spec 6.9: a chain writes one or more values a row to each of its row outputs, with no output an element. */
+    @Test
+    public void theCosineRowsChainWritesItsRowOutputs() {
+        int64[] m #= ValueCheck.mark();
+        PatternCellChainTest.cosine(3L, 1L);
+        PatternCellChainTest.cosine(9L, 100L);
+        PatternCellChainTest.cosine(17L, 128L);
+        PatternCellChainTest.cosine(5L, 255L);
+        PatternCellChainTest.cosine(4L, 256L);
+        PatternCellChainTest.cosine(7L, 1003L);
+        PatternCellChainTest.cosine(33L, 4096L);
+        ValueCheck.credit(m);
+    }
+
+    /** Spec 6.9: a run takes its row outputs after what the stages read, the first as `out` when no element is written. */
+    @Test
+    public void aRunCountsItsRowOutputs() {
+        int64[] m #= ValueCheck.mark();
+        CellChain<CosineSums, Unmapped, CosineRows> op = heap CellChain<CosineSums, Unmapped, CosineRows>();
+        CellPlan<float32> p #= op.prepare();
+        KernelBuffer<float32> x #= PatternCellChainTest.filled(64L, 3L, 0.0f);
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) 8L);
+        boolean refused = false;
+        try {
+            p.run(KernelStream.current(), out, 8L, 8L, 0.0f, x, x);
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            refused = msg.contains("3") && msg.contains("2");
+        }
+        Assert.isTrue(refused);
+        ValueCheck.credit(m);
+    }
+
+    /** True when the chain's kernel for rows of `cols` holds a wave's row in registers, the shape of the hand kernels' short rows. */
+    static boolean waved(CellPlan<float32> p, int64 cols) {
+        String k #= p.kernelFor(cols);
+        return k.contains("CellChain2Wave") && Device.waveSize() == 32;
+    }
+
+    /** Layer norm with its saved statistics against `Norm.layerSaved`: the output an element and two values a row. */
+    static void layerSaved(int64 rows, int64 cols) {
+        KernelBuffer<float32> x #= PatternCellChainTest.filled(rows * cols, 3L, 0.0f);
+        KernelBuffer<float32> w #= PatternCellChainTest.filled(cols, 5L, 0.0f);
+        KernelBuffer<float32> b #= PatternCellChainTest.filled(cols, 7L, 0.0f);
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> again = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> gotMean = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> againMean = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> wantMean = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> gotInv = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> againInv = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> wantInv = heap KernelBuffer<float32>((uint64) rows);
+        KernelStream s #= KernelStream.current();
+        Patterns.layerNormSaved(s, got, gotMean, gotInv, x, w, b, rows, cols, 0.00001f);
+        Patterns.layerNormSaved(s, again, againMean, againInv, x, w, b, rows, cols, 0.00001f);
+        Norm.layerSaved<float32>(want, wantMean, wantInv, x, w, b, rows, cols, 0.00001f);
+        s.sync();
+        CellChain2<RowMean, RowSpread, LayerSavedOut, LayerSavedRows> op = heap CellChain2<RowMean, RowSpread, LayerSavedOut, LayerSavedRows>();
+        CellPlan<float32> p #= op.prepare();
+        String what = "layer norm saved " + rows + "x" + cols;
+        if (PatternCellChainTest.waved(p, cols)) {
+            PatternCellChainTest.same(what, got, want, rows * cols);
+            PatternCellChainTest.same(what + " mean", gotMean, wantMean, rows);
+            PatternCellChainTest.same(what + " invstd", gotInv, wantInv, rows);
+        }
+        PatternCellChainTest.near(what, got, again, want, rows * cols, PatternCellChainTest.slack(cols));
+        PatternCellChainTest.near(what + " mean", gotMean, againMean, wantMean, rows, PatternCellChainTest.slack(cols));
+        PatternCellChainTest.near(what + " invstd", gotInv, againInv, wantInv, rows, PatternCellChainTest.slack(cols));
+    }
+
+    /** Spec 6.8, 6.9: a second stage sees the first's results, and the chain writes a value a row beside its output an element. */
+    @Test
+    public void theLayerNormChainSavesItsRowStatistics() {
+        int64[] m #= ValueCheck.mark();
+        PatternCellChainTest.layerSaved(3L, 1L);
+        PatternCellChainTest.layerSaved(9L, 100L);
+        PatternCellChainTest.layerSaved(17L, 512L);
+        PatternCellChainTest.layerSaved(5L, 513L);
+        PatternCellChainTest.layerSaved(4L, 2048L);
+        PatternCellChainTest.layerSaved(7L, 2049L);
+        PatternCellChainTest.layerSaved(33L, 4096L);
+        ValueCheck.credit(m);
+    }
+
+    /** The cross-entropy rows against `Act.crossEntropyRows`: two values a row, one read at the row's target, a target outside the row giving NaN. */
+    static void crossEntropy(int64 rows, int64 cols) {
+        KernelBuffer<float32> x #= PatternCellChainTest.filled(rows * cols, 3L, 0.0f);
+        float32[] tg = heap float32[rows];
+        int64 r = 0L;
+        while (r < rows) { tg[(int32) r] = (float32) ((r * 7L + 3L) % cols); r = r + 1L; }
+        if (rows > 2L) { tg[1] = -1.0f; tg[2] = (float32) cols; }
+        KernelBuffer<float32> targets = heap KernelBuffer<float32>((uint64) rows);
+        targets.upload(tg);
+        KernelBuffer<float32> gotLse = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> againLse = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> wantLse = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> gotLoss = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> againLoss = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> wantLoss = heap KernelBuffer<float32>((uint64) rows);
+        KernelStream s #= KernelStream.current();
+        Patterns.crossEntropyRows(s, gotLse, gotLoss, x, targets, rows, cols);
+        Patterns.crossEntropyRows(s, againLse, againLoss, x, targets, rows, cols);
+        Act.crossEntropyRows<float32>(wantLse, wantLoss, x, targets, rows, cols);
+        s.sync();
+        CellChain2<RowPeakOf, RowExpSum, Unmapped, CrossEntropyRows> op = heap CellChain2<RowPeakOf, RowExpSum, Unmapped, CrossEntropyRows>();
+        CellPlan<float32> p #= op.prepare();
+        String what = "cross-entropy rows " + rows + "x" + cols;
+        if (PatternCellChainTest.waved(p, cols)) {
+            PatternCellChainTest.same(what + " lse", gotLse, wantLse, rows);
+            PatternCellChainTest.same(what + " loss", gotLoss, wantLoss, rows);
+        }
+        PatternCellChainTest.near(what + " lse", gotLse, againLse, wantLse, rows, PatternCellChainTest.slack(cols));
+        PatternCellChainTest.nearOrNaN(what + " loss", gotLoss, againLoss, wantLoss, rows, PatternCellChainTest.slack(cols));
+    }
+
+    /** Spec 6.6, 6.9: a stage reads a value bound a row, and a chain may write its row outputs and no output an element. */
+    @Test
+    public void theCrossEntropyChainWritesALossARow() {
+        int64[] m #= ValueCheck.mark();
+        PatternCellChainTest.crossEntropy(3L, 1L);
+        PatternCellChainTest.crossEntropy(64L, 10L);
+        PatternCellChainTest.crossEntropy(9L, 100L);
+        PatternCellChainTest.crossEntropy(17L, 512L);
+        PatternCellChainTest.crossEntropy(5L, 1000L);
+        PatternCellChainTest.crossEntropy(7L, 2049L);
+        PatternCellChainTest.crossEntropy(33L, 4096L);
+        ValueCheck.credit(m);
+    }
+
+    /** As `near`, with a NaN wanted matched by a NaN got. */
+    static void nearOrNaN(String what, KernelBuffer<float32> got, KernelBuffer<float32> again, KernelBuffer<float32> want, int64 n, float32 tol) {
+        float32[] hg = heap float32[n];
+        float32[] ha = heap float32[n];
+        float32[] hw = heap float32[n];
+        got.download(hg);
+        again.download(ha);
+        want.download(hw);
+        float32 peak = 1.0f;
+        int64 i = 0L;
+        while (i < n) {
+            float32 mag = hw[(int32) i];
+            if (mag < 0.0f) { mag = 0.0f - mag; }
+            if (mag > peak) { peak = mag; }
+            i = i + 1L;
+        }
+        int64 bad = 0L;
+        i = 0L;
+        while (i < n) {
+            float32 g = hg[(int32) i];
+            float32 w = hw[(int32) i];
+            boolean ok = false;
+            if (w != w) { ok = g != g; }
+            else {
+                float32 d = g - w;
+                if (d < 0.0f) { d = 0.0f - d; }
+                ok = d <= tol * peak && Cajeta.f32ToBits(g) == Cajeta.f32ToBits(ha[(int32) i]);
+            }
+            if (!ok) {
+                if (bad == 0L) { System.stdout.println(what + " at " + i + ": got " + g + " hand " + w); }
+                bad = bad + 1L;
+            }
+            i = i + 1L;
+        }
+        Assert.equals(0L, bad);
     }
 
     /** Spec 6.4: a chain is one kernel a run; the row length picks the form and short rows on a GPU take the wave form. */

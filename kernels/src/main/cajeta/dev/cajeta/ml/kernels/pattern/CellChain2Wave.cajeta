@@ -1,0 +1,257 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Vector;
+import cajeta.xpu.Wave;
+
+/**
+ * Two-stage chain over cells of one operand, GPU wave form for rows of at most 16 `W` elements: a wave of `W` lanes owns
+ * a row and a lane holds its sixteen strided elements in registers, so the row is read once. Each stage joins a lane's
+ * elements in order, then the lanes by the wave's own sum or max when the stage's `joins()` names one, else as `l` with `l ^ m` for
+ * m = `W` / 2 to 1. Lane 0 of the wave writes the row stage's values.
+ */
+public final class CellChain2Wave<S1, S2, F, R, E, uint32 W> {
+    public CellChain2Wave() { return; }
+
+    /** The column values at `i` with the row's values. */
+    @Device
+    static Vector<float32,4> bound(KernelBuffer<E> c0, KernelBuffer<E> c1, float32 r0, float32 r1, uint32 i) {
+        float32 k0 = 0.0f;
+        float32 k1 = 0.0f;
+        if (S1.columns() > 0 || S2.columns() > 0 || F.columns() > 0) { k0 = (float32) c0[i]; }
+        if (S1.columns() > 1 || S2.columns() > 1 || F.columns() > 1) { k1 = (float32) c1[i]; }
+        return Cells.of(k0, k1, r0, r1);
+    }
+
+    /** The first `parts` partials of the lane `m` away. */
+    @Device
+    static Vector<float32,4> across(Vector<float32,4> a, uint32 m, int32 parts) {
+        float32 sx = Lanes.swap(a.x, m);
+        float32 sy = 0.0f;
+        float32 sz = 0.0f;
+        float32 sw = 0.0f;
+        if (parts > 1) { sy = Lanes.swap(a.y, m); }
+        if (parts > 2) { sz = Lanes.swap(a.z, m); }
+        if (parts > 3) { sw = Lanes.swap(a.w, m); }
+        return Cells.of(sx, sy, sz, sw);
+    }
+
+    /** The first `parts` partials, each summed over the wave. */
+    @Device
+    static Vector<float32,4> summed(Vector<float32,4> a, int32 parts) {
+        float32 sx = Wave.reduceSumF32(a.x);
+        float32 sy = 0.0f;
+        float32 sz = 0.0f;
+        float32 sw = 0.0f;
+        if (parts > 1) { sy = Wave.reduceSumF32(a.y); }
+        if (parts > 2) { sz = Wave.reduceSumF32(a.z); }
+        if (parts > 3) { sw = Wave.reduceSumF32(a.w); }
+        return Cells.of(sx, sy, sz, sw);
+    }
+
+    /** The first `parts` partials, each the largest over the wave. */
+    @Device
+    static Vector<float32,4> largest(Vector<float32,4> a, int32 parts) {
+        float32 sx = Wave.reduceMaxF32(a.x);
+        float32 sy = 0.0f;
+        float32 sz = 0.0f;
+        float32 sw = 0.0f;
+        if (parts > 1) { sy = Wave.reduceMaxF32(a.y); }
+        if (parts > 2) { sz = Wave.reduceMaxF32(a.z); }
+        if (parts > 3) { sw = Wave.reduceMaxF32(a.w); }
+        return Cells.of(sx, sy, sz, sw);
+    }
+
+    @Kernel(targets = {"gpu"})
+    @Wave(width = W)
+    public static void wave(KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1,
+                            KernelBuffer<E> o0, KernelBuffer<E> o1, uint32 rows, uint32 cols, float32 c) {
+        uint32 g = KernelThread.globalIdX();
+        uint32 wl = g % W;
+        uint32 row = g / W;
+        boolean live = row < rows;
+        if (!live) { row = rows - 1; }
+        uint32 base = row * cols;
+        float32 r0 = 0.0f;
+        float32 r1 = 0.0f;
+        if (S1.rowValues() > 0 || S2.rowValues() > 0 || F.rowValues() > 0 || R.rowValues() > 0) { r0 = (float32) v0[row]; }
+        if (S1.rowValues() > 1 || S2.rowValues() > 1 || F.rowValues() > 1 || R.rowValues() > 1) { r1 = (float32) v1[row]; }
+        uint32 i0 = wl + 0 * W;
+        uint32 i1 = wl + 1 * W;
+        uint32 i2 = wl + 2 * W;
+        uint32 i3 = wl + 3 * W;
+        uint32 i4 = wl + 4 * W;
+        uint32 i5 = wl + 5 * W;
+        uint32 i6 = wl + 6 * W;
+        uint32 i7 = wl + 7 * W;
+        uint32 i8 = wl + 8 * W;
+        uint32 i9 = wl + 9 * W;
+        uint32 i10 = wl + 10 * W;
+        uint32 i11 = wl + 11 * W;
+        uint32 i12 = wl + 12 * W;
+        uint32 i13 = wl + 13 * W;
+        uint32 i14 = wl + 14 * W;
+        uint32 i15 = wl + 15 * W;
+        float32 h0 = 0.0f;
+        if (i0 < cols) { h0 = (float32) x0[base + i0]; }
+        float32 h1 = 0.0f;
+        if (i1 < cols) { h1 = (float32) x0[base + i1]; }
+        float32 h2 = 0.0f;
+        if (i2 < cols) { h2 = (float32) x0[base + i2]; }
+        float32 h3 = 0.0f;
+        if (i3 < cols) { h3 = (float32) x0[base + i3]; }
+        float32 h4 = 0.0f;
+        if (i4 < cols) { h4 = (float32) x0[base + i4]; }
+        float32 h5 = 0.0f;
+        if (i5 < cols) { h5 = (float32) x0[base + i5]; }
+        float32 h6 = 0.0f;
+        if (i6 < cols) { h6 = (float32) x0[base + i6]; }
+        float32 h7 = 0.0f;
+        if (i7 < cols) { h7 = (float32) x0[base + i7]; }
+        float32 h8 = 0.0f;
+        if (i8 < cols) { h8 = (float32) x0[base + i8]; }
+        float32 h9 = 0.0f;
+        if (i9 < cols) { h9 = (float32) x0[base + i9]; }
+        float32 h10 = 0.0f;
+        if (i10 < cols) { h10 = (float32) x0[base + i10]; }
+        float32 h11 = 0.0f;
+        if (i11 < cols) { h11 = (float32) x0[base + i11]; }
+        float32 h12 = 0.0f;
+        if (i12 < cols) { h12 = (float32) x0[base + i12]; }
+        float32 h13 = 0.0f;
+        if (i13 < cols) { h13 = (float32) x0[base + i13]; }
+        float32 h14 = 0.0f;
+        if (i14 < cols) { h14 = (float32) x0[base + i14]; }
+        float32 h15 = 0.0f;
+        if (i15 < cols) { h15 = (float32) x0[base + i15]; }
+        Vector<float32,4> a = S1.identity();
+        if (i0 < cols) { a = S1.combine(a, S1.lift(Cells.of(h0), CellChain2Wave.bound(c0, c1, r0, r1, i0), (int64) i0)); }
+        if (i1 < cols) { a = S1.combine(a, S1.lift(Cells.of(h1), CellChain2Wave.bound(c0, c1, r0, r1, i1), (int64) i1)); }
+        if (i2 < cols) { a = S1.combine(a, S1.lift(Cells.of(h2), CellChain2Wave.bound(c0, c1, r0, r1, i2), (int64) i2)); }
+        if (i3 < cols) { a = S1.combine(a, S1.lift(Cells.of(h3), CellChain2Wave.bound(c0, c1, r0, r1, i3), (int64) i3)); }
+        if (i4 < cols) { a = S1.combine(a, S1.lift(Cells.of(h4), CellChain2Wave.bound(c0, c1, r0, r1, i4), (int64) i4)); }
+        if (i5 < cols) { a = S1.combine(a, S1.lift(Cells.of(h5), CellChain2Wave.bound(c0, c1, r0, r1, i5), (int64) i5)); }
+        if (i6 < cols) { a = S1.combine(a, S1.lift(Cells.of(h6), CellChain2Wave.bound(c0, c1, r0, r1, i6), (int64) i6)); }
+        if (i7 < cols) { a = S1.combine(a, S1.lift(Cells.of(h7), CellChain2Wave.bound(c0, c1, r0, r1, i7), (int64) i7)); }
+        if (i8 < cols) { a = S1.combine(a, S1.lift(Cells.of(h8), CellChain2Wave.bound(c0, c1, r0, r1, i8), (int64) i8)); }
+        if (i9 < cols) { a = S1.combine(a, S1.lift(Cells.of(h9), CellChain2Wave.bound(c0, c1, r0, r1, i9), (int64) i9)); }
+        if (i10 < cols) { a = S1.combine(a, S1.lift(Cells.of(h10), CellChain2Wave.bound(c0, c1, r0, r1, i10), (int64) i10)); }
+        if (i11 < cols) { a = S1.combine(a, S1.lift(Cells.of(h11), CellChain2Wave.bound(c0, c1, r0, r1, i11), (int64) i11)); }
+        if (i12 < cols) { a = S1.combine(a, S1.lift(Cells.of(h12), CellChain2Wave.bound(c0, c1, r0, r1, i12), (int64) i12)); }
+        if (i13 < cols) { a = S1.combine(a, S1.lift(Cells.of(h13), CellChain2Wave.bound(c0, c1, r0, r1, i13), (int64) i13)); }
+        if (i14 < cols) { a = S1.combine(a, S1.lift(Cells.of(h14), CellChain2Wave.bound(c0, c1, r0, r1, i14), (int64) i14)); }
+        if (i15 < cols) { a = S1.combine(a, S1.lift(Cells.of(h15), CellChain2Wave.bound(c0, c1, r0, r1, i15), (int64) i15)); }
+        if (S1.joins() == 1) {
+            a = CellChain2Wave.summed(a, S1.partials());
+        } else if (S1.joins() == 2) {
+            a = CellChain2Wave.largest(a, S1.partials());
+        } else {
+            uint32 mS1 = W / 2;
+            while (mS1 > 0) { a = S1.combine(a, CellChain2Wave.across(a, mS1, S1.partials())); mS1 = mS1 / 2; }
+        }
+        Vector<float32,4> first = S1.settle(a, cols, c);
+        Vector<float32,4> b = S2.identity();
+        Vector<float32,4> e0 = Cells.zero();
+        if (i0 < cols) { e0 = S2.lift(Cells.of(h0), CellChain2Wave.bound(c0, c1, r0, r1, i0), first, (int64) i0); b = S2.combine(b, e0); }
+        Vector<float32,4> e1 = Cells.zero();
+        if (i1 < cols) { e1 = S2.lift(Cells.of(h1), CellChain2Wave.bound(c0, c1, r0, r1, i1), first, (int64) i1); b = S2.combine(b, e1); }
+        Vector<float32,4> e2 = Cells.zero();
+        if (i2 < cols) { e2 = S2.lift(Cells.of(h2), CellChain2Wave.bound(c0, c1, r0, r1, i2), first, (int64) i2); b = S2.combine(b, e2); }
+        Vector<float32,4> e3 = Cells.zero();
+        if (i3 < cols) { e3 = S2.lift(Cells.of(h3), CellChain2Wave.bound(c0, c1, r0, r1, i3), first, (int64) i3); b = S2.combine(b, e3); }
+        Vector<float32,4> e4 = Cells.zero();
+        if (i4 < cols) { e4 = S2.lift(Cells.of(h4), CellChain2Wave.bound(c0, c1, r0, r1, i4), first, (int64) i4); b = S2.combine(b, e4); }
+        Vector<float32,4> e5 = Cells.zero();
+        if (i5 < cols) { e5 = S2.lift(Cells.of(h5), CellChain2Wave.bound(c0, c1, r0, r1, i5), first, (int64) i5); b = S2.combine(b, e5); }
+        Vector<float32,4> e6 = Cells.zero();
+        if (i6 < cols) { e6 = S2.lift(Cells.of(h6), CellChain2Wave.bound(c0, c1, r0, r1, i6), first, (int64) i6); b = S2.combine(b, e6); }
+        Vector<float32,4> e7 = Cells.zero();
+        if (i7 < cols) { e7 = S2.lift(Cells.of(h7), CellChain2Wave.bound(c0, c1, r0, r1, i7), first, (int64) i7); b = S2.combine(b, e7); }
+        Vector<float32,4> e8 = Cells.zero();
+        if (i8 < cols) { e8 = S2.lift(Cells.of(h8), CellChain2Wave.bound(c0, c1, r0, r1, i8), first, (int64) i8); b = S2.combine(b, e8); }
+        Vector<float32,4> e9 = Cells.zero();
+        if (i9 < cols) { e9 = S2.lift(Cells.of(h9), CellChain2Wave.bound(c0, c1, r0, r1, i9), first, (int64) i9); b = S2.combine(b, e9); }
+        Vector<float32,4> e10 = Cells.zero();
+        if (i10 < cols) { e10 = S2.lift(Cells.of(h10), CellChain2Wave.bound(c0, c1, r0, r1, i10), first, (int64) i10); b = S2.combine(b, e10); }
+        Vector<float32,4> e11 = Cells.zero();
+        if (i11 < cols) { e11 = S2.lift(Cells.of(h11), CellChain2Wave.bound(c0, c1, r0, r1, i11), first, (int64) i11); b = S2.combine(b, e11); }
+        Vector<float32,4> e12 = Cells.zero();
+        if (i12 < cols) { e12 = S2.lift(Cells.of(h12), CellChain2Wave.bound(c0, c1, r0, r1, i12), first, (int64) i12); b = S2.combine(b, e12); }
+        Vector<float32,4> e13 = Cells.zero();
+        if (i13 < cols) { e13 = S2.lift(Cells.of(h13), CellChain2Wave.bound(c0, c1, r0, r1, i13), first, (int64) i13); b = S2.combine(b, e13); }
+        Vector<float32,4> e14 = Cells.zero();
+        if (i14 < cols) { e14 = S2.lift(Cells.of(h14), CellChain2Wave.bound(c0, c1, r0, r1, i14), first, (int64) i14); b = S2.combine(b, e14); }
+        Vector<float32,4> e15 = Cells.zero();
+        if (i15 < cols) { e15 = S2.lift(Cells.of(h15), CellChain2Wave.bound(c0, c1, r0, r1, i15), first, (int64) i15); b = S2.combine(b, e15); }
+        if (S2.joins() == 1) {
+            b = CellChain2Wave.summed(b, S2.partials());
+        } else if (S2.joins() == 2) {
+            b = CellChain2Wave.largest(b, S2.partials());
+        } else {
+            uint32 mS2 = W / 2;
+            while (mS2 > 0) { b = S2.combine(b, CellChain2Wave.across(b, mS2, S2.partials())); mS2 = mS2 / 2; }
+        }
+        Vector<float32,4> second = b;
+        if (R.outputs() > 0 && live && wl == 0) {
+            Vector<float32,4> rbound = Cells.of(0.0f, 0.0f, r0, r1);
+            float32 q0 = 0.0f;
+            float32 q1 = 0.0f;
+            float32 q2 = 0.0f;
+            if (R.operands() > 0) {
+                uint32 at = R.pick(rbound, cols);
+                if (at < cols) {
+                    q0 = (float32) x0[base + at];
+                }
+            }
+            Vector<float32,4> rcell = Cells.of(q0, q1, q2);
+            Vector<float32,4> rv0 = R.values(rcell, rbound, first, second, cols, c, 0);
+            uint32 rw0 = (uint32) R.width(0);
+            o0[row * rw0] = (E) rv0.x;
+            if (R.width(0) > 1) { o0[row * rw0 + 1] = (E) rv0.y; }
+            if (R.width(0) > 2) { o0[row * rw0 + 2] = (E) rv0.z; }
+            if (R.width(0) > 3) { o0[row * rw0 + 3] = (E) rv0.w; }
+            if (R.outputs() > 1) {
+                Vector<float32,4> rv1 = R.values(rcell, rbound, first, second, cols, c, 1);
+                uint32 rw1 = (uint32) R.width(1);
+                o1[row * rw1] = (E) rv1.x;
+                if (R.width(1) > 1) { o1[row * rw1 + 1] = (E) rv1.y; }
+                if (R.width(1) > 2) { o1[row * rw1 + 2] = (E) rv1.z; }
+                if (R.width(1) > 3) { o1[row * rw1 + 3] = (E) rv1.w; }
+            }
+        }
+        Vector<float32,4> p = F.scale(first, second, cols, c);
+        if (live && R.elements() == 1) {
+            if (i0 < cols) { out[base + i0] = (E) F.apply(Cells.of(h0), CellChain2Wave.bound(c0, c1, r0, r1, i0), e0, p, (int64) i0); }
+            if (i1 < cols) { out[base + i1] = (E) F.apply(Cells.of(h1), CellChain2Wave.bound(c0, c1, r0, r1, i1), e1, p, (int64) i1); }
+            if (i2 < cols) { out[base + i2] = (E) F.apply(Cells.of(h2), CellChain2Wave.bound(c0, c1, r0, r1, i2), e2, p, (int64) i2); }
+            if (i3 < cols) { out[base + i3] = (E) F.apply(Cells.of(h3), CellChain2Wave.bound(c0, c1, r0, r1, i3), e3, p, (int64) i3); }
+            if (i4 < cols) { out[base + i4] = (E) F.apply(Cells.of(h4), CellChain2Wave.bound(c0, c1, r0, r1, i4), e4, p, (int64) i4); }
+            if (i5 < cols) { out[base + i5] = (E) F.apply(Cells.of(h5), CellChain2Wave.bound(c0, c1, r0, r1, i5), e5, p, (int64) i5); }
+            if (i6 < cols) { out[base + i6] = (E) F.apply(Cells.of(h6), CellChain2Wave.bound(c0, c1, r0, r1, i6), e6, p, (int64) i6); }
+            if (i7 < cols) { out[base + i7] = (E) F.apply(Cells.of(h7), CellChain2Wave.bound(c0, c1, r0, r1, i7), e7, p, (int64) i7); }
+            if (i8 < cols) { out[base + i8] = (E) F.apply(Cells.of(h8), CellChain2Wave.bound(c0, c1, r0, r1, i8), e8, p, (int64) i8); }
+            if (i9 < cols) { out[base + i9] = (E) F.apply(Cells.of(h9), CellChain2Wave.bound(c0, c1, r0, r1, i9), e9, p, (int64) i9); }
+            if (i10 < cols) { out[base + i10] = (E) F.apply(Cells.of(h10), CellChain2Wave.bound(c0, c1, r0, r1, i10), e10, p, (int64) i10); }
+            if (i11 < cols) { out[base + i11] = (E) F.apply(Cells.of(h11), CellChain2Wave.bound(c0, c1, r0, r1, i11), e11, p, (int64) i11); }
+            if (i12 < cols) { out[base + i12] = (E) F.apply(Cells.of(h12), CellChain2Wave.bound(c0, c1, r0, r1, i12), e12, p, (int64) i12); }
+            if (i13 < cols) { out[base + i13] = (E) F.apply(Cells.of(h13), CellChain2Wave.bound(c0, c1, r0, r1, i13), e13, p, (int64) i13); }
+            if (i14 < cols) { out[base + i14] = (E) F.apply(Cells.of(h14), CellChain2Wave.bound(c0, c1, r0, r1, i14), e14, p, (int64) i14); }
+            if (i15 < cols) { out[base + i15] = (E) F.apply(Cells.of(h15), CellChain2Wave.bound(c0, c1, r0, r1, i15), e15, p, (int64) i15); }
+        }
+    }
+
+    public #String kernel() { return "" + wave.registeredName(); }
+
+    /** The most columns this form holds. */
+    public int64 maxCols() { return 16L * (int64) W; }
+
+    /** `rows` rows of `cols`; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1,
+                      KernelBuffer<E> o0, KernelBuffer<E> o1, uint32 rows, uint32 cols, float32 c) {
+        uint32 per = 256 / W;
+        wave.launch(s, grid: [(rows + per - 1) / per], block: [256])(out, x0, c0, c1, v0, v1, o0, o1, rows, cols, c);
+    }
+}

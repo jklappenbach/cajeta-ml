@@ -9,6 +9,7 @@ import dev.cajeta.ml.kernels.Elementwise;
 import dev.cajeta.ml.kernels.Reduce;
 import dev.cajeta.ml.kernels.nn.Norm;
 import dev.cajeta.ml.kernels.nn.Act;
+import dev.cajeta.ml.kernels.nn.Loss;
 import dev.cajeta.ml.kernels.pattern.Columns;
 import dev.cajeta.ml.kernels.pattern.ConvPlan;
 import dev.cajeta.ml.kernels.pattern.Inside;
@@ -231,6 +232,41 @@ public final class DevicePlans {
     public static void l2rowsBack(KernelBuffer<float64> out, KernelBuffer<float64> x, KernelBuffer<float64> y, KernelBuffer<float64> g,
                                   int64 rows, int64 cols, float32 eps) {
         Norm.l2rowsBack<float64>(out, x, y, g, rows, cols, eps);
+    }
+
+    /** `out` = layer normalisation of `rows` rows of `cols` from `x`, the scale `w` and the shift `b`, with each row's `mean` and `invstd` saved. */
+    public static void layerSaved(KernelBuffer<float32> out, KernelBuffer<float32> mean, KernelBuffer<float32> invstd, KernelBuffer<float32> x,
+                                  KernelBuffer<float32> w, KernelBuffer<float32> b, int64 rows, int64 cols, float32 eps) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.layerNormSaved(s, out, mean, invstd, x, w, b, rows, cols, eps);
+    }
+
+    public static void layerSaved(KernelBuffer<float64> out, KernelBuffer<float64> mean, KernelBuffer<float64> invstd, KernelBuffer<float64> x,
+                                  KernelBuffer<float64> w, KernelBuffer<float64> b, int64 rows, int64 cols, float32 eps) {
+        Norm.layerSaved<float64>(out, mean, invstd, x, w, b, rows, cols, eps);
+    }
+
+    /** `lse` = each row's log-sum-exp over `rows` rows of `cols`, and `rowLoss` = lse less the row's value at its target. */
+    public static void crossEntropyRows(KernelBuffer<float32> lse, KernelBuffer<float32> rowLoss, KernelBuffer<float32> x, KernelBuffer<float32> targets, int64 rows, int64 cols) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.crossEntropyRows(s, lse, rowLoss, x, targets, rows, cols);
+    }
+
+    public static void crossEntropyRows(KernelBuffer<float64> lse, KernelBuffer<float64> rowLoss, KernelBuffer<float64> x, KernelBuffer<float64> targets, int64 rows, int64 cols) {
+        Act.crossEntropyRows<float64>(lse, rowLoss, x, targets, rows, cols);
+    }
+
+    /** `out` = the cosine of `a` and `b` a row over `rows` rows of `d`, and `cache` = |a|, |b| and the cosine a row. */
+    public static void cosineRows(KernelBuffer<float32> out, KernelBuffer<float32> cache, KernelBuffer<float32> a, KernelBuffer<float32> b, int64 rows, int64 d, float32 eps) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.cosineRows(s, out, cache, a, b, rows, d, eps);
+    }
+
+    public static void cosineRows(KernelBuffer<float64> out, KernelBuffer<float64> cache, KernelBuffer<float64> a, KernelBuffer<float64> b, int64 rows, int64 d, float32 eps) {
+        Loss.cosineRows<float64>(out, cache, a, b, rows, d, eps);
     }
 
     /** `out` = the row softmax VJP of `g` from the softmax `y`, or the log-softmax VJP from the log-softmax `y` when `logForm`. */

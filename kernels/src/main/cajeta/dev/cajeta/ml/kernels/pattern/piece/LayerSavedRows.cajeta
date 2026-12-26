@@ -1,0 +1,35 @@
+package dev.cajeta.ml.kernels.pattern.piece;
+
+import cajeta.lang.Math;
+import cajeta.xpu.Vector;
+import dev.cajeta.ml.kernels.pattern.Cells;
+
+/** Row stage of layer normalisation: each row's mean, then its 1 / std, the VJP's state. */
+public final class LayerSavedRows {
+    public LayerSavedRows() { return; }
+
+    @Device
+    public static int32 outputs() { return 2; }
+
+    @Device
+    public static int32 elements() { return 1; }
+
+    @Device
+    public static int32 operands() { return 0; }
+
+    /** The place in the row of the cell this stage reads, `n` for none. */
+    @Device
+    public static uint32 pick(Vector<float32,4> bound, uint32 n) { return n; }
+
+    @Device
+    public static int32 rowValues() { return 0; }
+
+    @Device
+    public static int32 width(int32 k) { return 1; }
+
+    @Device
+    public static Vector<float32,4> values(Vector<float32,4> cell, Vector<float32,4> bound, Vector<float32,4> first, Vector<float32,4> second, uint32 n, float32 c, int32 k) {
+        if (k == 0) { return Cells.of(first.x); }
+        return Cells.of(1.0f / Math.sqrt(second.x / (float32) n + c));
+    }
+}

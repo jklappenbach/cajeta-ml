@@ -7,28 +7,35 @@ import cajeta.xpu.KernelStream;
 import cajeta.xpu.XpuLaunchException;
 
 /** A prepared {@link CellChain}: the form for a cpu, or a GPU's two with rows shorter than six wave widths taking the wave form, and the places of a run's buffers in the cell. */
-public final class CellChainPlan<S, F, V, O, E> implements CellPlan<E> {
-    CellChainRows<S, F, E> serial;
-    CellChainGroup<S, F, E> group;
+public final class CellChainPlan<S, F, R, V, O, E> implements CellPlan<E> {
+    CellChainRows<S, F, R, E> serial;
+    CellChainGroup<S, F, R, E> group;
     boolean byRows;
     int32 any;
-    CellChainWave<S, F, E> wave;
+    CellChainWave<S, F, R, E> wave;
     int64 waveCols;
     int32 operands;
     int32 columns;
     int32 rowValues;
+    int32 rowOuts;
+    int32 extra;
 
     public CellChainPlan() {
         if (V.kind() != ViewArgs.ROWS) { throw heap XpuLaunchException("CellChain reads through Rows; another layout was given"); }
         if (S.partials() < 1 || S.partials() > 4) { throw heap XpuLaunchException("CellChain: a stage keeps 1 to 4 partials, and this one keeps " + S.partials()); }
-        this.group #= heap CellChainGroup<S, F, E>();
-        this.operands = CellChainPlan.most(S.operands(), F.operands());
+        this.group #= heap CellChainGroup<S, F, R, E>();
+        this.operands = CellChainPlan.most(CellChainPlan.most(S.operands(), F.operands()), R.operands());
         this.columns = CellChainPlan.most(S.columns(), F.columns());
-        this.rowValues = CellChainPlan.most(S.rowValues(), F.rowValues());
+        this.rowValues = CellChainPlan.most(CellChainPlan.most(S.rowValues(), F.rowValues()), R.rowValues());
+        this.rowOuts = R.outputs();
+        this.extra = this.rowOuts;
+        if (R.elements() == 0) { this.extra = this.rowOuts - 1; }
+        if (this.rowOuts < 0 || this.rowOuts > 2) { throw heap XpuLaunchException("CellChain: a chain writes at most 2 row outputs, and this one declares " + this.rowOuts); }
+        if (this.extra < 0) { throw heap XpuLaunchException("CellChain: a chain that writes no output an element needs a row output"); }
         if (this.operands < 1 || this.operands > 3) { throw heap XpuLaunchException("CellChain: a cell holds 1 to 3 operands, and this chain reads " + this.operands); }
         if (this.columns > 2) { throw heap XpuLaunchException("CellChain: a cell holds at most 2 column values, and this chain reads " + this.columns); }
         if (this.rowValues > 2) { throw heap XpuLaunchException("CellChain: a cell holds at most 2 row values, and this chain reads " + this.rowValues); }
-        this.serial #= heap CellChainRows<S, F, E>();
+        this.serial #= heap CellChainRows<S, F, R, E>();
         this.any = O.allowsDeviceShape();
         String rk #= this.serial.kernel();
         this.byRows = Raw.serves(rk);
@@ -36,7 +43,7 @@ public final class CellChainPlan<S, F, V, O, E> implements CellPlan<E> {
             String gk #= this.group.kernel();
             RawPlan check #= Raw.prepare(gk);
         }
-        this.wave #= heap CellChainWave<S, F, E>();
+        this.wave #= heap CellChainWave<S, F, R, E>();
         String wk #= this.wave.kernel();
         this.waveCols = 0L;
         if (Raw.serves(wk)) { this.waveCols = 6L * (int64) Device.waveSize() - 1L; }
@@ -62,12 +69,11 @@ public final class CellChainPlan<S, F, V, O, E> implements CellPlan<E> {
 
     public int64 selections() { return 1L; }
 
-    /** How many buffers a run takes: the operands, the column values and the row values the stages read. */
-    public int32 reads() { return this.operands + this.columns + this.rowValues; }
+    /** How many buffers a run takes after `out`: the operands, column values and row values the stages read, then the row outputs `out` is not. */
+    public int32 reads() { return this.operands + this.columns + this.rowValues + this.extra; }
 
     /** Buffer `at` of the `given` a run took, or `b0` when the chain reads fewer. */
-    KernelBuffer<E> pick(int32 at, int32 given, KernelBuffer<E> b0, KernelBuffer<E> b1, KernelBuffer<E> b2, KernelBuffer<E> b3,
-                         KernelBuffer<E> b4, KernelBuffer<E> b5, KernelBuffer<E> b6) {
+    KernelBuffer<E> pick(int32 at, int32 given, KernelBuffer<E> b0, KernelBuffer<E> b1, KernelBuffer<E> b2, KernelBuffer<E> b3, KernelBuffer<E> b4, KernelBuffer<E> b5, KernelBuffer<E> b6, KernelBuffer<E> b7, KernelBuffer<E> b8) {
         if (at >= given) { return b0; }
         if (at == 1) { return b1; }
         if (at == 2) { return b2; }
@@ -75,64 +81,78 @@ public final class CellChainPlan<S, F, V, O, E> implements CellPlan<E> {
         if (at == 4) { return b4; }
         if (at == 5) { return b5; }
         if (at == 6) { return b6; }
+        if (at == 7) { return b7; }
+        if (at == 8) { return b8; }
         return b0;
     }
 
-    void launch(KernelStream s, KernelBuffer<E> out, int64 rows, int64 cols, float32 c, int32 given, KernelBuffer<E> b0, KernelBuffer<E> b1,
-                KernelBuffer<E> b2, KernelBuffer<E> b3, KernelBuffer<E> b4, KernelBuffer<E> b5, KernelBuffer<E> b6) {
+    void launch(KernelStream s, KernelBuffer<E> out, int64 rows, int64 cols, float32 c, int32 given, KernelBuffer<E> b0, KernelBuffer<E> b1, KernelBuffer<E> b2, KernelBuffer<E> b3, KernelBuffer<E> b4, KernelBuffer<E> b5, KernelBuffer<E> b6, KernelBuffer<E> b7, KernelBuffer<E> b8) {
         int32 need = this.reads();
         if (given != need) {
             throw heap XpuLaunchException("CellChain run: the stages read " + need + " buffers (" + this.operands + " operands, " + this.columns
-                + " column values, " + this.rowValues + " row values) and the run was given " + given);
+                + " column values, " + this.rowValues + " row values, " + this.extra + " row outputs after `out`) and the run was given " + given);
         }
         int32 col = this.operands;
         int32 row = this.operands + this.columns;
+        int32 ro = row + this.rowValues;
         KernelBuffer<E> x1 = b0;
         KernelBuffer<E> x2 = b0;
         KernelBuffer<E> c0 = b0;
         KernelBuffer<E> c1 = b0;
         KernelBuffer<E> v0 = b0;
         KernelBuffer<E> v1 = b0;
-        if (this.operands > 1) { x1 = this.pick(1, given, b0, b1, b2, b3, b4, b5, b6); }
-        if (this.operands > 2) { x2 = this.pick(2, given, b0, b1, b2, b3, b4, b5, b6); }
-        if (this.columns > 0) { c0 = this.pick(col, given, b0, b1, b2, b3, b4, b5, b6); }
-        if (this.columns > 1) { c1 = this.pick(col + 1, given, b0, b1, b2, b3, b4, b5, b6); }
-        if (this.rowValues > 0) { v0 = this.pick(row, given, b0, b1, b2, b3, b4, b5, b6); }
-        if (this.rowValues > 1) { v1 = this.pick(row + 1, given, b0, b1, b2, b3, b4, b5, b6); }
-        if (this.byRows) { this.serial.runOn(s, out, b0, x1, x2, c0, c1, v0, v1, (uint32) rows, (uint32) cols, c); return; }
-        if (cols <= this.waveCols) { this.wave.runOn(s, out, b0, x1, x2, c0, c1, v0, v1, (uint32) rows, (uint32) cols, c); return; }
-        this.group.runOn(s, out, b0, x1, x2, c0, c1, v0, v1, (uint32) rows, (uint32) cols, c);
+        KernelBuffer<E> o0 = out;
+        KernelBuffer<E> o1 = out;
+        if (this.operands > 1) { x1 = this.pick(1, given, b0, b1, b2, b3, b4, b5, b6, b7, b8); }
+        if (this.operands > 2) { x2 = this.pick(2, given, b0, b1, b2, b3, b4, b5, b6, b7, b8); }
+        if (this.columns > 0) { c0 = this.pick(col, given, b0, b1, b2, b3, b4, b5, b6, b7, b8); }
+        if (this.columns > 1) { c1 = this.pick(col + 1, given, b0, b1, b2, b3, b4, b5, b6, b7, b8); }
+        if (this.rowValues > 0) { v0 = this.pick(row, given, b0, b1, b2, b3, b4, b5, b6, b7, b8); }
+        if (this.rowValues > 1) { v1 = this.pick(row + 1, given, b0, b1, b2, b3, b4, b5, b6, b7, b8); }
+        if (this.rowOuts > this.extra) {
+            if (this.rowOuts > 1) { o1 = this.pick(ro, given, b0, b1, b2, b3, b4, b5, b6, b7, b8); }
+        } else {
+            if (this.rowOuts > 0) { o0 = this.pick(ro, given, b0, b1, b2, b3, b4, b5, b6, b7, b8); }
+            if (this.rowOuts > 1) { o1 = this.pick(ro + 1, given, b0, b1, b2, b3, b4, b5, b6, b7, b8); }
+        }
+        if (this.byRows) { this.serial.runOn(s, out, b0, x1, x2, c0, c1, v0, v1, o0, o1, (uint32) rows, (uint32) cols, c); return; }
+        if (cols <= this.waveCols) { this.wave.runOn(s, out, b0, x1, x2, c0, c1, v0, v1, o0, o1, (uint32) rows, (uint32) cols, c); return; }
+        this.group.runOn(s, out, b0, x1, x2, c0, c1, v0, v1, o0, o1, (uint32) rows, (uint32) cols, c);
     }
 
     public void run(KernelStream s, KernelBuffer<E> out, int64 rows, int64 cols, float32 c, KernelBuffer<E> b0) {
-        this.launch(s, out, rows, cols, c, 1, b0, b0, b0, b0, b0, b0, b0);
+        this.launch(s, out, rows, cols, c, 1, b0, b0, b0, b0, b0, b0, b0, b0, b0);
     }
 
     public void run(KernelStream s, KernelBuffer<E> out, int64 rows, int64 cols, float32 c, KernelBuffer<E> b0, KernelBuffer<E> b1) {
-        this.launch(s, out, rows, cols, c, 2, b0, b1, b0, b0, b0, b0, b0);
+        this.launch(s, out, rows, cols, c, 2, b0, b1, b0, b0, b0, b0, b0, b0, b0);
     }
 
     public void run(KernelStream s, KernelBuffer<E> out, int64 rows, int64 cols, float32 c, KernelBuffer<E> b0, KernelBuffer<E> b1, KernelBuffer<E> b2) {
-        this.launch(s, out, rows, cols, c, 3, b0, b1, b2, b0, b0, b0, b0);
+        this.launch(s, out, rows, cols, c, 3, b0, b1, b2, b0, b0, b0, b0, b0, b0);
     }
 
-    public void run(KernelStream s, KernelBuffer<E> out, int64 rows, int64 cols, float32 c, KernelBuffer<E> b0, KernelBuffer<E> b1, KernelBuffer<E> b2,
-                    KernelBuffer<E> b3) {
-        this.launch(s, out, rows, cols, c, 4, b0, b1, b2, b3, b0, b0, b0);
+    public void run(KernelStream s, KernelBuffer<E> out, int64 rows, int64 cols, float32 c, KernelBuffer<E> b0, KernelBuffer<E> b1, KernelBuffer<E> b2, KernelBuffer<E> b3) {
+        this.launch(s, out, rows, cols, c, 4, b0, b1, b2, b3, b0, b0, b0, b0, b0);
     }
 
-    public void run(KernelStream s, KernelBuffer<E> out, int64 rows, int64 cols, float32 c, KernelBuffer<E> b0, KernelBuffer<E> b1, KernelBuffer<E> b2,
-                    KernelBuffer<E> b3, KernelBuffer<E> b4) {
-        this.launch(s, out, rows, cols, c, 5, b0, b1, b2, b3, b4, b0, b0);
+    public void run(KernelStream s, KernelBuffer<E> out, int64 rows, int64 cols, float32 c, KernelBuffer<E> b0, KernelBuffer<E> b1, KernelBuffer<E> b2, KernelBuffer<E> b3, KernelBuffer<E> b4) {
+        this.launch(s, out, rows, cols, c, 5, b0, b1, b2, b3, b4, b0, b0, b0, b0);
     }
 
-    public void run(KernelStream s, KernelBuffer<E> out, int64 rows, int64 cols, float32 c, KernelBuffer<E> b0, KernelBuffer<E> b1, KernelBuffer<E> b2,
-                    KernelBuffer<E> b3, KernelBuffer<E> b4, KernelBuffer<E> b5) {
-        this.launch(s, out, rows, cols, c, 6, b0, b1, b2, b3, b4, b5, b0);
+    public void run(KernelStream s, KernelBuffer<E> out, int64 rows, int64 cols, float32 c, KernelBuffer<E> b0, KernelBuffer<E> b1, KernelBuffer<E> b2, KernelBuffer<E> b3, KernelBuffer<E> b4, KernelBuffer<E> b5) {
+        this.launch(s, out, rows, cols, c, 6, b0, b1, b2, b3, b4, b5, b0, b0, b0);
     }
 
-    public void run(KernelStream s, KernelBuffer<E> out, int64 rows, int64 cols, float32 c, KernelBuffer<E> b0, KernelBuffer<E> b1, KernelBuffer<E> b2,
-                    KernelBuffer<E> b3, KernelBuffer<E> b4, KernelBuffer<E> b5, KernelBuffer<E> b6) {
-        this.launch(s, out, rows, cols, c, 7, b0, b1, b2, b3, b4, b5, b6);
+    public void run(KernelStream s, KernelBuffer<E> out, int64 rows, int64 cols, float32 c, KernelBuffer<E> b0, KernelBuffer<E> b1, KernelBuffer<E> b2, KernelBuffer<E> b3, KernelBuffer<E> b4, KernelBuffer<E> b5, KernelBuffer<E> b6) {
+        this.launch(s, out, rows, cols, c, 7, b0, b1, b2, b3, b4, b5, b6, b0, b0);
+    }
+
+    public void run(KernelStream s, KernelBuffer<E> out, int64 rows, int64 cols, float32 c, KernelBuffer<E> b0, KernelBuffer<E> b1, KernelBuffer<E> b2, KernelBuffer<E> b3, KernelBuffer<E> b4, KernelBuffer<E> b5, KernelBuffer<E> b6, KernelBuffer<E> b7) {
+        this.launch(s, out, rows, cols, c, 8, b0, b1, b2, b3, b4, b5, b6, b7, b0);
+    }
+
+    public void run(KernelStream s, KernelBuffer<E> out, int64 rows, int64 cols, float32 c, KernelBuffer<E> b0, KernelBuffer<E> b1, KernelBuffer<E> b2, KernelBuffer<E> b3, KernelBuffer<E> b4, KernelBuffer<E> b5, KernelBuffer<E> b6, KernelBuffer<E> b7, KernelBuffer<E> b8) {
+        this.launch(s, out, rows, cols, c, 9, b0, b1, b2, b3, b4, b5, b6, b7, b8);
     }
 }

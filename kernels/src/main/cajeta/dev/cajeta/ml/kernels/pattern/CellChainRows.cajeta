@@ -8,9 +8,10 @@ import cajeta.xpu.Vector;
 
 /**
  * Chain over cells, cpu form: a work item owns a row and keeps sixteen lane partials, lane `i % 16` taking element
- * `i`, joined as `l` with `l + m` for m = 8 to 1. Not the GPU forms' shape, so the chain's order must allow a device's own.
+ * `i`, joined as `l` with `l + m` for m = 8 to 1, then writes the row stage `R`'s values. Not the GPU forms' shape, so the chain's
+ * order must allow a device's own.
  */
-public final class CellChainRows<S, F, E> {
+public final class CellChainRows<S, F, R, E> {
     public CellChainRows() { return; }
 
     /** The reduce stage's lift of element `i` of the row at `base`. */
@@ -37,15 +38,15 @@ public final class CellChainRows<S, F, E> {
 
     @Kernel(targets = {"cpu"})
     public static void rows(KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2,
-                            KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, uint32 nrows, uint32 cols, float32 c) {
+                            KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> o0, KernelBuffer<E> o1, uint32 nrows, uint32 cols, float32 c) {
         uint32 r = KernelThread.globalIdX();
         if (r < nrows) {
             int64 base = (int64) r * (int64) cols;
             int64 end = (int64) cols;
             float32 r0 = 0.0f;
             float32 r1 = 0.0f;
-            if (S.rowValues() > 0 || F.rowValues() > 0) { r0 = (float32) v0[r]; }
-            if (S.rowValues() > 1 || F.rowValues() > 1) { r1 = (float32) v1[r]; }
+            if (S.rowValues() > 0 || F.rowValues() > 0 || R.rowValues() > 0) { r0 = (float32) v0[r]; }
+            if (S.rowValues() > 1 || F.rowValues() > 1 || R.rowValues() > 1) { r1 = (float32) v1[r]; }
             Vector<float32,4> id = S.identity();
             Vector<float32,16> px = heap Vector<float32,16>(id.x, id.x, id.x, id.x, id.x, id.x, id.x, id.x, id.x, id.x, id.x, id.x, id.x, id.x, id.x, id.x);
             Vector<float32,16> py = heap Vector<float32,16>(id.y, id.y, id.y, id.y, id.y, id.y, id.y, id.y, id.y, id.y, id.y, id.y, id.y, id.y, id.y, id.y);
@@ -103,8 +104,39 @@ public final class CellChainRows<S, F, E> {
             Vector<float32,4> w1 = S.combine(u1, u5);
             Vector<float32,4> w2 = S.combine(u2, u6);
             Vector<float32,4> w3 = S.combine(u3, u7);
-            Vector<float32,4> p = F.scale(S.combine(S.combine(w0, w2), S.combine(w1, w3)), cols, c);
+            Vector<float32,4> res = S.combine(S.combine(w0, w2), S.combine(w1, w3));
+            if (R.outputs() > 0) {
+                Vector<float32,4> rbound = Cells.of(0.0f, 0.0f, r0, r1);
+                float32 q0 = 0.0f;
+                float32 q1 = 0.0f;
+                float32 q2 = 0.0f;
+                if (R.operands() > 0) {
+                    uint32 at = R.pick(rbound, cols);
+                    if (at < cols) {
+                        q0 = (float32) x0[base + (int64) at];
+                        if (R.operands() > 1) { q1 = (float32) x1[base + (int64) at]; }
+                        if (R.operands() > 2) { q2 = (float32) x2[base + (int64) at]; }
+                    }
+                }
+                Vector<float32,4> rcell = Cells.of(q0, q1, q2);
+                Vector<float32,4> rv0 = R.values(rcell, rbound, res, Cells.zero(), cols, c, 0);
+                uint32 rw0 = (uint32) R.width(0);
+                o0[r * rw0] = (E) rv0.x;
+                if (R.width(0) > 1) { o0[r * rw0 + 1] = (E) rv0.y; }
+                if (R.width(0) > 2) { o0[r * rw0 + 2] = (E) rv0.z; }
+                if (R.width(0) > 3) { o0[r * rw0 + 3] = (E) rv0.w; }
+                if (R.outputs() > 1) {
+                    Vector<float32,4> rv1 = R.values(rcell, rbound, res, Cells.zero(), cols, c, 1);
+                    uint32 rw1 = (uint32) R.width(1);
+                    o1[r * rw1] = (E) rv1.x;
+                    if (R.width(1) > 1) { o1[r * rw1 + 1] = (E) rv1.y; }
+                    if (R.width(1) > 2) { o1[r * rw1 + 2] = (E) rv1.z; }
+                    if (R.width(1) > 3) { o1[r * rw1 + 3] = (E) rv1.w; }
+                }
+            }
+            Vector<float32,4> p = F.scale(res, cols, c);
             int64 j = 0L;
+            if (R.elements() == 0) { j = end; }
             while (j < end) {
                 float32 a0 = (float32) x0[base + j];
                 float32 a1 = 0.0f;
@@ -125,7 +157,7 @@ public final class CellChainRows<S, F, E> {
 
     /** `rows` rows of `cols`; queued on `s`. */
     public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2,
-                      KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, uint32 nrows, uint32 cols, float32 c) {
-        rows.launch(s, grid: [nrows], block: [1])(out, x0, x1, x2, c0, c1, v0, v1, nrows, cols, c);
+                      KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> o0, KernelBuffer<E> o1, uint32 nrows, uint32 cols, float32 c) {
+        rows.launch(s, grid: [nrows], block: [1])(out, x0, x1, x2, c0, c1, v0, v1, o0, o1, nrows, cols, c);
     }
 }

@@ -1445,7 +1445,7 @@ public final class Ops {
             int64 d = x.shapeAt(x.ndim() - 1);
             int64 rows = x.size() / d;
             Tensor<E> out #= Ewise.deviceLike<E>(x);
-            Norm.layerSaved<E>(out.deviceView("layerNorm"), mean.deviceView("layerNorm"), invstd.deviceView("layerNorm"),
+            DevicePlans.layerSaved(out.deviceView("layerNorm"), mean.deviceView("layerNorm"), invstd.deviceView("layerNorm"),
                 x.deviceView("layerNorm"), gamma.deviceView("layerNorm"), beta.deviceView("layerNorm"), rows, d, (float32) eps);
             return #out;
         }
@@ -1553,7 +1553,7 @@ public final class Ops {
             int64[] sh = [1];
             Tensor<E> rowLoss #= Ewise.deviceOf<E>(rs);
             Tensor<E> out #= Ewise.deviceOf<E>(sh);
-            Act.crossEntropyRows<E>(lse.deviceView("crossEntropy"), rowLoss.deviceView("crossEntropy"), logits.deviceView("crossEntropy"), targets.deviceView("crossEntropy"), rows, cls);
+            DevicePlans.crossEntropyRows(lse.deviceView("crossEntropy"), rowLoss.deviceView("crossEntropy"), logits.deviceView("crossEntropy"), targets.deviceView("crossEntropy"), rows, cls);
             // No sync: the row-loss temporary goes back to the device block cache, and its next
             // use is ordered after this launch on the same stream (spela-kernels 2.1.1).
             Loss.meanOf<E>(out.deviceView("crossEntropy"), rowLoss.deviceView("crossEntropy"), rows);
@@ -1626,7 +1626,7 @@ public final class Ops {
             int64 rows = a.size() / d;
             int64[] rs = [rows];
             Tensor<E> out #= Ewise.deviceOf<E>(rs);
-            Loss.cosineRows<E>(out.deviceView("cosineSim"), cache.deviceView("cosineSim"), a.deviceView("cosineSim"), b.deviceView("cosineSim"), rows, d, (float32) eps);
+            DevicePlans.cosineRows(out.deviceView("cosineSim"), cache.deviceView("cosineSim"), a.deviceView("cosineSim"), b.deviceView("cosineSim"), rows, d, (float32) eps);
             return #out;
         }
         return StructKernels.cosineSim<E>(a, b, eps, cache);

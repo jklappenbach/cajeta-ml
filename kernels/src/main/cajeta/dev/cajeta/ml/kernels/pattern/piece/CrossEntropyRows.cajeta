@@ -1,0 +1,42 @@
+package dev.cajeta.ml.kernels.pattern.piece;
+
+import cajeta.lang.Math;
+import cajeta.xpu.Vector;
+import dev.cajeta.ml.kernels.pattern.Cells;
+
+/** Row stage of the cross-entropy rows: each row's log-sum-exp, then its loss at the target, NaN for a target outside the row. */
+public final class CrossEntropyRows {
+    public CrossEntropyRows() { return; }
+
+    @Device
+    public static int32 outputs() { return 2; }
+
+    @Device
+    public static int32 elements() { return 0; }
+
+    @Device
+    public static int32 operands() { return 1; }
+
+    /** The place in the row of the cell this stage reads, `n` for none. */
+    @Device
+    public static uint32 pick(Vector<float32,4> bound, uint32 n) {
+        if (bound.z >= 0.0f && bound.z < (float32) n) { return (uint32) bound.z; }
+        return n;
+    }
+
+    @Device
+    public static int32 rowValues() { return 1; }
+
+    @Device
+    public static int32 width(int32 k) { return 1; }
+
+    @Device
+    public static Vector<float32,4> values(Vector<float32,4> cell, Vector<float32,4> bound, Vector<float32,4> first, Vector<float32,4> second, uint32 n, float32 c, int32 k) {
+        float32 lse = first.x + Math.log(second.x);
+        if (k == 0) { return Cells.of(lse); }
+        float32 tf = bound.z;
+        float32 loss = 0.0f / 0.0f;
+        if (tf >= 0.0f && tf < (float32) n) { loss = lse - cell.x; }
+        return Cells.of(loss);
+    }
+}

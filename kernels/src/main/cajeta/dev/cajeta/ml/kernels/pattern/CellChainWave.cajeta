@@ -11,10 +11,10 @@ import cajeta.xpu.Workgroup;
 /**
  * Chain over cells, wave form for short rows: a workgroup owns eight rows and a wave owns a
  * row, with no barrier. A lane strides its row for the reduce stage `S`, four elements a load when the row is a
- * whole number of four-wide steps across the wave; the lanes join by the wave's own sum when `S.sums()` says the
- * combine is one, else as `l` with `l ^ m` for m = width / 2 to 1. `Act.softmaxBack`'s wave branch.
+ * whole number of four-wide steps across the wave; the lanes join by the wave's own sum or max when
+ * `S.joins()` names one, else as `l` with `l ^ m` for m = width / 2 to 1. `Act.softmaxBack`'s wave branch.
  */
-public final class CellChainWave<S, F, E> {
+public final class CellChainWave<S, F, R, E> {
     public CellChainWave() { return; }
 
     /** The partials of the lane `m` away. */
@@ -43,9 +43,22 @@ public final class CellChainWave<S, F, E> {
         return Cells.of(sx, sy, sz, sw);
     }
 
+    /** The first `parts` partials, each the largest over the wave. */
+    @Device
+    static Vector<float32,4> largest(Vector<float32,4> a, int32 parts) {
+        float32 sx = Wave.reduceMaxF32(a.x);
+        float32 sy = 0.0f;
+        float32 sz = 0.0f;
+        float32 sw = 0.0f;
+        if (parts > 1) { sy = Wave.reduceMaxF32(a.y); }
+        if (parts > 2) { sz = Wave.reduceMaxF32(a.z); }
+        if (parts > 3) { sw = Wave.reduceMaxF32(a.w); }
+        return Cells.of(sx, sy, sz, sw);
+    }
+
     @Kernel(targets = {"gpu"})
     public static void wave(KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2,
-                            KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, uint32 rows, uint32 cols, float32 c) {
+                            KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> o0, KernelBuffer<E> o1, uint32 rows, uint32 cols, float32 c) {
         uint32 lane = KernelThread.x();
         uint32 width = Wave.width();
         uint32 first = Workgroup.x() * 8;
@@ -63,8 +76,8 @@ public final class CellChainWave<S, F, E> {
             uint32 base = row * cols;
             float32 r0 = 0.0f;
             float32 r1 = 0.0f;
-            if (S.rowValues() > 0 || F.rowValues() > 0) { r0 = (float32) v0[row]; }
-            if (S.rowValues() > 1 || F.rowValues() > 1) { r1 = (float32) v1[row]; }
+            if (S.rowValues() > 0 || F.rowValues() > 0 || R.rowValues() > 0) { r0 = (float32) v0[row]; }
+            if (S.rowValues() > 1 || F.rowValues() > 1 || R.rowValues() > 1) { r1 = (float32) v1[row]; }
             Vector<float32,4> acc = S.identity();
             if (quads) {
                 uint32 i4 = wl * 4;
@@ -100,14 +113,46 @@ public final class CellChainWave<S, F, E> {
                     i = i + width;
                 }
             }
-            if (S.sums() == 1) {
+            if (S.joins() == 1) {
                 acc = CellChainWave.summed(acc);
+            } else if (S.joins() == 2) {
+                acc = CellChainWave.largest(acc, S.partials());
             } else {
                 uint32 m = width / 2;
                 while (m > 0) { acc = S.combine(acc, CellChainWave.across(acc, m)); m = m / 2; }
             }
+            if (R.outputs() > 0 && live && wl == 0) {
+                Vector<float32,4> rbound = Cells.of(0.0f, 0.0f, r0, r1);
+                float32 q0 = 0.0f;
+                float32 q1 = 0.0f;
+                float32 q2 = 0.0f;
+                if (R.operands() > 0) {
+                    uint32 at = R.pick(rbound, cols);
+                    if (at < cols) {
+                        q0 = (float32) x0[base + at];
+                        if (R.operands() > 1) { q1 = (float32) x1[base + at]; }
+                        if (R.operands() > 2) { q2 = (float32) x2[base + at]; }
+                    }
+                }
+                Vector<float32,4> rcell = Cells.of(q0, q1, q2);
+                Vector<float32,4> rv0 = R.values(rcell, rbound, acc, Cells.zero(), cols, c, 0);
+                uint32 rw0 = (uint32) R.width(0);
+                o0[row * rw0] = (E) rv0.x;
+                if (R.width(0) > 1) { o0[row * rw0 + 1] = (E) rv0.y; }
+                if (R.width(0) > 2) { o0[row * rw0 + 2] = (E) rv0.z; }
+                if (R.width(0) > 3) { o0[row * rw0 + 3] = (E) rv0.w; }
+                if (R.outputs() > 1) {
+                    Vector<float32,4> rv1 = R.values(rcell, rbound, acc, Cells.zero(), cols, c, 1);
+                    uint32 rw1 = (uint32) R.width(1);
+                    o1[row * rw1] = (E) rv1.x;
+                    if (R.width(1) > 1) { o1[row * rw1 + 1] = (E) rv1.y; }
+                    if (R.width(1) > 2) { o1[row * rw1 + 2] = (E) rv1.z; }
+                    if (R.width(1) > 3) { o1[row * rw1 + 3] = (E) rv1.w; }
+                }
+            }
             Vector<float32,4> p = F.scale(acc, cols, c);
-            if (live && quads) {
+            boolean put = live && R.elements() == 1;
+            if (put && quads) {
                 uint32 j4 = wl * 4;
                 while (j4 < cols) {
                     Vector<E,4> q0 = x0.vload<4>(base + j4);
@@ -125,7 +170,7 @@ public final class CellChainWave<S, F, E> {
                     out[base + j4 + 3] = (E) F.apply(Cells.of((float32) q0.w, (float32) q1.w, (float32) q2.w), Cells.of((float32) k0.w, (float32) k1.w, r0, r1), p, (int64) (j4 + 3));
                     j4 = j4 + 4 * width;
                 }
-            } else if (live) {
+            } else if (put) {
                 uint32 j = wl;
                 while (j < cols) {
                     float32 a0 = (float32) x0[base + j];
@@ -149,7 +194,7 @@ public final class CellChainWave<S, F, E> {
 
     /** `rows` rows of `cols`; queued on `s`. */
     public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2,
-                      KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, uint32 rows, uint32 cols, float32 c) {
-        wave.launch(s, grid: [(rows + 7) / 8], block: [256])(out, x0, x1, x2, c0, c1, v0, v1, rows, cols, c);
+                      KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> o0, KernelBuffer<E> o1, uint32 rows, uint32 cols, float32 c) {
+        wave.launch(s, grid: [(rows + 7) / 8], block: [256])(out, x0, x1, x2, c0, c1, v0, v1, o0, o1, rows, cols, c);
     }
 }

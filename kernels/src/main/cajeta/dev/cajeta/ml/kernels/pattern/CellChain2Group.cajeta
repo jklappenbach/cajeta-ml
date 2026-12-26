@@ -1,0 +1,166 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.Barrier;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Shared;
+import cajeta.xpu.Vector;
+import cajeta.xpu.Workgroup;
+
+/**
+ * Two-stage chain over cells, GPU workgroup form for any row: 256 lanes own a row and stride it once a stage and once
+ * for the finish; each stage joins its partials in shared memory as `l` with `l + m` for m = 128 to 1. Lane 0 writes the
+ * row stage's values.
+ */
+public final class CellChain2Group<S1, S2, F, R, E> {
+    public CellChain2Group() { return; }
+
+    /** The cell at place `at` of the operands. */
+    @Device
+    static Vector<float32,4> cell(KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, uint32 at) {
+        float32 a0 = (float32) x0[at];
+        float32 a1 = 0.0f;
+        float32 a2 = 0.0f;
+        if (S1.operands() > 1 || S2.operands() > 1 || F.operands() > 1) { a1 = (float32) x1[at]; }
+        if (S1.operands() > 2 || S2.operands() > 2 || F.operands() > 2) { a2 = (float32) x2[at]; }
+        return Cells.of(a0, a1, a2);
+    }
+
+    /** The column values at `i` with the row's values. */
+    @Device
+    static Vector<float32,4> bound(KernelBuffer<E> c0, KernelBuffer<E> c1, float32 r0, float32 r1, uint32 i) {
+        float32 k0 = 0.0f;
+        float32 k1 = 0.0f;
+        if (S1.columns() > 0 || S2.columns() > 0 || F.columns() > 0) { k0 = (float32) c0[i]; }
+        if (S1.columns() > 1 || S2.columns() > 1 || F.columns() > 1) { k1 = (float32) c1[i]; }
+        return Cells.of(k0, k1, r0, r1);
+    }
+
+    /** The first `parts` of four values as partials. */
+    @Device
+    static Vector<float32,4> four(float32 a, float32 b, float32 c, float32 d, int32 parts) {
+        float32 y = 0.0f;
+        float32 z = 0.0f;
+        float32 w = 0.0f;
+        if (parts > 1) { y = b; }
+        if (parts > 2) { z = c; }
+        if (parts > 3) { w = d; }
+        return Cells.of(a, y, z, w);
+    }
+
+    @Kernel(targets = {"gpu"})
+    public static void group(KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2,
+                             KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> o0, KernelBuffer<E> o1, uint32 cols, float32 c) {
+        Shared<float32> pa = shared float32[256];
+        Shared<float32> pb = shared float32[256];
+        Shared<float32> pc = shared float32[256];
+        Shared<float32> pd = shared float32[256];
+        uint32 lane = KernelThread.x();
+        uint32 row = Workgroup.x();
+        uint32 base = row * cols;
+        float32 r0 = 0.0f;
+        float32 r1 = 0.0f;
+        if (S1.rowValues() > 0 || S2.rowValues() > 0 || F.rowValues() > 0 || R.rowValues() > 0) { r0 = (float32) v0[row]; }
+        if (S1.rowValues() > 1 || S2.rowValues() > 1 || F.rowValues() > 1 || R.rowValues() > 1) { r1 = (float32) v1[row]; }
+        uint32 m = 0;
+        Vector<float32,4> acc = S1.identity();
+        uint32 i = lane;
+        while (i < cols) {
+            acc = S1.combine(acc, S1.lift(CellChain2Group.cell(x0, x1, x2, base + i), CellChain2Group.bound(c0, c1, r0, r1, i), (int64) i));
+            i = i + 256;
+        }
+        pa[lane] = acc.x;
+        if (S1.partials() > 1) { pb[lane] = acc.y; }
+        if (S1.partials() > 2) { pc[lane] = acc.z; }
+        if (S1.partials() > 3) { pd[lane] = acc.w; }
+        Barrier.workgroup();
+        m = 128;
+        while (m > 0) {
+            if (lane < m) {
+                Vector<float32,4> jn = S1.combine(CellChain2Group.four(pa[lane], pb[lane], pc[lane], pd[lane], S1.partials()),
+                    CellChain2Group.four(pa[lane + m], pb[lane + m], pc[lane + m], pd[lane + m], S1.partials()));
+                pa[lane] = jn.x;
+                if (S1.partials() > 1) { pb[lane] = jn.y; }
+                if (S1.partials() > 2) { pc[lane] = jn.z; }
+                if (S1.partials() > 3) { pd[lane] = jn.w; }
+            }
+            Barrier.workgroup();
+            m = m / 2;
+        }
+        Vector<float32,4> first = S1.settle(CellChain2Group.four(pa[0], pb[0], pc[0], pd[0], S1.partials()), cols, c);
+        Barrier.workgroup();
+        acc = S2.identity();
+        i = lane;
+        while (i < cols) {
+            acc = S2.combine(acc, S2.lift(CellChain2Group.cell(x0, x1, x2, base + i), CellChain2Group.bound(c0, c1, r0, r1, i), first, (int64) i));
+            i = i + 256;
+        }
+        pa[lane] = acc.x;
+        if (S2.partials() > 1) { pb[lane] = acc.y; }
+        if (S2.partials() > 2) { pc[lane] = acc.z; }
+        if (S2.partials() > 3) { pd[lane] = acc.w; }
+        Barrier.workgroup();
+        m = 128;
+        while (m > 0) {
+            if (lane < m) {
+                Vector<float32,4> jn = S2.combine(CellChain2Group.four(pa[lane], pb[lane], pc[lane], pd[lane], S2.partials()),
+                    CellChain2Group.four(pa[lane + m], pb[lane + m], pc[lane + m], pd[lane + m], S2.partials()));
+                pa[lane] = jn.x;
+                if (S2.partials() > 1) { pb[lane] = jn.y; }
+                if (S2.partials() > 2) { pc[lane] = jn.z; }
+                if (S2.partials() > 3) { pd[lane] = jn.w; }
+            }
+            Barrier.workgroup();
+            m = m / 2;
+        }
+        Vector<float32,4> second = CellChain2Group.four(pa[0], pb[0], pc[0], pd[0], S2.partials());
+        if (R.outputs() > 0 && lane == 0) {
+            Vector<float32,4> rbound = Cells.of(0.0f, 0.0f, r0, r1);
+            float32 q0 = 0.0f;
+            float32 q1 = 0.0f;
+            float32 q2 = 0.0f;
+            if (R.operands() > 0) {
+                uint32 at = R.pick(rbound, cols);
+                if (at < cols) {
+                    q0 = (float32) x0[base + at];
+                    if (R.operands() > 1) { q1 = (float32) x1[base + at]; }
+                    if (R.operands() > 2) { q2 = (float32) x2[base + at]; }
+                }
+            }
+            Vector<float32,4> rcell = Cells.of(q0, q1, q2);
+            Vector<float32,4> rv0 = R.values(rcell, rbound, first, second, cols, c, 0);
+            uint32 rw0 = (uint32) R.width(0);
+            o0[row * rw0] = (E) rv0.x;
+            if (R.width(0) > 1) { o0[row * rw0 + 1] = (E) rv0.y; }
+            if (R.width(0) > 2) { o0[row * rw0 + 2] = (E) rv0.z; }
+            if (R.width(0) > 3) { o0[row * rw0 + 3] = (E) rv0.w; }
+            if (R.outputs() > 1) {
+                Vector<float32,4> rv1 = R.values(rcell, rbound, first, second, cols, c, 1);
+                uint32 rw1 = (uint32) R.width(1);
+                o1[row * rw1] = (E) rv1.x;
+                if (R.width(1) > 1) { o1[row * rw1 + 1] = (E) rv1.y; }
+                if (R.width(1) > 2) { o1[row * rw1 + 2] = (E) rv1.z; }
+                if (R.width(1) > 3) { o1[row * rw1 + 3] = (E) rv1.w; }
+            }
+        }
+        Vector<float32,4> p = F.scale(first, second, cols, c);
+        uint32 j = lane;
+        if (R.elements() == 0) { j = cols; }
+        while (j < cols) {
+            Vector<float32,4> at = CellChain2Group.cell(x0, x1, x2, base + j);
+            Vector<float32,4> bd = CellChain2Group.bound(c0, c1, r0, r1, j);
+            out[base + j] = (E) F.apply(at, bd, S2.lift(at, bd, first, (int64) j), p, (int64) j);
+            j = j + 256;
+        }
+    }
+
+    public #String kernel() { return "" + group.registeredName(); }
+
+    /** `rows` rows of `cols`; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2,
+                      KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> o0, KernelBuffer<E> o1, uint32 rows, uint32 cols, float32 c) {
+        group.launch(s, grid: [rows], block: [256])(out, x0, x1, x2, c0, c1, v0, v1, o0, o1, cols, c);
+    }
+}

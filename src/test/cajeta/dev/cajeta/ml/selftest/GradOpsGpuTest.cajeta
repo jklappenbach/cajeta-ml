@@ -2,6 +2,8 @@ package dev.cajeta.ml.selftest;
 
 import cajeta.lang.System;
 import cajeta.math.Tensor;
+import cajeta.xpu.Device;
+import dev.cajeta.ml.grad.DevicePlans;
 import dev.cajeta.unit.Assert;
 import dev.cajeta.ml.MlException;
 import dev.cajeta.ml.grad.Op;
@@ -290,7 +292,11 @@ public class GradOpsGpuTest {
         Tensor<float32> lmD #= Ops.zerosOn<float32>(rs, ld);
         Tensor<float32> liD #= Ops.zerosOn<float32>(rs, ld);
         Tensor<float32> ly #= Ops.layerNorm<float32>(l, lg, lb, 0.00001, lm, li);
+        int64 handLayer = Device.kernelLaunchCount("layernormSaved_float32");
+        int64 ranLayer = DevicePlans.runs();
         Tensor<float32> lyD #= Ops.layerNorm<float32>(ld, lgd, lbd, 0.00001, lmD, liD);
+        Assert.equals(handLayer, Device.kernelLaunchCount("layernormSaved_float32"));
+        Assert.isTrue(DevicePlans.runs() > ranLayer);
         GradOpsGpuTest.same("layerNorm", ly, lyD);
         GradOpsGpuTest.same("layerNorm mean", lm, lmD);
         GradOpsGpuTest.same("layerNorm invstd", li, liD);
@@ -325,7 +331,11 @@ public class GradOpsGpuTest {
         Tensor<float32> lse #= Tensor.zeros<float32>(ts);
         Tensor<float32> lseD #= Ops.zerosOn<float32>(ts, logitsD);
         Tensor<float32> ce #= Ops.crossEntropy<float32>(logits, tg, lse);
+        int64 handRows = Device.kernelLaunchCount("crossEntropyRow_float32");
+        int64 ranRows = DevicePlans.runs();
         Tensor<float32> ceD #= Ops.crossEntropy<float32>(logitsD, tgD, lseD);
+        Assert.equals(handRows, Device.kernelLaunchCount("crossEntropyRow_float32"));
+        Assert.isTrue(DevicePlans.runs() > ranRows);
         GradOpsGpuTest.same("crossEntropy", ce, ceD);
         GradOpsGpuTest.same("crossEntropy lse", lse, lseD);
         Assert.isTrue(Ops.hasGpu(Op.CROSSENTROPY));
@@ -349,7 +359,11 @@ public class GradOpsGpuTest {
         Tensor<float32> cache #= Tensor.zeros<float32>(c3);
         Tensor<float32> cacheD #= Ops.zerosOn<float32>(c3, prD);
         Tensor<float32> cs #= Ops.cosineSim<float32>(pr, tt, 0.00000001, cache);
+        int64 handCosine = Device.kernelLaunchCount("cosine_float32");
+        int64 ranBefore = DevicePlans.runs();
         Tensor<float32> csD #= Ops.cosineSim<float32>(prD, ttD, 0.00000001, cacheD);
+        Assert.equals(handCosine, Device.kernelLaunchCount("cosine_float32"));
+        Assert.isTrue(DevicePlans.runs() > ranBefore);
         GradOpsGpuTest.same("cosineSim", cs, csD);
         GradOpsGpuTest.same("cosineSim cache", cache, cacheD);
         Assert.isTrue(Ops.hasGpu(Op.COSINESIM));

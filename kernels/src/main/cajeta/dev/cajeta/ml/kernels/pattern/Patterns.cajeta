@@ -15,6 +15,12 @@ import dev.cajeta.ml.kernels.pattern.piece.L2BackSums;
 import dev.cajeta.ml.kernels.pattern.piece.L2Scale;
 import dev.cajeta.ml.kernels.pattern.piece.LayerBackOut;
 import dev.cajeta.ml.kernels.pattern.piece.LayerBackSums;
+import dev.cajeta.ml.kernels.pattern.piece.CosineRows;
+import dev.cajeta.ml.kernels.pattern.piece.CrossEntropyRows;
+import dev.cajeta.ml.kernels.pattern.piece.RowExpSum;
+import dev.cajeta.ml.kernels.pattern.piece.CosineSums;
+import dev.cajeta.ml.kernels.pattern.piece.LayerSavedOut;
+import dev.cajeta.ml.kernels.pattern.piece.LayerSavedRows;
 import dev.cajeta.ml.kernels.pattern.piece.Log;
 import dev.cajeta.ml.kernels.pattern.piece.LogSoftBackOut;
 import dev.cajeta.ml.kernels.pattern.piece.LogSoftBackSum;
@@ -36,7 +42,11 @@ import dev.cajeta.ml.kernels.pattern.piece.RmsScale;
 import dev.cajeta.ml.kernels.pattern.piece.Scale;
 import dev.cajeta.ml.kernels.pattern.piece.SoftBackOut;
 import dev.cajeta.ml.kernels.pattern.piece.SoftBackSum;
+import dev.cajeta.ml.kernels.pattern.piece.RowMean;
+import dev.cajeta.ml.kernels.pattern.piece.RowPeakOf;
+import dev.cajeta.ml.kernels.pattern.piece.RowSpread;
 import dev.cajeta.ml.kernels.pattern.piece.SoftmaxOut;
+import dev.cajeta.ml.kernels.pattern.piece.Unmapped;
 import dev.cajeta.ml.kernels.pattern.piece.Sqrt;
 import dev.cajeta.ml.kernels.pattern.piece.Sum;
 import dev.cajeta.ml.kernels.pattern.piece.SumSq;
@@ -60,6 +70,9 @@ public final class Patterns {
     static CellPlan<float32> l2RowsBackPlan;
     static CellPlan<float32> layerNormBackPlan;
     static CellPlan<float32> softmaxBackPlan;
+    static CellPlan<float32> cosineRowsPlan;
+    static CellPlan<float32> layerNormSavedPlan;
+    static CellPlan<float32> crossEntropyRowsPlan;
     static CellPlan<float32> logSoftmaxBackPlan;
     static UnaryPlan<float32> negPlan;
     static UnaryPlan<float32> scalePlan;
@@ -185,7 +198,7 @@ public final class Patterns {
     }
 
     /** The VJP of row L2 normalisation. */
-    public static #CellPlan<float32> l2RowsBack() { return heap CellChainPlan<L2BackSums, L2BackOut, Rows, Stable, float32>(); }
+    public static #CellPlan<float32> l2RowsBack() { return heap CellChainPlan<L2BackSums, L2BackOut, NoRowOutputs, Rows, Stable, float32>(); }
 
     /** `out` = (g - y <g, y>) / max(|x|, eps) for each of `rows` rows of `cols`, `y` the normalised `x`; queued on `s`. */
     public static void l2RowsBack(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, KernelBuffer<float32> y, KernelBuffer<float32> g,
@@ -195,7 +208,7 @@ public final class Patterns {
     }
 
     /** The input VJP of layer normalisation from the saved row statistics. */
-    public static #CellPlan<float32> layerNormBack() { return heap CellChainPlan<LayerBackSums, LayerBackOut, Rows, Stable, float32>(); }
+    public static #CellPlan<float32> layerNormBack() { return heap CellChainPlan<LayerBackSums, LayerBackOut, NoRowOutputs, Rows, Stable, float32>(); }
 
     /** `dx` = the layer norm input VJP of `g` over `rows` rows of `cols` from `x`, the scale `w` and each row's `mean` and `invstd`; queued on `s`. */
     public static void layerNormBack(KernelStream s, KernelBuffer<float32> dx, KernelBuffer<float32> g, KernelBuffer<float32> x, KernelBuffer<float32> w,
@@ -204,10 +217,40 @@ public final class Patterns {
         Patterns.layerNormBackPlan.run(s, dx, rows, cols, 0.0f, g, x, w, mean, invstd);
     }
 
+    /** Layer normalisation that also writes each row's mean and 1 / std. */
+    public static #CellPlan<float32> layerNormSaved() { return heap CellChain2Plan<RowMean, RowSpread, LayerSavedOut, LayerSavedRows, Rows, Stable, float32>(); }
+
+    /** `out` = w (x - mean) / sqrt(var + eps) + b for each of `rows` rows of `cols`, with `mean` and `invstd` a row; queued on `s`. */
+    public static void layerNormSaved(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> mean, KernelBuffer<float32> invstd, KernelBuffer<float32> x,
+                                      KernelBuffer<float32> w, KernelBuffer<float32> b, int64 rows, int64 cols, float32 eps) {
+        if (Patterns.layerNormSavedPlan == null) { Patterns.layerNormSavedPlan #= Patterns.layerNormSaved(); Patterns.made = Patterns.made + 1L; }
+        Patterns.layerNormSavedPlan.run(s, out, rows, cols, eps, x, w, b, mean, invstd);
+    }
+
+    /** Each row's log-sum-exp and its loss at the row's target. */
+    public static #CellPlan<float32> crossEntropyRows() { return heap CellChain2Plan<RowPeakOf, RowExpSum, Unmapped, CrossEntropyRows, Rows, Stable, float32>(); }
+
+    /** `lse` = log sum exp of each of `rows` rows of `cols` and `rowLoss` = lse - x at the row's target, NaN for a target outside the row; queued on `s`. */
+    public static void crossEntropyRows(KernelStream s, KernelBuffer<float32> lse, KernelBuffer<float32> rowLoss, KernelBuffer<float32> x, KernelBuffer<float32> targets,
+                                        int64 rows, int64 cols) {
+        if (Patterns.crossEntropyRowsPlan == null) { Patterns.crossEntropyRowsPlan #= Patterns.crossEntropyRows(); Patterns.made = Patterns.made + 1L; }
+        Patterns.crossEntropyRowsPlan.run(s, lse, rows, cols, 0.0f, x, targets, rowLoss);
+    }
+
+    /** The cosine of two operands a row, with the norms the VJP reads. */
+    public static #CellPlan<float32> cosineRows() { return heap CellChainPlan<CosineSums, Unmapped, CosineRows, Rows, Stable, float32>(); }
+
+    /** `out` = a.b / max(|a| |b|, eps) a row for `rows` rows of `cols`, and `cache` = |a|, |b| and the cosine a row; queued on `s`. */
+    public static void cosineRows(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> cache, KernelBuffer<float32> a, KernelBuffer<float32> b,
+                                  int64 rows, int64 cols, float32 eps) {
+        if (Patterns.cosineRowsPlan == null) { Patterns.cosineRowsPlan #= Patterns.cosineRows(); Patterns.made = Patterns.made + 1L; }
+        Patterns.cosineRowsPlan.run(s, out, rows, cols, eps, a, b, cache);
+    }
+
     /** The VJP of the row softmax, or of the row log-softmax when `logForm`. */
     public static #CellPlan<float32> softmaxBack(boolean logForm) {
-        if (logForm) { return heap CellChainPlan<LogSoftBackSum, LogSoftBackOut, Rows, Stable, float32>(); }
-        return heap CellChainPlan<SoftBackSum, SoftBackOut, Rows, Stable, float32>();
+        if (logForm) { return heap CellChainPlan<LogSoftBackSum, LogSoftBackOut, NoRowOutputs, Rows, Stable, float32>(); }
+        return heap CellChainPlan<SoftBackSum, SoftBackOut, NoRowOutputs, Rows, Stable, float32>();
     }
 
     /** `out` = y (g - <g, y>) for each of `rows` rows of `cols`, `y` the softmax; g - exp(y) sum g when `logForm`, `y` the log-softmax; queued on `s`. */

@@ -4,14 +4,18 @@ package dev.cajeta.ml.kernels.pattern;
  * Chain over cells (kernel-patterns spec 6.5 to 6.14): for each row, the reduce stage `reduce` over the row's cells,
  * then the finish stage `map` once per element with the row's results, in one kernel. A cell is the values of the
  * chain's operands at one element; `bound` holds the column values in x and y and the row values in z and w.
- * `reduce` gives `identity()`, `lift(cell, bound, i)` and `combine(a, b)`, each over up to four partials, and
- * `partials()`, and `sums()`, 1 when `combine` adds partial to partial, which lets a form join lanes with the
- * device's own sum. `map` gives `scale(results, cols, c)`, run once per work item, and `apply(cell, bound, scaled, i)`.
- * Both say what they read with `operands()`, `columns()` and `rowValues()`.
+ * `reduce` gives `identity()`, `lift(cell, bound, i)` and `combine(a, b)`, each over up to four partials, `partials()`,
+ * and `joins()`: 1 when `combine` adds each partial, 2 when it keeps the larger, which lets a form join lanes with the
+ * device's own sum or max, else 0. `map` gives `scale(results, cols, c)`, run once per work item, and
+ * `apply(cell, bound, scaled, i)`. The row stage `rowOutputs` gives `outputs()`, up to two buffers that take `width(k)`
+ * values a row from `values(cell, bound, first, second, cols, c, k)` (`second` is zero here: the chain has one reduce
+ * stage); `pick(bound, cols)`, the place of the one cell a row it reads; and `elements()`, 0 when the chain writes no
+ * output an element, the run's `out` then being the first row output. Every stage says what it reads with `operands()`
+ * and `rowValues()`, and the first two with `columns()`.
  */
-public final class CellChain<reduce, map, layout = Rows, order = Stable, element = float32> {
+public final class CellChain<reduce, map, rowOutputs = NoRowOutputs, layout = Rows, order = Stable, element = float32> {
     public CellChain() { return; }
 
     /** The plan for the active device. */
-    public #CellChainPlan<reduce, map, layout, order, element> prepare() { return heap CellChainPlan<reduce, map, layout, order, element>(); }
+    public #CellChainPlan<reduce, map, rowOutputs, layout, order, element> prepare() { return heap CellChainPlan<reduce, map, rowOutputs, layout, order, element>(); }
 }

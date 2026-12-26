@@ -1,0 +1,238 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Vector;
+
+/**
+ * Two-stage chain over cells, cpu form: a work item owns a row and passes over it once a stage and once for the finish.
+ * A stage keeps sixteen lane partials, lane `i % 16` taking element `i`, joined as `l` with `l + m` for m = 8 to 1. Not
+ * the GPU forms' shape, so the chain's order must allow a device's own.
+ */
+public final class CellChain2Rows<S1, S2, F, R, E> {
+    public CellChain2Rows() { return; }
+
+    /** The cell at place `at` of the operands. */
+    @Device
+    static Vector<float32,4> cell(KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, int64 at) {
+        float32 a0 = (float32) x0[at];
+        float32 a1 = 0.0f;
+        float32 a2 = 0.0f;
+        if (S1.operands() > 1 || S2.operands() > 1 || F.operands() > 1) { a1 = (float32) x1[at]; }
+        if (S1.operands() > 2 || S2.operands() > 2 || F.operands() > 2) { a2 = (float32) x2[at]; }
+        return Cells.of(a0, a1, a2);
+    }
+
+    /** The column values at `i` with the row's values. */
+    @Device
+    static Vector<float32,4> bound(KernelBuffer<E> c0, KernelBuffer<E> c1, float32 r0, float32 r1, int64 i) {
+        float32 k0 = 0.0f;
+        float32 k1 = 0.0f;
+        if (S1.columns() > 0 || S2.columns() > 0 || F.columns() > 0) { k0 = (float32) c0[i]; }
+        if (S1.columns() > 1 || S2.columns() > 1 || F.columns() > 1) { k1 = (float32) c1[i]; }
+        return Cells.of(k0, k1, r0, r1);
+    }
+
+    /** The first stage's lift of element `i` of the row at `base`. */
+    @Device
+    static Vector<float32,4> lifted0(KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, float32 r0, float32 r1, int64 base, int64 i) {
+        return S1.lift(CellChain2Rows.cell(x0, x1, x2, base + i), CellChain2Rows.bound(c0, c1, r0, r1, i), i);
+    }
+
+    /** The second stage's lift of element `i` of the row at `base`. */
+    @Device
+    static Vector<float32,4> lifted1(KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, float32 r0, float32 r1, int64 base, Vector<float32,4> first, int64 i) {
+        return S2.lift(CellChain2Rows.cell(x0, x1, x2, base + i), CellChain2Rows.bound(c0, c1, r0, r1, i), first, i);
+    }
+
+    @Device
+    static Vector<float32,4> one0(Vector<float32,4> acc, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, float32 r0, float32 r1, int64 base, int64 i, int64 end) {
+        if (i < end) { return S1.combine(acc, CellChain2Rows.lifted0(x0, x1, x2, c0, c1, r0, r1, base, i)); }
+        return acc;
+    }
+
+    @Device
+    static Vector<float32,4> one1(Vector<float32,4> acc, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, float32 r0, float32 r1, int64 base, Vector<float32,4> first, int64 i, int64 end) {
+        if (i < end) { return S2.combine(acc, CellChain2Rows.lifted1(x0, x1, x2, c0, c1, r0, r1, base, first, i)); }
+        return acc;
+    }
+
+    @Kernel(targets = {"cpu"})
+    public static void rows(KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2,
+                            KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> o0, KernelBuffer<E> o1, uint32 nrows, uint32 cols, float32 c) {
+        uint32 r = KernelThread.globalIdX();
+        if (r < nrows) {
+            int64 base = (int64) r * (int64) cols;
+            int64 end = (int64) cols;
+            float32 r0 = 0.0f;
+            float32 r1 = 0.0f;
+            if (S1.rowValues() > 0 || S2.rowValues() > 0 || F.rowValues() > 0 || R.rowValues() > 0) { r0 = (float32) v0[r]; }
+            if (S1.rowValues() > 1 || S2.rowValues() > 1 || F.rowValues() > 1 || R.rowValues() > 1) { r1 = (float32) v1[r]; }
+            int64 i = 0L;
+            Vector<float32,4> id0 = S1.identity();
+            Vector<float32,16> px = heap Vector<float32,16>(id0.x, id0.x, id0.x, id0.x, id0.x, id0.x, id0.x, id0.x, id0.x, id0.x, id0.x, id0.x, id0.x, id0.x, id0.x, id0.x);
+            Vector<float32,16> py = heap Vector<float32,16>(id0.y, id0.y, id0.y, id0.y, id0.y, id0.y, id0.y, id0.y, id0.y, id0.y, id0.y, id0.y, id0.y, id0.y, id0.y, id0.y);
+            Vector<float32,16> pz = heap Vector<float32,16>(id0.z, id0.z, id0.z, id0.z, id0.z, id0.z, id0.z, id0.z, id0.z, id0.z, id0.z, id0.z, id0.z, id0.z, id0.z, id0.z);
+            Vector<float32,16> pw = heap Vector<float32,16>(id0.w, id0.w, id0.w, id0.w, id0.w, id0.w, id0.w, id0.w, id0.w, id0.w, id0.w, id0.w, id0.w, id0.w, id0.w, id0.w);
+            i = 0L;
+            while (i + 16L <= end) {
+                Vector<float32,4> j0 = S1.combine(Cells.of(px[0], py[0], pz[0], pw[0]), CellChain2Rows.lifted0(x0, x1, x2, c0, c1, r0, r1, base, i + 0L));
+                Vector<float32,4> j1 = S1.combine(Cells.of(px[1], py[1], pz[1], pw[1]), CellChain2Rows.lifted0(x0, x1, x2, c0, c1, r0, r1, base, i + 1L));
+                Vector<float32,4> j2 = S1.combine(Cells.of(px[2], py[2], pz[2], pw[2]), CellChain2Rows.lifted0(x0, x1, x2, c0, c1, r0, r1, base, i + 2L));
+                Vector<float32,4> j3 = S1.combine(Cells.of(px[3], py[3], pz[3], pw[3]), CellChain2Rows.lifted0(x0, x1, x2, c0, c1, r0, r1, base, i + 3L));
+                Vector<float32,4> j4 = S1.combine(Cells.of(px[4], py[4], pz[4], pw[4]), CellChain2Rows.lifted0(x0, x1, x2, c0, c1, r0, r1, base, i + 4L));
+                Vector<float32,4> j5 = S1.combine(Cells.of(px[5], py[5], pz[5], pw[5]), CellChain2Rows.lifted0(x0, x1, x2, c0, c1, r0, r1, base, i + 5L));
+                Vector<float32,4> j6 = S1.combine(Cells.of(px[6], py[6], pz[6], pw[6]), CellChain2Rows.lifted0(x0, x1, x2, c0, c1, r0, r1, base, i + 6L));
+                Vector<float32,4> j7 = S1.combine(Cells.of(px[7], py[7], pz[7], pw[7]), CellChain2Rows.lifted0(x0, x1, x2, c0, c1, r0, r1, base, i + 7L));
+                Vector<float32,4> j8 = S1.combine(Cells.of(px[8], py[8], pz[8], pw[8]), CellChain2Rows.lifted0(x0, x1, x2, c0, c1, r0, r1, base, i + 8L));
+                Vector<float32,4> j9 = S1.combine(Cells.of(px[9], py[9], pz[9], pw[9]), CellChain2Rows.lifted0(x0, x1, x2, c0, c1, r0, r1, base, i + 9L));
+                Vector<float32,4> j10 = S1.combine(Cells.of(px[10], py[10], pz[10], pw[10]), CellChain2Rows.lifted0(x0, x1, x2, c0, c1, r0, r1, base, i + 10L));
+                Vector<float32,4> j11 = S1.combine(Cells.of(px[11], py[11], pz[11], pw[11]), CellChain2Rows.lifted0(x0, x1, x2, c0, c1, r0, r1, base, i + 11L));
+                Vector<float32,4> j12 = S1.combine(Cells.of(px[12], py[12], pz[12], pw[12]), CellChain2Rows.lifted0(x0, x1, x2, c0, c1, r0, r1, base, i + 12L));
+                Vector<float32,4> j13 = S1.combine(Cells.of(px[13], py[13], pz[13], pw[13]), CellChain2Rows.lifted0(x0, x1, x2, c0, c1, r0, r1, base, i + 13L));
+                Vector<float32,4> j14 = S1.combine(Cells.of(px[14], py[14], pz[14], pw[14]), CellChain2Rows.lifted0(x0, x1, x2, c0, c1, r0, r1, base, i + 14L));
+                Vector<float32,4> j15 = S1.combine(Cells.of(px[15], py[15], pz[15], pw[15]), CellChain2Rows.lifted0(x0, x1, x2, c0, c1, r0, r1, base, i + 15L));
+                px = heap Vector<float32,16>(j0.x, j1.x, j2.x, j3.x, j4.x, j5.x, j6.x, j7.x, j8.x, j9.x, j10.x, j11.x, j12.x, j13.x, j14.x, j15.x);
+                py = heap Vector<float32,16>(j0.y, j1.y, j2.y, j3.y, j4.y, j5.y, j6.y, j7.y, j8.y, j9.y, j10.y, j11.y, j12.y, j13.y, j14.y, j15.y);
+                pz = heap Vector<float32,16>(j0.z, j1.z, j2.z, j3.z, j4.z, j5.z, j6.z, j7.z, j8.z, j9.z, j10.z, j11.z, j12.z, j13.z, j14.z, j15.z);
+                pw = heap Vector<float32,16>(j0.w, j1.w, j2.w, j3.w, j4.w, j5.w, j6.w, j7.w, j8.w, j9.w, j10.w, j11.w, j12.w, j13.w, j14.w, j15.w);
+                i = i + 16L;
+            }
+            Vector<float32,4> t0 = CellChain2Rows.one0(Cells.of(px[0], py[0], pz[0], pw[0]), x0, x1, x2, c0, c1, r0, r1, base, i + 0L, end);
+            Vector<float32,4> t1 = CellChain2Rows.one0(Cells.of(px[1], py[1], pz[1], pw[1]), x0, x1, x2, c0, c1, r0, r1, base, i + 1L, end);
+            Vector<float32,4> t2 = CellChain2Rows.one0(Cells.of(px[2], py[2], pz[2], pw[2]), x0, x1, x2, c0, c1, r0, r1, base, i + 2L, end);
+            Vector<float32,4> t3 = CellChain2Rows.one0(Cells.of(px[3], py[3], pz[3], pw[3]), x0, x1, x2, c0, c1, r0, r1, base, i + 3L, end);
+            Vector<float32,4> t4 = CellChain2Rows.one0(Cells.of(px[4], py[4], pz[4], pw[4]), x0, x1, x2, c0, c1, r0, r1, base, i + 4L, end);
+            Vector<float32,4> t5 = CellChain2Rows.one0(Cells.of(px[5], py[5], pz[5], pw[5]), x0, x1, x2, c0, c1, r0, r1, base, i + 5L, end);
+            Vector<float32,4> t6 = CellChain2Rows.one0(Cells.of(px[6], py[6], pz[6], pw[6]), x0, x1, x2, c0, c1, r0, r1, base, i + 6L, end);
+            Vector<float32,4> t7 = CellChain2Rows.one0(Cells.of(px[7], py[7], pz[7], pw[7]), x0, x1, x2, c0, c1, r0, r1, base, i + 7L, end);
+            Vector<float32,4> t8 = CellChain2Rows.one0(Cells.of(px[8], py[8], pz[8], pw[8]), x0, x1, x2, c0, c1, r0, r1, base, i + 8L, end);
+            Vector<float32,4> t9 = CellChain2Rows.one0(Cells.of(px[9], py[9], pz[9], pw[9]), x0, x1, x2, c0, c1, r0, r1, base, i + 9L, end);
+            Vector<float32,4> t10 = CellChain2Rows.one0(Cells.of(px[10], py[10], pz[10], pw[10]), x0, x1, x2, c0, c1, r0, r1, base, i + 10L, end);
+            Vector<float32,4> t11 = CellChain2Rows.one0(Cells.of(px[11], py[11], pz[11], pw[11]), x0, x1, x2, c0, c1, r0, r1, base, i + 11L, end);
+            Vector<float32,4> t12 = CellChain2Rows.one0(Cells.of(px[12], py[12], pz[12], pw[12]), x0, x1, x2, c0, c1, r0, r1, base, i + 12L, end);
+            Vector<float32,4> t13 = CellChain2Rows.one0(Cells.of(px[13], py[13], pz[13], pw[13]), x0, x1, x2, c0, c1, r0, r1, base, i + 13L, end);
+            Vector<float32,4> t14 = CellChain2Rows.one0(Cells.of(px[14], py[14], pz[14], pw[14]), x0, x1, x2, c0, c1, r0, r1, base, i + 14L, end);
+            Vector<float32,4> t15 = CellChain2Rows.one0(Cells.of(px[15], py[15], pz[15], pw[15]), x0, x1, x2, c0, c1, r0, r1, base, i + 15L, end);
+            Vector<float32,4> u0 = S1.combine(t0, t8);
+            Vector<float32,4> u1 = S1.combine(t1, t9);
+            Vector<float32,4> u2 = S1.combine(t2, t10);
+            Vector<float32,4> u3 = S1.combine(t3, t11);
+            Vector<float32,4> u4 = S1.combine(t4, t12);
+            Vector<float32,4> u5 = S1.combine(t5, t13);
+            Vector<float32,4> u6 = S1.combine(t6, t14);
+            Vector<float32,4> u7 = S1.combine(t7, t15);
+            Vector<float32,4> w0 = S1.combine(u0, u4);
+            Vector<float32,4> w1 = S1.combine(u1, u5);
+            Vector<float32,4> w2 = S1.combine(u2, u6);
+            Vector<float32,4> w3 = S1.combine(u3, u7);
+            Vector<float32,4> first = S1.settle(S1.combine(S1.combine(w0, w2), S1.combine(w1, w3)), cols, c);
+            Vector<float32,4> id1 = S2.identity();
+            Vector<float32,16> qx = heap Vector<float32,16>(id1.x, id1.x, id1.x, id1.x, id1.x, id1.x, id1.x, id1.x, id1.x, id1.x, id1.x, id1.x, id1.x, id1.x, id1.x, id1.x);
+            Vector<float32,16> qy = heap Vector<float32,16>(id1.y, id1.y, id1.y, id1.y, id1.y, id1.y, id1.y, id1.y, id1.y, id1.y, id1.y, id1.y, id1.y, id1.y, id1.y, id1.y);
+            Vector<float32,16> qz = heap Vector<float32,16>(id1.z, id1.z, id1.z, id1.z, id1.z, id1.z, id1.z, id1.z, id1.z, id1.z, id1.z, id1.z, id1.z, id1.z, id1.z, id1.z);
+            Vector<float32,16> qw = heap Vector<float32,16>(id1.w, id1.w, id1.w, id1.w, id1.w, id1.w, id1.w, id1.w, id1.w, id1.w, id1.w, id1.w, id1.w, id1.w, id1.w, id1.w);
+            i = 0L;
+            while (i + 16L <= end) {
+                Vector<float32,4> j0 = S2.combine(Cells.of(qx[0], qy[0], qz[0], qw[0]), CellChain2Rows.lifted1(x0, x1, x2, c0, c1, r0, r1, base, first, i + 0L));
+                Vector<float32,4> j1 = S2.combine(Cells.of(qx[1], qy[1], qz[1], qw[1]), CellChain2Rows.lifted1(x0, x1, x2, c0, c1, r0, r1, base, first, i + 1L));
+                Vector<float32,4> j2 = S2.combine(Cells.of(qx[2], qy[2], qz[2], qw[2]), CellChain2Rows.lifted1(x0, x1, x2, c0, c1, r0, r1, base, first, i + 2L));
+                Vector<float32,4> j3 = S2.combine(Cells.of(qx[3], qy[3], qz[3], qw[3]), CellChain2Rows.lifted1(x0, x1, x2, c0, c1, r0, r1, base, first, i + 3L));
+                Vector<float32,4> j4 = S2.combine(Cells.of(qx[4], qy[4], qz[4], qw[4]), CellChain2Rows.lifted1(x0, x1, x2, c0, c1, r0, r1, base, first, i + 4L));
+                Vector<float32,4> j5 = S2.combine(Cells.of(qx[5], qy[5], qz[5], qw[5]), CellChain2Rows.lifted1(x0, x1, x2, c0, c1, r0, r1, base, first, i + 5L));
+                Vector<float32,4> j6 = S2.combine(Cells.of(qx[6], qy[6], qz[6], qw[6]), CellChain2Rows.lifted1(x0, x1, x2, c0, c1, r0, r1, base, first, i + 6L));
+                Vector<float32,4> j7 = S2.combine(Cells.of(qx[7], qy[7], qz[7], qw[7]), CellChain2Rows.lifted1(x0, x1, x2, c0, c1, r0, r1, base, first, i + 7L));
+                Vector<float32,4> j8 = S2.combine(Cells.of(qx[8], qy[8], qz[8], qw[8]), CellChain2Rows.lifted1(x0, x1, x2, c0, c1, r0, r1, base, first, i + 8L));
+                Vector<float32,4> j9 = S2.combine(Cells.of(qx[9], qy[9], qz[9], qw[9]), CellChain2Rows.lifted1(x0, x1, x2, c0, c1, r0, r1, base, first, i + 9L));
+                Vector<float32,4> j10 = S2.combine(Cells.of(qx[10], qy[10], qz[10], qw[10]), CellChain2Rows.lifted1(x0, x1, x2, c0, c1, r0, r1, base, first, i + 10L));
+                Vector<float32,4> j11 = S2.combine(Cells.of(qx[11], qy[11], qz[11], qw[11]), CellChain2Rows.lifted1(x0, x1, x2, c0, c1, r0, r1, base, first, i + 11L));
+                Vector<float32,4> j12 = S2.combine(Cells.of(qx[12], qy[12], qz[12], qw[12]), CellChain2Rows.lifted1(x0, x1, x2, c0, c1, r0, r1, base, first, i + 12L));
+                Vector<float32,4> j13 = S2.combine(Cells.of(qx[13], qy[13], qz[13], qw[13]), CellChain2Rows.lifted1(x0, x1, x2, c0, c1, r0, r1, base, first, i + 13L));
+                Vector<float32,4> j14 = S2.combine(Cells.of(qx[14], qy[14], qz[14], qw[14]), CellChain2Rows.lifted1(x0, x1, x2, c0, c1, r0, r1, base, first, i + 14L));
+                Vector<float32,4> j15 = S2.combine(Cells.of(qx[15], qy[15], qz[15], qw[15]), CellChain2Rows.lifted1(x0, x1, x2, c0, c1, r0, r1, base, first, i + 15L));
+                qx = heap Vector<float32,16>(j0.x, j1.x, j2.x, j3.x, j4.x, j5.x, j6.x, j7.x, j8.x, j9.x, j10.x, j11.x, j12.x, j13.x, j14.x, j15.x);
+                qy = heap Vector<float32,16>(j0.y, j1.y, j2.y, j3.y, j4.y, j5.y, j6.y, j7.y, j8.y, j9.y, j10.y, j11.y, j12.y, j13.y, j14.y, j15.y);
+                qz = heap Vector<float32,16>(j0.z, j1.z, j2.z, j3.z, j4.z, j5.z, j6.z, j7.z, j8.z, j9.z, j10.z, j11.z, j12.z, j13.z, j14.z, j15.z);
+                qw = heap Vector<float32,16>(j0.w, j1.w, j2.w, j3.w, j4.w, j5.w, j6.w, j7.w, j8.w, j9.w, j10.w, j11.w, j12.w, j13.w, j14.w, j15.w);
+                i = i + 16L;
+            }
+            Vector<float32,4> T0 = CellChain2Rows.one1(Cells.of(qx[0], qy[0], qz[0], qw[0]), x0, x1, x2, c0, c1, r0, r1, base, first, i + 0L, end);
+            Vector<float32,4> T1 = CellChain2Rows.one1(Cells.of(qx[1], qy[1], qz[1], qw[1]), x0, x1, x2, c0, c1, r0, r1, base, first, i + 1L, end);
+            Vector<float32,4> T2 = CellChain2Rows.one1(Cells.of(qx[2], qy[2], qz[2], qw[2]), x0, x1, x2, c0, c1, r0, r1, base, first, i + 2L, end);
+            Vector<float32,4> T3 = CellChain2Rows.one1(Cells.of(qx[3], qy[3], qz[3], qw[3]), x0, x1, x2, c0, c1, r0, r1, base, first, i + 3L, end);
+            Vector<float32,4> T4 = CellChain2Rows.one1(Cells.of(qx[4], qy[4], qz[4], qw[4]), x0, x1, x2, c0, c1, r0, r1, base, first, i + 4L, end);
+            Vector<float32,4> T5 = CellChain2Rows.one1(Cells.of(qx[5], qy[5], qz[5], qw[5]), x0, x1, x2, c0, c1, r0, r1, base, first, i + 5L, end);
+            Vector<float32,4> T6 = CellChain2Rows.one1(Cells.of(qx[6], qy[6], qz[6], qw[6]), x0, x1, x2, c0, c1, r0, r1, base, first, i + 6L, end);
+            Vector<float32,4> T7 = CellChain2Rows.one1(Cells.of(qx[7], qy[7], qz[7], qw[7]), x0, x1, x2, c0, c1, r0, r1, base, first, i + 7L, end);
+            Vector<float32,4> T8 = CellChain2Rows.one1(Cells.of(qx[8], qy[8], qz[8], qw[8]), x0, x1, x2, c0, c1, r0, r1, base, first, i + 8L, end);
+            Vector<float32,4> T9 = CellChain2Rows.one1(Cells.of(qx[9], qy[9], qz[9], qw[9]), x0, x1, x2, c0, c1, r0, r1, base, first, i + 9L, end);
+            Vector<float32,4> T10 = CellChain2Rows.one1(Cells.of(qx[10], qy[10], qz[10], qw[10]), x0, x1, x2, c0, c1, r0, r1, base, first, i + 10L, end);
+            Vector<float32,4> T11 = CellChain2Rows.one1(Cells.of(qx[11], qy[11], qz[11], qw[11]), x0, x1, x2, c0, c1, r0, r1, base, first, i + 11L, end);
+            Vector<float32,4> T12 = CellChain2Rows.one1(Cells.of(qx[12], qy[12], qz[12], qw[12]), x0, x1, x2, c0, c1, r0, r1, base, first, i + 12L, end);
+            Vector<float32,4> T13 = CellChain2Rows.one1(Cells.of(qx[13], qy[13], qz[13], qw[13]), x0, x1, x2, c0, c1, r0, r1, base, first, i + 13L, end);
+            Vector<float32,4> T14 = CellChain2Rows.one1(Cells.of(qx[14], qy[14], qz[14], qw[14]), x0, x1, x2, c0, c1, r0, r1, base, first, i + 14L, end);
+            Vector<float32,4> T15 = CellChain2Rows.one1(Cells.of(qx[15], qy[15], qz[15], qw[15]), x0, x1, x2, c0, c1, r0, r1, base, first, i + 15L, end);
+            Vector<float32,4> U0 = S2.combine(T0, T8);
+            Vector<float32,4> U1 = S2.combine(T1, T9);
+            Vector<float32,4> U2 = S2.combine(T2, T10);
+            Vector<float32,4> U3 = S2.combine(T3, T11);
+            Vector<float32,4> U4 = S2.combine(T4, T12);
+            Vector<float32,4> U5 = S2.combine(T5, T13);
+            Vector<float32,4> U6 = S2.combine(T6, T14);
+            Vector<float32,4> U7 = S2.combine(T7, T15);
+            Vector<float32,4> W0 = S2.combine(U0, U4);
+            Vector<float32,4> W1 = S2.combine(U1, U5);
+            Vector<float32,4> W2 = S2.combine(U2, U6);
+            Vector<float32,4> W3 = S2.combine(U3, U7);
+            Vector<float32,4> second = S2.combine(S2.combine(W0, W2), S2.combine(W1, W3));
+            if (R.outputs() > 0) {
+                Vector<float32,4> rbound = Cells.of(0.0f, 0.0f, r0, r1);
+                float32 q0 = 0.0f;
+                float32 q1 = 0.0f;
+                float32 q2 = 0.0f;
+                if (R.operands() > 0) {
+                    uint32 at = R.pick(rbound, cols);
+                    if (at < cols) {
+                        q0 = (float32) x0[base + (int64) at];
+                        if (R.operands() > 1) { q1 = (float32) x1[base + (int64) at]; }
+                        if (R.operands() > 2) { q2 = (float32) x2[base + (int64) at]; }
+                    }
+                }
+                Vector<float32,4> rcell = Cells.of(q0, q1, q2);
+                Vector<float32,4> rv0 = R.values(rcell, rbound, first, second, cols, c, 0);
+                uint32 rw0 = (uint32) R.width(0);
+                o0[r * rw0] = (E) rv0.x;
+                if (R.width(0) > 1) { o0[r * rw0 + 1] = (E) rv0.y; }
+                if (R.width(0) > 2) { o0[r * rw0 + 2] = (E) rv0.z; }
+                if (R.width(0) > 3) { o0[r * rw0 + 3] = (E) rv0.w; }
+                if (R.outputs() > 1) {
+                    Vector<float32,4> rv1 = R.values(rcell, rbound, first, second, cols, c, 1);
+                    uint32 rw1 = (uint32) R.width(1);
+                    o1[r * rw1] = (E) rv1.x;
+                    if (R.width(1) > 1) { o1[r * rw1 + 1] = (E) rv1.y; }
+                    if (R.width(1) > 2) { o1[r * rw1 + 2] = (E) rv1.z; }
+                    if (R.width(1) > 3) { o1[r * rw1 + 3] = (E) rv1.w; }
+                }
+            }
+            Vector<float32,4> p = F.scale(first, second, cols, c);
+            int64 j = 0L;
+            if (R.elements() == 0) { j = end; }
+            while (j < end) {
+                Vector<float32,4> at = CellChain2Rows.cell(x0, x1, x2, base + j);
+                Vector<float32,4> bd = CellChain2Rows.bound(c0, c1, r0, r1, j);
+                out[base + j] = (E) F.apply(at, bd, S2.lift(at, bd, first, j), p, j);
+                j = j + 1L;
+            }
+        }
+    }
+
+    public #String kernel() { return "" + rows.registeredName(); }
+
+    /** `rows` rows of `cols`; queued on `s`. */
+    public void runOn(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2,
+                      KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> o0, KernelBuffer<E> o1, uint32 nrows, uint32 cols, float32 c) {
+        rows.launch(s, grid: [nrows], block: [1])(out, x0, x1, x2, c0, c1, v0, v1, o0, o1, nrows, cols, c);
+    }
+}

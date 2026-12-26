@@ -1,0 +1,29 @@
+package dev.cajeta.ml.kernels.pattern.piece;
+
+import cajeta.lang.Math;
+import cajeta.xpu.Vector;
+import dev.cajeta.ml.kernels.pattern.Cells;
+
+/** Finish stage of layer normalisation over the cell (x) and the column values (w, b): w (x - mean) / std + b. */
+public final class LayerSavedOut {
+    public LayerSavedOut() { return; }
+
+    @Device
+    public static int32 operands() { return 1; }
+
+    @Device
+    public static int32 columns() { return 2; }
+
+    @Device
+    public static int32 rowValues() { return 0; }
+
+    @Device
+    public static Vector<float32,4> scale(Vector<float32,4> first, Vector<float32,4> second, uint32 n, float32 c) {
+        return Cells.of(first.x, 1.0f / Math.sqrt(second.x / (float32) n + c));
+    }
+
+    @Device
+    public static float32 apply(Vector<float32,4> cell, Vector<float32,4> bound, Vector<float32,4> lifted, Vector<float32,4> p, int64 i) {
+        return bound.x * ((cell.x - p.x) * p.y) + bound.y;
+    }
+}
