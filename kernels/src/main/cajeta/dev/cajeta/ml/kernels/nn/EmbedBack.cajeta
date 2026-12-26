@@ -1,0 +1,190 @@
+package dev.cajeta.ml.kernels.nn;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Vector;
+import dev.cajeta.ml.kernels.Fill;
+import dev.cajeta.ml.kernels.RadixSort;
+import dev.cajeta.ml.kernels.pattern.Pieces;
+import dev.cajeta.ml.kernels.pattern.Raw;
+
+/** The embedding gradient: each element of the table sums its own id's rows in row order. A small batch scans the ids an element; a larger one first links each id's rows, by a scan or by a sort. Every form gives the same bits. */
+public final class EmbedBack<E> {
+    public EmbedBack() { return; }
+
+    /** dw[v][j] = sum of g[i][j] over the rows i whose id is v: one lane an element of the table scanning the ids, no atomics. */
+    @Kernel
+    public static void direct(KernelBuffer<E> dw, KernelBuffer<E> g, KernelBuffer<E> ids, uint32 vocab, uint32 dim, uint32 n) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < vocab * dim) {
+            uint32 v = t / dim;
+            uint32 j = t - v * dim;
+            float32 acc = 0.0f;
+            uint32 i = 0;
+            while (i < n) {
+                if ((float32) ids[i] == (float32) v) { acc = acc + (float32) g[i * dim + j]; }
+                i = i + 1;
+            }
+            dw[t] = (E) acc;
+        }
+    }
+
+    /** Row i's place in its id's chain by a scan of the ids: `next[i]` is the next row of the same id or -1, and the first row of an id is its `head`. An id that is no whole number below `vocab` is in no chain. */
+    @Kernel
+    public static void link(KernelBuffer<int32> head, KernelBuffer<int32> next, KernelBuffer<E> ids, uint32 n, uint32 vocab) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < n) {
+            float32 id = (float32) ids[i];
+            int32 after = 0 - 1;
+            if (id >= 0.0f && id < (float32) vocab && (float32) ((uint32) id) == id) {
+                boolean first = true;
+                uint32 k = 0;
+                while (first && k < i) {
+                    if ((float32) ids[k] == id) { first = false; }
+                    k = k + 1;
+                }
+                k = i + 1;
+                while (after < 0 && k < n) {
+                    if ((float32) ids[k] == id) { after = (int32) k; }
+                    k = k + 1;
+                }
+                if (first) { head[(uint32) id] = (int32) i; }
+            }
+            next[i] = after;
+        }
+    }
+
+    /** {@link #link}'s chains from the ids sorted stably, `rowOf[k]` the row of the id now at k. */
+    @Kernel
+    public static void linkSorted(KernelBuffer<int32> head, KernelBuffer<int32> next, KernelBuffer<E> sorted, KernelBuffer<uint32> rowOf, uint32 n, uint32 vocab) {
+        uint32 k = KernelThread.globalIdX();
+        if (k < n) {
+            float32 id = (float32) sorted[k];
+            uint32 i = rowOf[k];
+            int32 after = 0 - 1;
+            if (id >= 0.0f && id < (float32) vocab && (float32) ((uint32) id) == id) {
+                boolean first = true;
+                if (k > 0) { if ((float32) sorted[k - 1] == id) { first = false; } }
+                if (k + 1 < n) { if ((float32) sorted[k + 1] == id) { after = (int32) rowOf[k + 1]; } }
+                if (first) { head[(uint32) id] = (int32) i; }
+            }
+            next[i] = after;
+        }
+    }
+
+    /** dw[v][j] = sum of g[i][j] over the rows i of id v in row order, a lane an element, no atomics. */
+    @Kernel(targets = {"gpu"})
+    public static void sum(KernelBuffer<E> dw, KernelBuffer<E> g, KernelBuffer<int32> head, KernelBuffer<int32> next, uint32 vocab, uint32 dim) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < vocab * dim) {
+            uint32 v = t / dim;
+            uint32 j = t - v * dim;
+            float32 acc = 0.0f;
+            int32 i = head[v];
+            while (i >= 0) {
+                acc = acc + (float32) g[(uint32) i * dim + j];
+                i = next[(uint32) i];
+            }
+            dw[t] = (E) acc;
+        }
+    }
+
+    /** The 16 values of `g` from `at`. */
+    @Device
+    static Vector<float32,16> sixteen(KernelBuffer<E> g, int64 at) {
+        return heap Vector<float32,16>((float32) g[at], (float32) g[at + 1L], (float32) g[at + 2L], (float32) g[at + 3L],
+            (float32) g[at + 4L], (float32) g[at + 5L], (float32) g[at + 6L], (float32) g[at + 7L],
+            (float32) g[at + 8L], (float32) g[at + 9L], (float32) g[at + 10L], (float32) g[at + 11L],
+            (float32) g[at + 12L], (float32) g[at + 13L], (float32) g[at + 14L], (float32) g[at + 15L]);
+    }
+
+    /** {@link #sum} with `per` rows of the table a work item, 16 columns at once. */
+    @Kernel(targets = {"cpu"})
+    public static void sumRows(KernelBuffer<E> dw, KernelBuffer<E> g, KernelBuffer<int32> head, KernelBuffer<int32> next, uint32 vocab, uint32 dim, uint32 per) {
+        uint32 v = KernelThread.globalIdX() * per;
+        uint32 last = v + per;
+        if (last > vocab) { last = vocab; }
+        while (v < last) {
+            int32 from = head[v];
+            int64 to = (int64) v * (int64) dim;
+            uint32 j = 0;
+            if (from < 0) {
+                while (j < dim) { dw[to + (int64) j] = (E) 0.0f; j = j + 1; }
+            }
+            while (j + 16 <= dim) {
+                Vector<float32,16> acc = heap Vector<float32,16>(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+                int32 i = from;
+                while (i >= 0) {
+                    acc = acc + EmbedBack.sixteen(g, (int64) i * (int64) dim + (int64) j);
+                    i = next[(uint32) i];
+                }
+                uint32 q = 0;
+                while (q < 16) { dw[to + (int64) (j + q)] = (E) acc[q]; q = q + 1; }
+                j = j + 16;
+            }
+            while (j < dim) {
+                float32 one = 0.0f;
+                int32 r = from;
+                while (r >= 0) {
+                    one = one + (float32) g[(int64) r * (int64) dim + (int64) j];
+                    r = next[(uint32) r];
+                }
+                dw[to + (int64) j] = (E) one;
+                j = j + 1;
+            }
+            v = v + 1;
+        }
+    }
+
+    /** The forms, as {@link #form} picks them and {@link #runOn} takes them. */
+    public static final int32 DIRECT = 0;
+    public static final int32 LINKED = 1;
+    public static final int32 SORTED = 2;
+
+    public #String kernel() { return "" + direct.registeredName(); }
+
+    boolean onCpu() {
+        String rows #= "" + sumRows.registeredName();
+        return Raw.serves(rows);
+    }
+
+    /** The form for a batch: one launch while its compares cost less than two more launches, and a sort once a scan of `n` rows by each costs more. */
+    public int32 form(int64 vocab, int64 dim, int64 n) {
+        int64 compares = 4194304L;
+        int64 scanned = 8192L;
+        if (this.onCpu()) { compares = 4096L; scanned = 2048L; }
+        if (vocab * dim * n <= compares) { return EmbedBack.DIRECT; }
+        if (n <= scanned) { return EmbedBack.LINKED; }
+        return EmbedBack.SORTED;
+    }
+
+    /** `dw` (vocab x dim) from `g` (n x dim) and `ids` in form `f`, with `head` (vocab) and `next` (n) as scratch; queued on `s`, which `SORTED` syncs. */
+    public void runOn(^KernelStream s, ^KernelBuffer<E> dw, ^KernelBuffer<E> g, ^KernelBuffer<E> ids, ^KernelBuffer<int32> head, ^KernelBuffer<int32> next, int64 vocab, int64 dim, int64 n, int32 f) {
+        uint32 un = (uint32) n;
+        uint32 uv = (uint32) vocab;
+        uint32 ud = (uint32) dim;
+        if (f == EmbedBack.DIRECT) {
+            direct.launch(s, grid: [(uv * ud + 255) / 256], block: [256])(dw, g, ids, uv, ud, un);
+            return;
+        }
+        Fill.on<int32>(s, head, vocab, 0 - 1);
+        if (f == EmbedBack.LINKED) {
+            link.launch(s, grid: [(un + 255) / 256], block: [256])(head, next, ids, un, uv);
+        } else {
+            KernelBuffer<E> sorted = heap KernelBuffer<E>((uint64) n);
+            KernelBuffer<uint32> rowOf = heap KernelBuffer<uint32>((uint64) n);
+            RadixSort.pairs<E>(sorted, rowOf, ids, n);
+            linkSorted.launch(s, grid: [(un + 255) / 256], block: [256])(head, next, sorted, rowOf, un, uv);
+            s.sync();
+        }
+        if (this.onCpu()) {
+            uint32 per = Pieces.of(vocab * dim) / ud;
+            if (per < 1) { per = 1; }
+            sumRows.launch(s, grid: [(uv + per - 1) / per], block: [1])(dw, g, head, next, uv, ud, per);
+            return;
+        }
+        sum.launch(s, grid: [(uv * ud + 255) / 256], block: [256])(dw, g, head, next, uv, ud);
+    }
+}

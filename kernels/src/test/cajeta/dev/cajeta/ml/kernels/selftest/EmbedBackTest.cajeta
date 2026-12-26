@@ -1,0 +1,112 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.nn.Embed;
+import dev.cajeta.ml.kernels.nn.EmbedBack;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns 10.2.1.8: the embedding gradient sums each id's rows in row order, by a scan or by a sort, and its work does not grow with vocab x rows. */
+public class EmbedBackTest {
+    public EmbedBackTest() { return; }
+
+    /** `n` ids below `vocab` with many repeats; every seventh lies outside the table or between two ids when `strays`. */
+    static #float32[] ids(int64 n, int64 vocab, boolean strays) {
+        float32[] a = heap float32[n];
+        int64 i = 0L;
+        while (i < n) {
+            a[(int32) i] = (float32) ((i * i * 3L + i) % vocab);
+            if (strays && i % 7L == 3L) {
+                a[(int32) i] = (float32) vocab;
+                if (i % 2L == 0L) { a[(int32) i] = 0.0f - 1.0f; }
+                if (i % 5L == 0L) { a[(int32) i] = 2.5f; }
+            }
+            i = i + 1L;
+        }
+        return #a;
+    }
+
+    /** The device's gradient against the float32 sums of the rows in order. */
+    static void check(int64 vocab, int64 dim, int64 n, boolean strays, int32 f) {
+        float32[] hid #= EmbedBackTest.ids(n, vocab, strays);
+        float32[] hg = heap float32[n * dim];
+        int64 i = 0L;
+        while (i < n * dim) { hg[(int32) i] = (float32) ((i * 37L) % 1009L) * 0.0173f - 8.1f; i = i + 1L; }
+        KernelBuffer<float32> id = heap KernelBuffer<float32>((uint64) n);
+        id.upload(hid);
+        KernelBuffer<float32> g = heap KernelBuffer<float32>((uint64) (n * dim));
+        g.upload(hg);
+        KernelBuffer<float32> dw = heap KernelBuffer<float32>((uint64) (vocab * dim));
+        KernelBuffer<int32> head = heap KernelBuffer<int32>((uint64) vocab);
+        KernelBuffer<int32> next = heap KernelBuffer<int32>((uint64) n);
+        KernelStream s #= KernelStream.current();
+        EmbedBack<float32> back = heap EmbedBack<float32>();
+        back.runOn(s, dw, g, id, head, next, vocab, dim, n, f);
+        s.sync();
+        float32[] got = heap float32[vocab * dim];
+        dw.download(got);
+        float32[] want = heap float32[vocab * dim];
+        i = 0L;
+        while (i < vocab * dim) { want[(int32) i] = 0.0f; i = i + 1L; }
+        i = 0L;
+        while (i < n) {
+            float32 f = hid[(int32) i];
+            if (f >= 0.0f && f < (float32) vocab && (float32) ((int64) f) == f) {
+                int64 at = (int64) f * dim;
+                int64 j = 0L;
+                while (j < dim) { want[(int32) (at + j)] = want[(int32) (at + j)] + hg[(int32) (i * dim + j)]; j = j + 1L; }
+            }
+            i = i + 1L;
+        }
+        int64 wrong = 0L;
+        i = 0L;
+        while (i < vocab * dim) { if (got[(int32) i] != want[(int32) i]) { wrong = wrong + 1L; } i = i + 1L; }
+        String what #= "vocab " + vocab + " dim " + dim + " rows " + n + ": elements that differ ";
+        String none #= what + 0L;
+        String seen #= what + wrong;
+        Assert.equals(none, seen);
+    }
+
+    /** Every form over small tables, among them one row and an id column with strays. */
+    static void small(int32 f) {
+        int64[] m #= ValueCheck.mark();
+        EmbedBackTest.check(11L, 5L, 9L, false, f);
+        EmbedBackTest.check(1L, 1L, 1L, false, f);
+        EmbedBackTest.check(300L, 16L, 700L, true, f);
+        EmbedBackTest.check(97L, 37L, 1024L, true, f);
+        ValueCheck.credit(m);
+    }
+
+    @Test
+    public void anElementsOwnScanSumsEachIdsRowsInOrder() { EmbedBackTest.small(0); }
+
+    @Test
+    public void linkedRowsGiveTheSameSums() { EmbedBackTest.small(1); }
+
+    @Test
+    public void rowsLinkedByASortGiveTheSameSums() {
+        EmbedBackTest.small(2);
+        int64[] m #= ValueCheck.mark();
+        EmbedBackTest.check(501L, 20L, 6000L, true, 2);
+        ValueCheck.credit(m);
+    }
+
+    /** Small batches take one launch, larger ones link by a scan and long ones by a sort. */
+    @Test
+    public void theFormFollowsTheBatch() {
+        EmbedBack<float32> back = heap EmbedBack<float32>();
+        Assert.equals(0, back.form(11L, 5L, 9L));
+        Assert.equals(1, back.form(32000L, 512L, 1024L));
+        Assert.equals(2, back.form(32000L, 512L, 20000L));
+    }
+
+    /** 32000 ids of width 512 from 1024 rows: 17 billion compares as one lane an element, 16 million elements as chains. */
+    @Test
+    public void aLargeTableStaysShort() {
+        int64[] m #= ValueCheck.mark();
+        EmbedBackTest.check(32000L, 512L, 1024L, false, 1);
+        ValueCheck.credit(m);
+    }
+}

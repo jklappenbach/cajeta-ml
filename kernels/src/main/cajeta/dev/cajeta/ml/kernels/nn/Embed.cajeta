@@ -48,27 +48,26 @@ public final class Embed {
         embedF.launch(s, grid: [(total + 255) / 256], block: [256])(out, table, ids, total, (uint32) dim, (uint32) vocab);
     }
 
-    /** dw[v][j] = sum of g[i][j] over the rows i whose id is v: one lane per table element scanning the ids, no atomics. */
-    @Kernel
-    public static void embedScatterAdd<E>(KernelBuffer<E> dw, KernelBuffer<E> g, KernelBuffer<E> ids, uint32 vocab, uint32 dim, uint32 n) {
-        uint32 t = KernelThread.globalIdX();
-        if (t < vocab * dim) {
-            uint32 v = t / dim;
-            uint32 j = t - v * dim;
-            float32 acc = 0.0f;
-            uint32 i = 0;
-            while (i < n) {
-                if ((float32) ids[i] == (float32) v) { acc = acc + (float32) g[i * dim + j]; }
-                i = i + 1;
-            }
-            dw[t] = (E) acc;
-        }
-    }
+    static KernelBuffer<int32> heads;
+    static KernelBuffer<int32> nexts;
+    static int64 headCap;
+    static int64 nextCap;
 
-    /** The embedding VJP: `g` (n x dim) scattered and summed into `dw` (vocab x dim) by the E-valued `ids`; queued on the current stream. */
+    /** The embedding VJP: `g` (n x dim) summed into `dw` (vocab x dim) by the E-valued `ids`, each id's rows in row order; the work of a large batch grows with vocab x dim + n x dim. Queued on the current stream, which is synced when the scratch grows or a long batch is sorted. */
     public static void scatterRows<E>(KernelBuffer<E> dw, KernelBuffer<E> g, KernelBuffer<E> ids, int64 vocab, int64 dim, int64 n) {
-        uint32 total = (uint32) (vocab * dim);
         KernelStream s #= KernelStream.current();
-        embedScatterAdd.launch(s, grid: [(total + 255) / 256], block: [256])(dw, g, ids, (uint32) vocab, (uint32) dim, (uint32) n);
+        EmbedBack<E> back = heap EmbedBack<E>();
+        int32 f = back.form(vocab, dim, n);
+        if (Embed.heads == null || vocab > Embed.headCap) {
+            s.sync();
+            Embed.heads = heap KernelBuffer<int32>((uint64) vocab);
+            Embed.headCap = vocab;
+        }
+        if (Embed.nexts == null || n > Embed.nextCap) {
+            s.sync();
+            Embed.nexts = heap KernelBuffer<int32>((uint64) n);
+            Embed.nextCap = n;
+        }
+        back.runOn(s, dw, g, ids, Embed.heads, Embed.nexts, vocab, dim, n, f);
     }
 }
