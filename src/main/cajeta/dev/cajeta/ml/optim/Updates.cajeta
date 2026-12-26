@@ -1,9 +1,11 @@
 package dev.cajeta.ml.optim;
 
 import cajeta.math.Tensor;
+import cajeta.xpu.KernelStream;
 import dev.cajeta.ml.nn.Parameter;
 import dev.cajeta.ml.kernels.Fill;
-import dev.cajeta.ml.kernels.Optim;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.UpdateBatch;
 
 /**
  * Package-internal helpers shared by the optimizers: the grads-vs-params
@@ -52,10 +54,14 @@ final class Updates {
         return;
     }
 
+    static UpdateBatch<float32> one;
+
     static void axpyInto(Tensor<float32> p, Tensor<float32> g, float32 scale) {
         if (p.isOnGpu()) {
-            // p += scale * g through the SGD kernel with lr = -scale and no momentum
-            Optim.sgdStep<float32>(p.deviceView("optimizer"), p.deviceView("optimizer"), g.deviceView("optimizer"), p.size(), 0.0f - scale, 0.0f);
+            if (Updates.one == null) { Updates.one #= heap UpdateBatch<float32>(); }
+            Updates.one.clear();
+            Updates.one.add(p.deviceView("optimizer"), g.deviceView("optimizer"), p.size(), 0.0f, 0.0f);
+            Patterns.sgdStep(KernelStream.current(), Updates.one, 0.0f - scale, null);
             return;
         }
         int64[] shape #= Tensor.shapeOf<float32>(p);

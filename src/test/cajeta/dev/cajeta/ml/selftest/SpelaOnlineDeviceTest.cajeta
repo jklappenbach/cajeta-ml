@@ -164,20 +164,20 @@ public class SpelaOnlineDeviceTest {
         yd.gpu();
         tr.trainBatch(xd, yd);
         int64 h0 = Device.kernelLaunchCount("headRows_float32");
-        int64 a0 = Device.kernelLaunchCount("adamSlots_float32");
+        int64 a0 = OptimBatchGpuTest.updates("AdamStep");
         int64 q0 = KernelStream.deferStat(KernelStream.DEFER_QUEUED);
         tr.trainBatch(xd, yd);
         int64 heads = Device.kernelLaunchCount("headRows_float32") - h0;
-        int64 updates = Device.kernelLaunchCount("adamSlots_float32") - a0;
+        int64 updates = OptimBatchGpuTest.updates("AdamStep") - a0;
         int64 all = KernelStream.deferStat(KernelStream.DEFER_QUEUED) - q0;
         tr.freezeBackbone();
         tr.trainBatch(xd, yd);
         int64 h1 = Device.kernelLaunchCount("headRows_float32");
-        int64 a1 = Device.kernelLaunchCount("adamSlots_float32");
+        int64 a1 = OptimBatchGpuTest.updates("AdamStep");
         int64 q1 = KernelStream.deferStat(KernelStream.DEFER_QUEUED);
         tr.trainBatch(xd, yd);
         int64 fheads = Device.kernelLaunchCount("headRows_float32") - h1;
-        int64 fupdates = Device.kernelLaunchCount("adamSlots_float32") - a1;
+        int64 fupdates = OptimBatchGpuTest.updates("AdamStep") - a1;
         int64 fall = KernelStream.deferStat(KernelStream.DEFER_QUEUED) - q1;
         System.stdout.println("  two layers: heads " + heads + ", updates " + updates + ", launches " + all
             + "; backbone frozen: heads " + fheads + ", updates " + fupdates + ", launches " + fall);

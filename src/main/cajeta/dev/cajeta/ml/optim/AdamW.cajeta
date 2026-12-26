@@ -3,9 +3,11 @@ package dev.cajeta.ml.optim;
 import cajeta.concurrent.Carriers;
 import cajeta.math.Tensor;
 import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
 import dev.cajeta.ml.nn.Parameter;
 import dev.cajeta.ml.grad.Ops;
-import dev.cajeta.ml.kernels.Optim;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.UpdateBatch;
 
 /**
  * AdamW (Loshchilov & Hutter) — Adam with DECOUPLED weight decay:
@@ -24,6 +26,7 @@ public final class AdamW implements Optimizer {
     float32[] beta2Power;
     boolean[] active;          // trainable at the LAST step
     boolean hasState;
+    UpdateBatch<float32> batch;
 
     static int64 flat = 0L;
     static int32 parts = 0;
@@ -42,6 +45,7 @@ public final class AdamW implements Optimizer {
         this.lr = lr;
         this.weightDecay = weightDecay;
         this.hasState = false;
+        this.batch #= heap UpdateBatch<float32>();
     }
 
     public float32 getLr() { return this.lr; }
@@ -53,51 +57,37 @@ public final class AdamW implements Optimizer {
 
     /**
      * step with each gradient read times the device scalar `scale` (the global-norm clip's,
-     * spela-kernels 3), or as read when `scale` is null. On the device, with at most
-     * Optim.SLOTS parameters, every trainable parameter updates in one launch; otherwise one
-     * launch a parameter, the scale applied first.
+     * spela-kernels 3), or as read when `scale` is null. On the device the trainable parameters
+     * update up to four a launch.
      */
     public void stepScaled(Tensor<float32>[] grads, KernelBuffer<float32> scale) {
         Updates.validate(this.params, grads);
         int32 n = (int32) this.params.count();
         this.ensureState(n);
-        if (n <= Optim.SLOTS && n > 0 && this.params[0].get().isOnGpu()) {
-            KernelBuffer<float32>[] ps = heap KernelBuffer<float32>[n];
-            KernelBuffer<float32>[] ms = heap KernelBuffer<float32>[n];
-            KernelBuffer<float32>[] vs = heap KernelBuffer<float32>[n];
-            KernelBuffer<float32>[] gs = heap KernelBuffer<float32>[n];
-            int64[] ns = heap int64[n];
-            float32[] c1 = heap float32[n];
-            float32[] c2 = heap float32[n];
-            int32 count = 0;
-            int32 i = 0;
-            while (i < n) {
-                if (this.advance(i)) {
-                    ps[count] = this.params[i].get().deviceView("adamw");
-                    ms[count] = this.m[i].deviceView("adamw");
-                    vs[count] = this.v[i].deviceView("adamw");
-                    gs[count] = grads[i].deviceView("adamw");
-                    ns[count] = this.params[i].get().size();
-                    c1[count] = 1.0f - this.beta1Power[i];
-                    c2[count] = 1.0f - this.beta2Power[i];
-                    count = count + 1;
-                }
-                i = i + 1;
-            }
-            if (count > 0) { Optim.adamStepSlots<float32>(ps, ms, vs, gs, ns, count, c1, c2, this.lr, this.weightDecay, scale); }
-            return;
-        }
+        this.batch.clear();
         int32 i = 0;
         while (i < n) {
             if (this.advance(i)) {
-                if (scale != null) { Optim.scaleByDevice<float32>(grads[i].deviceView("adamw"), scale, grads[i].size()); }
-                AdamW.updateOne(this.params[i].get(), grads[i], this.m[i],
-                                this.v[i], this.lr, this.weightDecay,
-                                1.0f - this.beta1Power[i],
-                                1.0f - this.beta2Power[i]);
+                Tensor<float32> p = this.params[i].get();
+                float32 c1 = 1.0f - this.beta1Power[i];
+                float32 c2 = 1.0f - this.beta2Power[i];
+                if (p.isOnGpu()) {
+                    this.batch.add(p.deviceView("adamw"), this.m[i].deviceView("adamw"), this.v[i].deviceView("adamw"), grads[i].deviceView("adamw"), p.size(), c1, c2);
+                    if (this.batch.full()) { this.flush(scale); }
+                } else {
+                    AdamW.updateOne(p, grads[i], this.m[i], this.v[i], this.lr, this.weightDecay, c1, c2);
+                }
             }
             i = i + 1;
         }
+        this.flush(scale);
+    }
+
+    /** Queues the step over the parameters gathered so far. */
+    void flush(KernelBuffer<float32> scale) {
+        if (this.batch.size() == 0) { return; }
+        Patterns.adamStep(KernelStream.current(), this.batch, this.lr, this.weightDecay, scale);
+        this.batch.clear();
     }
 
     /**
@@ -207,10 +197,6 @@ public final class AdamW implements Optimizer {
     static void updateOne(Tensor<float32> p, Tensor<float32> g,
                           Tensor<float32> m, Tensor<float32> v,
                           float32 lr, float32 wd, float32 c1, float32 c2) {
-        if (p.isOnGpu()) {
-            Optim.adamStep<float32>(p.deviceView("adamw"), m.deviceView("adamw"), v.deviceView("adamw"), g.deviceView("adamw"), p.size(), lr, c1, c2, wd);
-            return;
-        }
         if (p.isContiguous() && g.isContiguous() && m.isContiguous() && v.isContiguous()) {
             // one pass over the host arrays, the same arithmetic per element as the walk below,
             // which read and wrote every element through an N-d index (spela-kernels 10.2.2)

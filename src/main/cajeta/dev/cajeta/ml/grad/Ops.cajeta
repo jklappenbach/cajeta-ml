@@ -16,9 +16,7 @@ import dev.cajeta.ml.kernels.Gemm;
 import dev.cajeta.ml.kernels.Reduce;
 import dev.cajeta.ml.kernels.gemm.Linear;
 import dev.cajeta.ml.kernels.nn.Act;
-import dev.cajeta.ml.kernels.nn.BatchNorm;
 import dev.cajeta.ml.kernels.nn.Conv;
-import dev.cajeta.ml.kernels.nn.Dropout;
 import dev.cajeta.ml.kernels.nn.Embed;
 import dev.cajeta.ml.kernels.nn.Pool;
 import dev.cajeta.ml.kernels.pattern.ConvPlan;
@@ -778,7 +776,7 @@ public final class Ops {
                 d = d + 1;
             }
             Tensor<E> out #= Ewise.deviceLike<E>(x);
-            Reduce.alongAxisMaxBack<E>(out.deviceView("maxAxisBack"), x.deviceView("maxAxisBack"), mx.deviceView("maxAxisBack"),
+            DevicePlans.maxAxisBack(out.deviceView("maxAxisBack"), x.deviceView("maxAxisBack"), mx.deviceView("maxAxisBack"),
                 g.deviceView("maxAxisBack"), outer, x.shapeAt(ax), inner);
             return #out;
         }
@@ -850,17 +848,6 @@ public final class Ops {
             r = r + 1;
         }
         return #out;
-    }
-
-    /** Both batch-norm parameter VJPs on the device; `wantScale` picks dgamma (sum g*xhat) over dbeta (sum g). */
-    static #Tensor<E> channelParamGradsGpu<E extends Floating>(Tensor<E> g, Tensor<E> xhat, boolean wantScale) {
-        int64[] cs = [g.shapeAt(1)];
-        Tensor<E> dgamma #= Ewise.deviceOf<E>(cs);
-        Tensor<E> dbeta #= Ewise.deviceOf<E>(cs);
-        BatchNorm.channelParamGrads<E>(dgamma.deviceView("batchNorm2d.backward"), dbeta.deviceView("batchNorm2d.backward"),
-            g.deviceView("batchNorm2d.backward"), xhat.deviceView("batchNorm2d.backward"), g.shapeAt(0), g.shapeAt(1), g.shapeAt(2) * g.shapeAt(3));
-        if (wantScale) { return #dgamma; }
-        return #dbeta;
     }
 
     /** C-order strides of `shape`. */
@@ -1294,21 +1281,12 @@ public final class Ops {
     public static #Tensor<E> channelMean<E extends Floating>(Tensor<E> x) {
         if (x.isOnGpu()) {
             Ops.requireF32<E>("batchNorm2d");
-            Tensor<E> mean #= Ops.channelStatsGpu<E>(x, true);
+            int64[] cs = [x.shapeAt(1)];
+            Tensor<E> mean #= Ewise.deviceOf<E>(cs);
+            DevicePlans.channelMean(mean.deviceView("batchNorm2d"), x.deviceView("batchNorm2d"), x.shapeAt(0), x.shapeAt(1), x.shapeAt(2) * x.shapeAt(3));
             return #mean;
         }
         return StructKernels.channelMean<E>(x);
-    }
-
-    /** Both channel statistics on the device; `wantMean` picks which one is returned. */
-    static #Tensor<E> channelStatsGpu<E extends Floating>(Tensor<E> x, boolean wantMean) {
-        int64[] cs = [x.shapeAt(1)];
-        Tensor<E> mean #= Ewise.deviceOf<E>(cs);
-        Tensor<E> var #= Ewise.deviceOf<E>(cs);
-        BatchNorm.channelStats<E>(mean.deviceView("batchNorm2d"), var.deviceView("batchNorm2d"), x.deviceView("batchNorm2d"),
-            x.shapeAt(0), x.shapeAt(1), x.shapeAt(2) * x.shapeAt(3));
-        if (wantMean) { return #mean; }
-        return #var;
     }
 
     /** The pooled NCHW shape for a k/stride/pad window over `x`. */
@@ -1323,7 +1301,9 @@ public final class Ops {
         Ops.requireSame<E>("batchNorm2d", x, mean);
         if (x.isOnGpu()) {
             Ops.requireF32<E>("batchNorm2d");
-            Tensor<E> var #= Ops.channelStatsGpu<E>(x, false);
+            int64[] cs = [x.shapeAt(1)];
+            Tensor<E> var #= Ewise.deviceOf<E>(cs);
+            DevicePlans.channelVar(var.deviceView("batchNorm2d"), x.deviceView("batchNorm2d"), mean.deviceView("batchNorm2d"), x.shapeAt(0), x.shapeAt(1), x.shapeAt(2) * x.shapeAt(3));
             return #var;
         }
         return StructKernels.channelVar<E>(x, mean);
@@ -1341,7 +1321,7 @@ public final class Ops {
         if (x.isOnGpu()) {
             Ops.requireF32<E>("batchNorm2d");
             Tensor<E> out #= Ewise.deviceLike<E>(x);
-            BatchNorm.apply<E>(out.deviceView("batchNorm2d"), xhat.deviceView("batchNorm2d"), invstd.deviceView("batchNorm2d"),
+            DevicePlans.batchNorm(out.deviceView("batchNorm2d"), xhat.deviceView("batchNorm2d"), invstd.deviceView("batchNorm2d"),
                 x.deviceView("batchNorm2d"), gamma.deviceView("batchNorm2d"), beta.deviceView("batchNorm2d"),
                 mean.deviceView("batchNorm2d"), var.deviceView("batchNorm2d"),
                 x.shapeAt(0), x.shapeAt(1), x.shapeAt(2) * x.shapeAt(3), (float32) eps);
@@ -1364,10 +1344,12 @@ public final class Ops {
             int64[] cs = [c];
             Tensor<E> dgamma #= Ewise.deviceOf<E>(cs);
             Tensor<E> dbeta #= Ewise.deviceOf<E>(cs);
-            BatchNorm.channelParamGrads<E>(dgamma.deviceView("batchNorm2d.backward"), dbeta.deviceView("batchNorm2d.backward"),
-                g.deviceView("batchNorm2d.backward"), xhat.deviceView("batchNorm2d.backward"), n, c, hw);
+            if (training) {
+                DevicePlans.batchNormParamsBack(dgamma.deviceView("batchNorm2d.backward"), dbeta.deviceView("batchNorm2d.backward"),
+                    g.deviceView("batchNorm2d.backward"), xhat.deviceView("batchNorm2d.backward"), n, c, hw);
+            }
             Tensor<E> dx #= Ewise.deviceLike<E>(g);
-            BatchNorm.backwardInput<E>(dx.deviceView("batchNorm2d.backward"), g.deviceView("batchNorm2d.backward"), xhat.deviceView("batchNorm2d.backward"),
+            DevicePlans.batchNormBack(dx.deviceView("batchNorm2d.backward"), g.deviceView("batchNorm2d.backward"), xhat.deviceView("batchNorm2d.backward"),
                 gamma.deviceView("batchNorm2d.backward"), invstd.deviceView("batchNorm2d.backward"),
                 dgamma.deviceView("batchNorm2d.backward"), dbeta.deviceView("batchNorm2d.backward"), n, c, hw, training);
             return #dx;
@@ -1379,7 +1361,9 @@ public final class Ops {
         Ops.requireSame<E>("batchNorm2d.backward", g, xhat);
         if (g.isOnGpu()) {
             Ops.requireF32<E>("batchNorm2d.backward");
-            Tensor<E> dgamma #= Ops.channelParamGradsGpu<E>(g, xhat, true);
+            int64[] cs = [g.shapeAt(1)];
+            Tensor<E> dgamma #= Ewise.deviceOf<E>(cs);
+            DevicePlans.batchNormScaleBack(dgamma.deviceView("batchNorm2d.backward"), g.deviceView("batchNorm2d.backward"), xhat.deviceView("batchNorm2d.backward"), g.shapeAt(0), g.shapeAt(1), g.shapeAt(2) * g.shapeAt(3));
             return #dgamma;
         }
         return StructKernels.normBackScale<E>(g, xhat);
@@ -1388,7 +1372,9 @@ public final class Ops {
     public static #Tensor<E> normBackShift<E extends Floating>(Tensor<E> g) {
         if (g.isOnGpu()) {
             Ops.requireF32<E>("batchNorm2d.backward");
-            Tensor<E> dbeta #= Ops.channelParamGradsGpu<E>(g, g, false);
+            int64[] cs = [g.shapeAt(1)];
+            Tensor<E> dbeta #= Ewise.deviceOf<E>(cs);
+            DevicePlans.batchNormShiftBack(dbeta.deviceView("batchNorm2d.backward"), g.deviceView("batchNorm2d.backward"), g.shapeAt(0), g.shapeAt(1), g.shapeAt(2) * g.shapeAt(3));
             return #dbeta;
         }
         return StructKernels.normBackShift<E>(g);
@@ -1525,7 +1511,7 @@ public final class Ops {
             }
             if (p >= 1.0) { throw heap MlException("ml.grad: dropout p must be < 1 (got " + p + ")"); }
             Tensor<E> out #= Ewise.deviceLike<E>(x);
-            Dropout.apply<E>(out.deviceView("dropout"), mask.deviceView("dropout"), x.deviceView("dropout"), n, (float32) p, seed);
+            DevicePlans.dropout(out.deviceView("dropout"), mask.deviceView("dropout"), x.deviceView("dropout"), n, (float32) p, seed);
             return #out;
         }
         return StructKernels.dropout<E>(x, p, training, seed, mask);

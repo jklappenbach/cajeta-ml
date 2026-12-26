@@ -13,6 +13,7 @@ import dev.cajeta.ml.kernels.nn.Loss;
 import dev.cajeta.ml.kernels.pattern.Columns;
 import dev.cajeta.ml.kernels.pattern.ConvPlan;
 import dev.cajeta.ml.kernels.pattern.Inside;
+import dev.cajeta.ml.kernels.nn.Dropout;
 import dev.cajeta.ml.kernels.pattern.Patterns;
 import dev.cajeta.ml.kernels.pattern.PoolPlan;
 import dev.cajeta.ml.kernels.pattern.Product;
@@ -187,6 +188,89 @@ public final class DevicePlans {
     public static void axis(KernelBuffer<float64> out, KernelBuffer<float64> x, int64 outer, int64 axisLen, int64 inner, int32 op) {
         Reduce.alongAxis<float64>(out, x, outer, axisLen, inner, op);
     }
+
+    /** `mean`, a value a channel, of the n x c x hw block `x`. */
+    public static void channelMean(KernelBuffer<float32> mean, KernelBuffer<float32> x, int64 n, int64 c, int64 hw) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.channelMean(s, mean, x, n, c, hw);
+    }
+
+    public static void channelMean(KernelBuffer<float64> mean, KernelBuffer<float64> x, int64 n, int64 c, int64 hw) { DevicePlans.refuse("batchNorm2d"); }
+
+    /** `variance`, biased and a value a channel, of the n x c x hw block `x` about `mean`. */
+    public static void channelVar(KernelBuffer<float32> variance, KernelBuffer<float32> x, KernelBuffer<float32> mean, int64 n, int64 c, int64 hw) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.channelVar(s, variance, x, mean, n, c, hw);
+    }
+
+    public static void channelVar(KernelBuffer<float64> variance, KernelBuffer<float64> x, KernelBuffer<float64> mean, int64 n, int64 c, int64 hw) { DevicePlans.refuse("batchNorm2d"); }
+
+    /** Batch norm of the n x c x hw block `x`: `out` = gamma xhat + beta, with `xhat` and `invstd` saved. */
+    public static void batchNorm(KernelBuffer<float32> out, KernelBuffer<float32> xhat, KernelBuffer<float32> invstd, KernelBuffer<float32> x, KernelBuffer<float32> gamma, KernelBuffer<float32> beta, KernelBuffer<float32> mean, KernelBuffer<float32> variance, int64 n, int64 c, int64 hw, float32 eps) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.batchNorm(s, out, xhat, invstd, x, gamma, beta, mean, variance, n, c, hw, eps);
+    }
+
+    public static void batchNorm(KernelBuffer<float64> out, KernelBuffer<float64> xhat, KernelBuffer<float64> invstd, KernelBuffer<float64> x, KernelBuffer<float64> gamma, KernelBuffer<float64> beta, KernelBuffer<float64> mean, KernelBuffer<float64> variance, int64 n, int64 c, int64 hw, float32 eps) { DevicePlans.refuse("batchNorm2d"); }
+
+    /** Batch norm's gradients of gamma and beta together, over the n x c x hw blocks `g` and `xhat`. */
+    public static void batchNormParamsBack(KernelBuffer<float32> dgamma, KernelBuffer<float32> dbeta, KernelBuffer<float32> g, KernelBuffer<float32> xhat, int64 n, int64 c, int64 hw) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.batchNormParamsBack(s, dgamma, dbeta, g, xhat, n, c, hw);
+    }
+
+    public static void batchNormParamsBack(KernelBuffer<float64> dgamma, KernelBuffer<float64> dbeta, KernelBuffer<float64> g, KernelBuffer<float64> xhat, int64 n, int64 c, int64 hw) { DevicePlans.refuse("batchNorm2d"); }
+
+    /** Batch norm's gradient of gamma. */
+    public static void batchNormScaleBack(KernelBuffer<float32> dgamma, KernelBuffer<float32> g, KernelBuffer<float32> xhat, int64 n, int64 c, int64 hw) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.batchNormScaleBack(s, dgamma, g, xhat, n, c, hw);
+    }
+
+    public static void batchNormScaleBack(KernelBuffer<float64> dgamma, KernelBuffer<float64> g, KernelBuffer<float64> xhat, int64 n, int64 c, int64 hw) { DevicePlans.refuse("batchNorm2d"); }
+
+    /** Batch norm's gradient of beta. */
+    public static void batchNormShiftBack(KernelBuffer<float32> dbeta, KernelBuffer<float32> g, int64 n, int64 c, int64 hw) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.batchNormShiftBack(s, dbeta, g, n, c, hw);
+    }
+
+    public static void batchNormShiftBack(KernelBuffer<float64> dbeta, KernelBuffer<float64> g, int64 n, int64 c, int64 hw) { DevicePlans.refuse("batchNorm2d"); }
+
+    /** Batch norm's gradient of its input, from the saved `xhat` and `invstd`; `dgamma` and `dbeta` are read in training. */
+    public static void batchNormBack(KernelBuffer<float32> dx, KernelBuffer<float32> g, KernelBuffer<float32> xhat, KernelBuffer<float32> gamma, KernelBuffer<float32> invstd, KernelBuffer<float32> dgamma, KernelBuffer<float32> dbeta, int64 n, int64 c, int64 hw, boolean training) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.batchNormBack(s, dx, g, xhat, gamma, invstd, dgamma, dbeta, n, c, hw, training);
+    }
+
+    public static void batchNormBack(KernelBuffer<float64> dx, KernelBuffer<float64> g, KernelBuffer<float64> xhat, KernelBuffer<float64> gamma, KernelBuffer<float64> invstd, KernelBuffer<float64> dgamma, KernelBuffer<float64> dbeta, int64 n, int64 c, int64 hw, boolean training) { DevicePlans.refuse("batchNorm2d"); }
+
+    /** The VJP of the largest along the middle axis: `g`'s cotangent at the first element of each run of `x` equal to its largest, `mx`, and 0 elsewhere. */
+    public static void maxAxisBack(KernelBuffer<float32> out, KernelBuffer<float32> x, KernelBuffer<float32> mx, KernelBuffer<float32> g, int64 outer, int64 axisLen, int64 inner) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.maxAxisBack(s, out, x, mx, g, outer, axisLen, inner);
+    }
+
+    public static void maxAxisBack(KernelBuffer<float64> out, KernelBuffer<float64> x, KernelBuffer<float64> mx, KernelBuffer<float64> g, int64 outer, int64 axisLen, int64 inner) {
+        Reduce.alongAxisMaxBack<float64>(out, x, mx, g, outer, axisLen, inner);
+    }
+
+    /** `out` = `x` with each element dropped at rate `p` by a hash of `seed`, the rest scaled by 1 / (1 - p), and `mask` that factor. */
+    public static void dropout(KernelBuffer<float32> out, KernelBuffer<float32> mask, KernelBuffer<float32> x, int64 n, float32 p, uint64 seed) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.dropout(s, out, mask, x, n, p, seed);
+    }
+
+    public static void dropout(KernelBuffer<float64> out, KernelBuffer<float64> mask, KernelBuffer<float64> x, int64 n, float32 p, uint64 seed) { Dropout.apply<float64>(out, mask, x, n, p, seed); }
 
     /** The sum of `x[0..n)` (of its squares when `squares`), read back to the host. */
     public static float32 sumAll(KernelBuffer<float32> x, int64 n, boolean squares) {

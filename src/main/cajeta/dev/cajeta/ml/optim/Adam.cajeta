@@ -1,9 +1,11 @@
 package dev.cajeta.ml.optim;
 
 import cajeta.math.Tensor;
+import cajeta.xpu.KernelStream;
 import dev.cajeta.ml.nn.Parameter;
 import dev.cajeta.ml.grad.Ops;
-import dev.cajeta.ml.kernels.Optim;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.UpdateBatch;
 
 /**
  * Adam (Kingma & Ba) — adaptive moments (spec §5.1):
@@ -22,12 +24,14 @@ public final class Adam implements Optimizer {
     float32[] beta2Power;
     boolean[] active;          // trainable at the LAST step
     boolean hasState;
+    UpdateBatch<float32> batch;
 
     /** @EntryPoint */
     public Adam(#Parameter[] params, float32 lr) {
         this.params #= params;
         this.lr = lr;
         this.hasState = false;
+        this.batch #= heap UpdateBatch<float32>();
     }
 
     public float32 getLr() { return this.lr; }
@@ -72,25 +76,34 @@ public final class Adam implements Optimizer {
                 }
                 this.beta1Power[i] = this.beta1Power[i] * 0.9f;
                 this.beta2Power[i] = this.beta2Power[i] * 0.999f;
-                Adam.updateOne(this.params[i].get(), grads[i], this.m[i],
-                               this.v[i], this.lr,
-                               1.0f - this.beta1Power[i],
-                               1.0f - this.beta2Power[i]);
+                Tensor<float32> p = this.params[i].get();
+                float32 c1 = 1.0f - this.beta1Power[i];
+                float32 c2 = 1.0f - this.beta2Power[i];
+                if (p.isOnGpu()) {
+                    this.batch.add(p.deviceView("adam"), this.m[i].deviceView("adam"), this.v[i].deviceView("adam"), grads[i].deviceView("adam"), p.size(), c1, c2);
+                    if (this.batch.full()) { this.flush(); }
+                } else {
+                    Adam.updateOne(p, grads[i], this.m[i], this.v[i], this.lr, c1, c2);
+                }
             } else {
                 this.active[i] = false;
             }
             i = i + 1;
         }
+        this.flush();
+    }
+
+    /** Queues the step over the parameters gathered so far, at most four. */
+    void flush() {
+        if (this.batch.size() == 0) { return; }
+        Patterns.adamStep(KernelStream.current(), this.batch, this.lr, 0.0f, null);
+        this.batch.clear();
     }
 
     // One parameter's fused elementwise update (odometer over p's shape).
     static void updateOne(Tensor<float32> p, Tensor<float32> g,
                           Tensor<float32> m, Tensor<float32> v,
                           float32 lr, float32 c1, float32 c2) {
-        if (p.isOnGpu()) {
-            Optim.adamStep<float32>(p.deviceView("adam"), m.deviceView("adam"), v.deviceView("adam"), g.deviceView("adam"), p.size(), lr, c1, c2, 0.0f);
-            return;
-        }
         int64[] shape #= Tensor.shapeOf<float32>(p);
         int32 nd = (int32) shape.count();
         int64 total = Tensor.productOf(shape);

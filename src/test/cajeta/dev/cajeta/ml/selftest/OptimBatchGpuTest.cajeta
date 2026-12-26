@@ -1,0 +1,169 @@
+package dev.cajeta.ml.selftest;
+
+import cajeta.lang.String;
+import cajeta.math.Tensor;
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.grad.DevicePlans;
+import dev.cajeta.ml.grad.Ops;
+import dev.cajeta.ml.nn.Module;
+import dev.cajeta.ml.nn.Parameter;
+import dev.cajeta.ml.optim.Adam;
+import dev.cajeta.ml.optim.AdamW;
+import dev.cajeta.ml.optim.Optimizer;
+import dev.cajeta.ml.optim.SGD;
+
+/** kernel-patterns 10.2.1.9 and 10.2.1.6: a device step takes four tensors a launch for a model of any size, and batch norm's parts run as plans, each working out only what it returns. */
+public class OptimBatchGpuTest {
+    public OptimBatchGpuTest() { return; }
+
+    /** Launches of update piece `p`, whichever form serves this device. */
+    static int64 updates(String p) {
+        String k #= "UpdateSlots_dev_cajeta_ml_kernels_pattern_piece_" + p + "_float32_";
+        String gpu #= k + "items";
+        String cpu #= k + "spans";
+        return Device.kernelLaunchCount(gpu) + Device.kernelLaunchCount(cpu);
+    }
+
+    static #Optimizer make(int32 kind, SixNet net) {
+        if (kind == 0) { return heap Adam(net.parameters(), 0.01f); }
+        if (kind == 1) { return heap AdamW(net.parameters(), 0.01f, 0.05f); }
+        if (kind == 2) { return heap SGD(net.parameters(), 0.01f, 0.0f); }
+        return heap SGD(net.parameters(), 0.01f, 0.9f);
+    }
+
+    /** Three steps of optimizer `kind` over six parameters, the fifth frozen for the first step, on the device and on the host. */
+    static void steps(int32 kind, String piece) {
+        SixNet host = heap SixNet();
+        SixNet dev = heap SixNet();
+        Parameter[] hp #= host.parameters();
+        Parameter[] dp #= dev.parameters();
+        int32 i = 0;
+        while (i < 6) { dp[i].get().gpu(); i = i + 1; }
+        Optimizer ho #= OptimBatchGpuTest.make(kind, host);
+        Optimizer dv #= OptimBatchGpuTest.make(kind, dev);
+        int64 t = 0L;
+        while (t < 3L) {
+            hp[4].setTrainable(t > 0L);
+            dp[4].setTrainable(t > 0L);
+            Tensor<float32>[] hg = heap Tensor<float32>[6];
+            Tensor<float32>[] dg = heap Tensor<float32>[6];
+            i = 0;
+            while (i < 6) {
+                hg[i] #= AdamWHostTest.patterned(hp[i].get().shapeAt(0), hp[i].get().shapeAt(1), 3L * t + (int64) i, 0.01f);
+                dg[i] #= GradOpsGpuTest.onDevice(hg[i]);
+                i = i + 1;
+            }
+            int64 before = OptimBatchGpuTest.updates(piece);
+            ho.step(hg);
+            dv.step(dg);
+            Assert.equals(before + 2L, OptimBatchGpuTest.updates(piece));
+            t = t + 1L;
+        }
+        i = 0;
+        while (i < 6) {
+            GradOpsGpuTest.same("optimizer " + kind + " parameter " + i, hp[i].get(), dp[i].get());
+            i = i + 1;
+        }
+    }
+
+    @Test
+    public void aStepTakesFourTensorsALaunch() {
+        OptimBatchGpuTest.steps(0, "AdamStep");
+        OptimBatchGpuTest.steps(1, "AdamStep");
+        OptimBatchGpuTest.steps(2, "SgdStep");
+        OptimBatchGpuTest.steps(3, "MomentumStep");
+    }
+
+    /** The clip's scale is read inside the launch, and a scale of 0 leaves every parameter as it was. */
+    @Test
+    public void aScaledStepReadsItsScaleInTheLaunch() {
+        SixNet net = heap SixNet();
+        SixNet still = heap SixNet();
+        Parameter[] ps #= net.parameters();
+        Parameter[] want #= still.parameters();
+        Tensor<float32>[] gs = heap Tensor<float32>[6];
+        int32 i = 0;
+        while (i < 6) {
+            ps[i].get().gpu();
+            Tensor<float32> g #= AdamWHostTest.patterned(ps[i].get().shapeAt(0), ps[i].get().shapeAt(1), (int64) i, 0.01f);
+            gs[i] #= GradOpsGpuTest.onDevice(g);
+            i = i + 1;
+        }
+        AdamW opt = heap AdamW(net.parameters(), 0.01f, 0.05f);
+        KernelBuffer<float32> zero = heap KernelBuffer<float32>(1);
+        float32[] z = [0.0f];
+        zero.upload(z);
+        int64 scaled = Device.kernelLaunchCount("scaleBy_float32");
+        opt.stepScaled(gs, zero);
+        Assert.equals(scaled, Device.kernelLaunchCount("scaleBy_float32"));
+        i = 0;
+        while (i < 6) { GradOpsGpuTest.same("a step scaled by 0, parameter " + i, want[i].get(), ps[i].get()); i = i + 1; }
+    }
+
+    @Test
+    public void batchNormRunsThroughThePatternPlans() {
+        Tensor<float32> x #= GradOpsGpuTest.fill4(5L, 3L, 6L, 7L, 31L);
+        Tensor<float32> g #= GradOpsGpuTest.fill4(5L, 3L, 6L, 7L, 37L);
+        int64[] cs = [3L];
+        Tensor<float32> gamma #= Tensor.full<float32>(cs, 1.5f);
+        Tensor<float32> beta #= Tensor.full<float32>(cs, 0.25f);
+        Tensor<float32> xd #= GradOpsGpuTest.onDevice(x);
+        Tensor<float32> gd #= GradOpsGpuTest.onDevice(g);
+        Tensor<float32> gammaD #= GradOpsGpuTest.onDevice(gamma);
+        Tensor<float32> betaD #= GradOpsGpuTest.onDevice(beta);
+        Tensor<float32> mean #= Ops.channelMean<float32>(x);
+        Tensor<float32> var #= Ops.channelVar<float32>(x, mean);
+        Tensor<float32> xhat #= Tensor.zeros<float32>(Tensor.shapeOf<float32>(x));
+        Tensor<float32> inv #= Tensor.zeros<float32>(cs);
+        Tensor<float32> y #= Ops.batchNorm2d<float32>(x, gamma, beta, mean, var, 1.0e-5, xhat, inv);
+        Tensor<float32> xhatD #= GradOpsGpuTest.onDevice(xhat);
+        Tensor<float32> invD #= GradOpsGpuTest.onDevice(inv);
+        int64 ran = DevicePlans.runs();
+        Tensor<float32> meanD #= Ops.channelMean<float32>(xd);
+        Assert.equals(ran + 1L, DevicePlans.runs());
+        Tensor<float32> varD #= Ops.channelVar<float32>(xd, meanD);
+        Assert.equals(ran + 2L, DevicePlans.runs());
+        Tensor<float32> yD #= Ops.batchNorm2d<float32>(xd, gammaD, betaD, meanD, varD, 1.0e-5, xhatD, invD);
+        Assert.equals(ran + 3L, DevicePlans.runs());
+        Tensor<float32> dw #= Ops.normBackScale<float32>(g, xhat);
+        Tensor<float32> dwD #= Ops.normBackScale<float32>(gd, xhatD);
+        Assert.equals(ran + 4L, DevicePlans.runs());
+        Tensor<float32> db #= Ops.normBackShift<float32>(g);
+        Tensor<float32> dbD #= Ops.normBackShift<float32>(gd);
+        Assert.equals(ran + 5L, DevicePlans.runs());
+        Tensor<float32> dx #= Ops.batchNorm2dBackIn<float32>(g, xhat, gamma, inv, true);
+        Tensor<float32> dxD #= Ops.batchNorm2dBackIn<float32>(gd, xhatD, gammaD, invD, true);
+        Assert.equals(ran + 7L, DevicePlans.runs());
+        Tensor<float32> ev #= Ops.batchNorm2dBackIn<float32>(g, xhat, gamma, inv, false);
+        Tensor<float32> evD #= Ops.batchNorm2dBackIn<float32>(gd, xhatD, gammaD, invD, false);
+        Assert.equals(ran + 8L, DevicePlans.runs());
+        GradOpsGpuTest.sameWithin("channel mean", mean, meanD, 1.0e-5);
+        GradOpsGpuTest.sameWithin("channel variance", var, varD, 1.0e-5);
+        GradOpsGpuTest.sameWithin("batch norm", y, yD, 1.0e-4);
+        GradOpsGpuTest.sameWithin("batch norm scale gradient", dw, dwD, 1.0e-4);
+        GradOpsGpuTest.sameWithin("batch norm shift gradient", db, dbD, 1.0e-4);
+        GradOpsGpuTest.sameWithin("batch norm input gradient", dx, dxD, 1.0e-4);
+        GradOpsGpuTest.sameWithin("batch norm input gradient outside training", ev, evD, 1.0e-4);
+    }
+}
+
+/** Six parameters of different sizes. */
+class SixNet extends Module {
+    Parameter a;
+    Parameter b;
+    Parameter c;
+    Parameter d;
+    Parameter e;
+    Parameter f;
+
+    public SixNet() {
+        this.a = heap Parameter(AdamWHostTest.patterned(37L, 29L, 11L, 0.004f));
+        this.b = heap Parameter(AdamWHostTest.patterned(1L, 29L, 13L, 0.004f));
+        this.c = heap Parameter(AdamWHostTest.patterned(29L, 64L, 17L, 0.004f));
+        this.d = heap Parameter(AdamWHostTest.patterned(1L, 64L, 19L, 0.004f));
+        this.e = heap Parameter(AdamWHostTest.patterned(64L, 10L, 23L, 0.004f));
+        this.f = heap Parameter(AdamWHostTest.patterned(1L, 10L, 27L, 0.004f));
+    }
+}
