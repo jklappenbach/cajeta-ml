@@ -269,6 +269,28 @@ public final class DevicePlans {
         Loss.cosineRows<float64>(out, cache, a, b, rows, d, eps);
     }
 
+    /** `out` = the mean cross-entropy VJP from the logits `x`, their `lse` a row and the scalar cotangent `g`. */
+    public static void crossEntropyBack(KernelBuffer<float32> out, KernelBuffer<float32> x, KernelBuffer<float32> lse, KernelBuffer<float32> targets, KernelBuffer<float32> g, int64 rows, int64 cols) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.crossEntropyBack(s, out, x, lse, targets, g, rows, cols);
+    }
+
+    public static void crossEntropyBack(KernelBuffer<float64> out, KernelBuffer<float64> x, KernelBuffer<float64> lse, KernelBuffer<float64> targets, KernelBuffer<float64> g, int64 rows, int64 cols) {
+        Loss.nllBackward<float64>(out, x, lse, targets, g, rows, cols);
+    }
+
+    /** `out` = the cosine VJP for `src` against `other` from the cotangent `g` a row and {@link #cosineRows}'s `cache`; `src` is the first input when `wantA`. */
+    public static void cosineBack(KernelBuffer<float32> out, KernelBuffer<float32> g, KernelBuffer<float32> src, KernelBuffer<float32> other, KernelBuffer<float32> cache, int64 rows, int64 d, float32 eps, boolean wantA) {
+        KernelStream s #= KernelStream.current();
+        DevicePlans.ran = DevicePlans.ran + 1L;
+        Patterns.cosineBack(s, out, g, src, other, cache, rows, d, eps, wantA);
+    }
+
+    public static void cosineBack(KernelBuffer<float64> out, KernelBuffer<float64> g, KernelBuffer<float64> src, KernelBuffer<float64> other, KernelBuffer<float64> cache, int64 rows, int64 d, float32 eps, boolean wantA) {
+        Loss.cosineBackward<float64>(out, g, src, other, cache, rows, d, eps, wantA);
+    }
+
     /** `out` = the row softmax VJP of `g` from the softmax `y`, or the log-softmax VJP from the log-softmax `y` when `logForm`. */
     public static void softmaxBack(KernelBuffer<float32> out, KernelBuffer<float32> y, KernelBuffer<float32> g, int64 rows, int64 cols, boolean logForm) {
         KernelStream s #= KernelStream.current();

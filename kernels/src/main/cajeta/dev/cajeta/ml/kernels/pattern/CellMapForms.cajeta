@@ -1,0 +1,106 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Vector;
+
+/** Forms of a chain over cells with no reduce stage: an element a lane on a GPU, a span of one row a work item on a cpu. No form joins values, so all give the same bits. */
+public final class CellMapForms<N, F, E> {
+    public CellMapForms() { return; }
+
+    /** The `w` values of row `r` in `v`, the rest zero. */
+    @Device
+    static Vector<float32,4> held(KernelBuffer<E> v, uint32 r, uint32 w) {
+        float32 a = (float32) v[r * w];
+        float32 b = 0.0f;
+        float32 c = 0.0f;
+        float32 d = 0.0f;
+        if (w > 1) { b = (float32) v[r * w + 1]; }
+        if (w > 2) { c = (float32) v[r * w + 2]; }
+        if (w > 3) { d = (float32) v[r * w + 3]; }
+        return Cells.of(a, b, c, d);
+    }
+
+    /** The entry stage's results for row `r`. */
+    @Device
+    static Vector<float32,4> entered(KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> g, uint32 r, uint32 rows, uint32 cols, float32 c) {
+        Vector<float32,4> a = Cells.zero();
+        Vector<float32,4> b = Cells.zero();
+        float32 run = 0.0f;
+        if (N.rowValues() > 0) { a = CellMapForms.held(v0, r, (uint32) N.width(0)); }
+        if (N.rowValues() > 1) { b = CellMapForms.held(v1, r, (uint32) N.width(1)); }
+        if (N.runValue() > 0) { run = (float32) g[0]; }
+        return N.enter(a, b, run, rows, cols, c);
+    }
+
+    /** The finish of element `j` of the row whose first element is `base`. */
+    @Device
+    static float32 mapped(KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, Vector<float32,4> p, uint32 base, uint32 j) {
+        float32 a0 = (float32) x0[base + j];
+        float32 a1 = 0.0f;
+        float32 a2 = 0.0f;
+        float32 k0 = 0.0f;
+        float32 k1 = 0.0f;
+        if (F.operands() > 1) { a1 = (float32) x1[base + j]; }
+        if (F.operands() > 2) { a2 = (float32) x2[base + j]; }
+        if (F.columns() > 0) { k0 = (float32) c0[j]; }
+        if (F.columns() > 1) { k1 = (float32) c1[j]; }
+        return F.apply(Cells.of(a0, a1, a2), Cells.of(k0, k1), p, (int64) j);
+    }
+
+    @Kernel(targets = {"gpu"})
+    public static void items(KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1,
+                             KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> g, uint32 rows, uint32 cols, float32 c) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < rows * cols) {
+            uint32 r = t / cols;
+            uint32 base = r * cols;
+            Vector<float32,4> p = CellMapForms.entered(v0, v1, g, r, rows, cols, c);
+            out[t] = (E) CellMapForms.mapped(x0, x1, x2, c0, c1, p, base, t - base);
+        }
+    }
+
+    /** Work item `t` maps `many` whole rows, or part `t % parts` of one row in spans of `span`; one of `many` and `parts` is 1. */
+    @Kernel(targets = {"cpu"})
+    public static void spans(KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1,
+                             KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> g, uint32 rows, uint32 cols, uint32 span, uint32 parts, uint32 many, float32 c) {
+        uint32 t = KernelThread.globalIdX();
+        uint32 r = (t / parts) * many;
+        uint32 last = r + many;
+        if (last > rows) { last = rows; }
+        uint32 from = (t % parts) * span;
+        uint32 end = from + span;
+        if (end > cols) { end = cols; }
+        while (r < last) {
+            uint32 base = r * cols;
+            Vector<float32,4> p = CellMapForms.entered(v0, v1, g, r, rows, cols, c);
+            uint32 j = from;
+            while (j < end) {
+                out[base + j] = (E) CellMapForms.mapped(x0, x1, x2, c0, c1, p, base, j);
+                j = j + 1;
+            }
+            r = r + 1;
+        }
+    }
+
+    public #String gpuKernel() { return "" + items.registeredName(); }
+
+    public #String cpuKernel() { return "" + spans.registeredName(); }
+
+    /** An element a lane; queued on `s`. */
+    public void runItems(^KernelStream s, ^KernelBuffer<E> out, ^KernelBuffer<E> x0, ^KernelBuffer<E> x1, ^KernelBuffer<E> x2, ^KernelBuffer<E> c0, ^KernelBuffer<E> c1,
+                         ^KernelBuffer<E> v0, ^KernelBuffer<E> v1, ^KernelBuffer<E> g, uint32 rows, uint32 cols, float32 c) {
+        items.launch(s, grid: [(rows * cols + 255) / 256], block: [256])(out, x0, x1, x2, c0, c1, v0, v1, g, rows, cols, c);
+    }
+
+    /** A work item about `span` elements: whole rows while they are shorter, else a span of one; queued on `s`. */
+    public void runSpans(^KernelStream s, ^KernelBuffer<E> out, ^KernelBuffer<E> x0, ^KernelBuffer<E> x1, ^KernelBuffer<E> x2, ^KernelBuffer<E> c0, ^KernelBuffer<E> c1,
+                         ^KernelBuffer<E> v0, ^KernelBuffer<E> v1, ^KernelBuffer<E> g, uint32 rows, uint32 cols, uint32 span, float32 c) {
+        uint32 parts = (cols + span - 1) / span;
+        uint32 many = span / cols;
+        if (many < 1) { many = 1; }
+        spans.launch(s, grid: [((rows + many - 1) / many) * parts], block: [1])(out, x0, x1, x2, c0, c1, v0, v1, g, rows, cols, span, parts, many, c);
+    }
+}

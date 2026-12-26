@@ -1,0 +1,30 @@
+package dev.cajeta.ml.kernels.pattern.piece;
+
+import cajeta.xpu.Vector;
+import dev.cajeta.ml.kernels.pattern.Cells;
+
+/** Entry stage of the cosine VJP for `a`, from a cotangent a row and the saved |a|, |b| and cosine: g, max(|a| |b|, c), the cosine, max(|a|^2, c). */
+public final class CosineEnterA {
+    public CosineEnterA() { return; }
+
+    @Device
+    public static int32 rowValues() { return 2; }
+
+    @Device
+    public static int32 width(int32 k) {
+        if (k == 0) { return 1; }
+        return 3;
+    }
+
+    @Device
+    public static int32 runValue() { return 0; }
+
+    @Device
+    public static Vector<float32,4> enter(Vector<float32,4> a, Vector<float32,4> b, float32 run, uint32 rows, uint32 cols, float32 c) {
+        float32 den = b.x * b.y;
+        if (den < c) { den = c; }
+        float32 sq = b.x * b.x;
+        if (sq < c) { sq = c; }
+        return Cells.of(a.x, den, b.z, sq);
+    }
+}

@@ -18,6 +18,8 @@ import dev.cajeta.ml.nn.ReLU;
 import dev.cajeta.ml.nn.Sequential;
 import dev.cajeta.ml.train.SpelaConfig;
 import dev.cajeta.ml.train.SpelaTrainer;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.CellPlan;
 
 /**
  * cajeta-ml-gpu 28.2.9: SpelaTrainer's per-layer step on the device follows the host's loss
@@ -323,6 +325,13 @@ public class SpelaDeviceTest {
         Assert.equals(2L, Device.kernelLaunchCount("adamSlots_float32") - a1);
     }
 
+    /** Launches so far of the composed head's loss gradient, by its pattern kernel or the hand one. */
+    static int64 composedHeadLaunches() {
+        CellPlan<float32> back #= Patterns.crossEntropyBack();
+        String k #= back.kernelFor(10L);
+        return Device.kernelLaunchCount(k) + Device.kernelLaunchCount("nllBack_float32");
+    }
+
     /**
      * spela-kernels 4.1.1: a device batch computes each layer's loss and the output's gradient in
      * the fused head, once a layer, and none of the composed head's kernels (the cross-entropy
@@ -347,12 +356,10 @@ public class SpelaDeviceTest {
         yd.gpu();
         dev.trainBatch(xd, yd);
         int64 h0 = Device.kernelLaunchCount("headRows_float32");
-        int64 c0 = Device.kernelLaunchCount("crossEntropyRow_float32")
-            + Device.kernelLaunchCount("l2normBack_float32") + Device.kernelLaunchCount("nllBack_float32");
+        int64 c0 = SpelaDeviceTest.composedHeadLaunches();
         dev.trainBatch(xd, yd);
         int64 heads = Device.kernelLaunchCount("headRows_float32") - h0;
-        int64 composed = Device.kernelLaunchCount("crossEntropyRow_float32")
-            + Device.kernelLaunchCount("l2normBack_float32") + Device.kernelLaunchCount("nllBack_float32") - c0;
+        int64 composed = SpelaDeviceTest.composedHeadLaunches() - c0;
         System.stdout.println("  device batch: fused heads " + heads + ", composed-head launches " + composed);
         Assert.equals((int64) dev.layerCount(), heads);
         Assert.equals(0L, composed);
@@ -489,7 +496,9 @@ public class SpelaDeviceTest {
         fused.trainBatch(x, y);
         Assert.isTrue(Device.kernelLaunchCount(probe) > p0);
         int64 p1 = Device.kernelLaunchCount(probe);
+        int64 before = SpelaDeviceTest.composedHeadLaunches();
         composed.trainBatch(x, y);
+        if (lossType != SpelaConfig.COSINE) { Assert.isTrue(SpelaDeviceTest.composedHeadLaunches() > before); }
         Assert.equals(p1, Device.kernelLaunchCount(probe));
         float64[] fv = [fused.lastLossAt(0)];
         float64[] cv = [composed.lastLossAt(0)];

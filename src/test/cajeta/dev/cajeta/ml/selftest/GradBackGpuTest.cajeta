@@ -1053,6 +1053,35 @@ public class GradBackGpuTest {
     }
 
     @Test
+    public void lossGradientsRunThroughThePatternPlans() {
+        int64[] xs = [6L, 40L];
+        Tensor<float32> x #= GradBackGpuTest.fill(xs, 3L, false);
+        Tensor<float32> y #= GradBackGpuTest.fill(xs, 29L, false);
+        Tensor<float32> xd #= GradBackGpuTest.onDevice(x);
+        Tensor<float32> yd #= GradBackGpuTest.onDevice(y);
+        int64[] ts = [6L];
+        Tensor<float32> tg #= Tensor.zeros<float32>(ts);
+        tg.flatSet(1, 39.0f);
+        tg.flatSet(4, 7.0f);
+        Tensor<float32> tgD #= GradBackGpuTest.onDevice(tg);
+        GradTape<float32> t = heap GradTape<float32>();
+        GradTensor a = t.leaf(xd, true);
+        GradTensor b = t.leaf(yd, true);
+        GradTensor loss = t.add(t.crossEntropy(a, tgD), t.sum(t.cosineSim(a, b)));
+        int64 hand = Device.kernelLaunchCount("nllBack_float32") + Device.kernelLaunchCount("cosineBack_float32");
+        int64 before = DevicePlans.runs();
+        t.backward(loss);
+        Assert.equals(hand, Device.kernelLaunchCount("nllBack_float32") + Device.kernelLaunchCount("cosineBack_float32"));
+        Assert.isTrue(DevicePlans.runs() >= before + 3L);
+        GradTape<float32> h = heap GradTape<float32>();
+        GradTensor ha = h.leaf(x, true);
+        GradTensor hb = h.leaf(y, true);
+        h.backward(h.add(h.crossEntropy(ha, tg), h.sum(h.cosineSim(ha, hb))));
+        GradBackGpuTest.sameGrad("loss back, first input", h.gradOf(ha), t.gradOf(a));
+        GradBackGpuTest.sameGrad("loss back, second input", h.gradOf(hb), t.gradOf(b));
+    }
+
+    @Test
     public void activationsAndTheirGradientsRunThroughThePatternPlans() {
         int64[] xs = [5L, 33L];
         Tensor<float32> x #= GradBackGpuTest.fill(xs, 11L, false);

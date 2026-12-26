@@ -1,0 +1,193 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.Cajeta;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.nn.Loss;
+import dev.cajeta.ml.kernels.pattern.CellLimits;
+import dev.cajeta.ml.kernels.pattern.CellMap;
+import dev.cajeta.ml.kernels.pattern.CellPlan;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns spec 6.6a, 6.10, 6.10a, 6.12a, 6.13: a chain with no reduce stage enters each row, then maps its cells, and gives the hand kernels' bits. */
+public class PatternCellMapTest {
+    public PatternCellMapTest() { return; }
+
+    /** `n` small whole numbers, so a sum of products is exact however it is fused. */
+    static #KernelBuffer<float32> whole(int64 n, int64 salt, float32[] keep) {
+        int64 i = 0L;
+        while (i < n) { keep[(int32) i] = (float32) (((i + salt) * 7919L) % 31L - 15L); i = i + 1L; }
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) n);
+        b.upload(keep);
+        return #b;
+    }
+
+    static void crossEntropyBack(int64 rows, int64 cols) {
+        KernelBuffer<float32> x #= PatternCellChainTest.filled(rows * cols, 3L, 0.0f);
+        KernelBuffer<float32> lse #= PatternCellChainTest.filled(rows, 13L, 4.0f);
+        float32[] tg = heap float32[rows];
+        int64 r = 0L;
+        while (r < rows) { tg[(int32) r] = (float32) ((r * 7L + 3L) % cols); r = r + 1L; }
+        if (rows > 2L) { tg[1] = -1.0f; tg[2] = (float32) cols; }
+        KernelBuffer<float32> targets = heap KernelBuffer<float32>((uint64) rows);
+        targets.upload(tg);
+        float32[] hg = [0.75f];
+        KernelBuffer<float32> g = heap KernelBuffer<float32>((uint64) 1L);
+        g.upload(hg);
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelStream s #= KernelStream.current();
+        Patterns.crossEntropyBack(s, got, x, lse, targets, g, rows, cols);
+        Loss.nllBackward<float32>(want, x, lse, targets, g, rows, cols);
+        s.sync();
+        PatternCellChainTest.same("cross-entropy vjp " + rows + "x" + cols, got, want, rows * cols);
+    }
+
+    /** Spec 6.6a, 6.10a: the value for the run is a device scalar and the entry reads two row values. */
+    @Test
+    public void theCrossEntropyVjpGivesTheHandKernelsBits() {
+        int64[] m #= ValueCheck.mark();
+        PatternCellMapTest.crossEntropyBack(3L, 1L);
+        PatternCellMapTest.crossEntropyBack(64L, 10L);
+        PatternCellMapTest.crossEntropyBack(300L, 100L);
+        PatternCellMapTest.crossEntropyBack(5L, 255L);
+        PatternCellMapTest.crossEntropyBack(7L, 1003L);
+        PatternCellMapTest.crossEntropyBack(33L, 4096L);
+        PatternCellMapTest.crossEntropyBack(1L, 10001L);
+        ValueCheck.credit(m);
+    }
+
+    static void cosineBack(int64 rows, int64 cols, float32 eps) {
+        KernelBuffer<float32> a #= PatternCellChainTest.filled(rows * cols, 3L, 0.0f);
+        KernelBuffer<float32> b #= PatternCellChainTest.filled(rows * cols, 11L, 0.0f);
+        KernelBuffer<float32> g #= PatternCellChainTest.filled(rows, 23L, 0.0f);
+        KernelBuffer<float32> cos = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> cache = heap KernelBuffer<float32>((uint64) (rows * 3L));
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelStream s #= KernelStream.current();
+        Loss.cosineRows<float32>(cos, cache, a, b, rows, cols, eps);
+        Patterns.cosineBack(s, got, g, a, b, cache, rows, cols, eps, true);
+        Loss.cosineBackward<float32>(want, g, a, b, cache, rows, cols, eps, true);
+        s.sync();
+        PatternCellChainTest.same("cosine vjp of a " + rows + "x" + cols, got, want, rows * cols);
+        Patterns.cosineBack(s, got, g, b, a, cache, rows, cols, eps, false);
+        Loss.cosineBackward<float32>(want, g, b, a, cache, rows, cols, eps, false);
+        s.sync();
+        PatternCellChainTest.same("cosine vjp of b " + rows + "x" + cols, got, want, rows * cols);
+    }
+
+    /** Spec 6.12a: one of the entry's row buffers holds three values a row. */
+    @Test
+    public void theCosineVjpGivesTheHandKernelsBits() {
+        int64[] m #= ValueCheck.mark();
+        PatternCellMapTest.cosineBack(3L, 1L, 0.00000001f);
+        PatternCellMapTest.cosineBack(300L, 10L, 0.00000001f);
+        PatternCellMapTest.cosineBack(9L, 100L, 0.00000001f);
+        PatternCellMapTest.cosineBack(5L, 255L, 100000.0f);
+        PatternCellMapTest.cosineBack(7L, 1003L, 0.00000001f);
+        PatternCellMapTest.cosineBack(33L, 4096L, 0.00000001f);
+        PatternCellMapTest.cosineBack(1L, 10001L, 0.00000001f);
+        ValueCheck.credit(m);
+    }
+
+    /** Spec 6.7, 6.10, 6.12a: a full cell with both row buffers wide and a value for the run gives the host's bits. */
+    @Test
+    public void aFullCellGivesTheHostsBits() {
+        int64[] m #= ValueCheck.mark();
+        CellMap<WideEnter, WideFinish> op = heap CellMap<WideEnter, WideFinish>();
+        CellPlan<float32> p #= op.prepare();
+        int64[] colsOf = [1L, 10L, 255L, 1003L, 9000L];
+        int64 rows = 11L;
+        int32 t = 0;
+        while (t < 5) {
+            int64 cols = colsOf[t];
+            float32[] hx = heap float32[rows * cols];
+            float32[] hy = heap float32[rows * cols];
+            float32[] hz = heap float32[rows * cols];
+            float32[] h0 = heap float32[cols];
+            float32[] h1 = heap float32[cols];
+            float32[] ha = heap float32[rows * 4L];
+            float32[] hb = heap float32[rows * 2L];
+            float32[] hr = heap float32[1];
+            KernelBuffer<float32> x #= PatternCellMapTest.whole(rows * cols, 3L, hx);
+            KernelBuffer<float32> y #= PatternCellMapTest.whole(rows * cols, 5L, hy);
+            KernelBuffer<float32> z #= PatternCellMapTest.whole(rows * cols, 7L, hz);
+            KernelBuffer<float32> c0 #= PatternCellMapTest.whole(cols, 11L, h0);
+            KernelBuffer<float32> c1 #= PatternCellMapTest.whole(cols, 13L, h1);
+            KernelBuffer<float32> a #= PatternCellMapTest.whole(rows * 4L, 17L, ha);
+            KernelBuffer<float32> b #= PatternCellMapTest.whole(rows * 2L, 19L, hb);
+            KernelBuffer<float32> run #= PatternCellMapTest.whole(1L, 23L, hr);
+            KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) (rows * cols));
+            KernelStream s #= KernelStream.current();
+            p.run(s, got, rows, cols, 6.0f, x, y, z, c0, c1, a, b, run);
+            s.sync();
+            float32[] hg = heap float32[rows * cols];
+            got.download(hg);
+            int64 bad = 0L;
+            int64 i = 0L;
+            while (i < rows * cols) {
+                int32 r = (int32) (i / cols);
+                int32 j = (int32) (i % cols);
+                float32 e0 = ha[r * 4] + 2.0f * ha[r * 4 + 1];
+                float32 e1 = ha[r * 4 + 2] - ha[r * 4 + 3];
+                float32 e2 = hb[r * 2] + 3.0f * hb[r * 2 + 1];
+                float32 e3 = hr[0] + 6.0f + (float32) rows + (float32) cols;
+                float32 want = hx[(int32) i] * e0 + hy[(int32) i] * e1 + hz[(int32) i] * e2 + h0[j] - 2.0f * h1[j] + e3 + (float32) (j % 7);
+                if (Cajeta.f32ToBits(hg[(int32) i]) != Cajeta.f32ToBits(want)) {
+                    if (bad == 0L) { System.stdout.println("full cell " + rows + "x" + cols + " at " + i + ": got " + hg[(int32) i] + " want " + want); }
+                    bad = bad + 1L;
+                }
+                i = i + 1L;
+            }
+            Assert.equals(0L, bad);
+            t = t + 1;
+        }
+        ValueCheck.credit(m);
+    }
+
+    /** Spec 6.7: a run given fewer buffers than the stages read is refused with both counts. */
+    @Test
+    public void aRunCountsTheValueForTheRun() {
+        CellMap<WideEnter, WideFinish> op = heap CellMap<WideEnter, WideFinish>();
+        CellPlan<float32> p #= op.prepare();
+        KernelBuffer<float32> x #= PatternCellChainTest.filled(64L, 3L, 0.0f);
+        boolean refused = false;
+        try {
+            p.run(KernelStream.current(), x, 4L, 8L, 0.0f, x, x, x, x, x, x, x);
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            refused = msg.contains("8") && msg.contains("7");
+        }
+        Assert.isTrue(refused);
+    }
+
+    static boolean refuses(int32 operands, int32 columns, int32 finishRows, int32 rowValues, int32 w0, int32 w1, String word) {
+        try {
+            CellLimits.map(operands, columns, finishRows, rowValues, w0, w1);
+        } catch (XpuLaunchException e) {
+            String msg = e.getMessage();
+            return msg.contains(word);
+        }
+        return false;
+    }
+
+    /** Spec 6.12, 6.12a: a chain past a limit is refused with a message naming it; one at every limit is not. */
+    @Test
+    public void aMapPastALimitIsRefusedByName() {
+        CellLimits.map(3, 2, 0, 2, 4, 4);
+        CellLimits.map(1, 0, 0, 0, 1, 1);
+        Assert.isTrue(PatternCellMapTest.refuses(4, 0, 0, 0, 1, 1, "operands"));
+        Assert.isTrue(PatternCellMapTest.refuses(0, 0, 0, 0, 1, 1, "operands"));
+        Assert.isTrue(PatternCellMapTest.refuses(1, 3, 0, 0, 1, 1, "column values"));
+        Assert.isTrue(PatternCellMapTest.refuses(1, 0, 0, 3, 1, 1, "row buffers"));
+        Assert.isTrue(PatternCellMapTest.refuses(1, 0, 0, 1, 5, 1, "values a row"));
+        Assert.isTrue(PatternCellMapTest.refuses(1, 0, 0, 2, 1, 0, "values a row"));
+        Assert.isTrue(PatternCellMapTest.refuses(1, 0, 1, 1, 1, 1, "entry stage"));
+    }
+}

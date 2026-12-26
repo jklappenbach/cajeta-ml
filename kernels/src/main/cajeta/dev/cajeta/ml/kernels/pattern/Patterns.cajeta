@@ -15,7 +15,12 @@ import dev.cajeta.ml.kernels.pattern.piece.L2BackSums;
 import dev.cajeta.ml.kernels.pattern.piece.L2Scale;
 import dev.cajeta.ml.kernels.pattern.piece.LayerBackOut;
 import dev.cajeta.ml.kernels.pattern.piece.LayerBackSums;
+import dev.cajeta.ml.kernels.pattern.piece.CosineBackOut;
+import dev.cajeta.ml.kernels.pattern.piece.CosineEnterA;
+import dev.cajeta.ml.kernels.pattern.piece.CosineEnterB;
 import dev.cajeta.ml.kernels.pattern.piece.CosineRows;
+import dev.cajeta.ml.kernels.pattern.piece.CrossEntropyBackOut;
+import dev.cajeta.ml.kernels.pattern.piece.CrossEntropyEnter;
 import dev.cajeta.ml.kernels.pattern.piece.CrossEntropyRows;
 import dev.cajeta.ml.kernels.pattern.piece.RowExpSum;
 import dev.cajeta.ml.kernels.pattern.piece.CosineSums;
@@ -73,6 +78,9 @@ public final class Patterns {
     static CellPlan<float32> cosineRowsPlan;
     static CellPlan<float32> layerNormSavedPlan;
     static CellPlan<float32> crossEntropyRowsPlan;
+    static CellPlan<float32> crossEntropyBackPlan;
+    static CellPlan<float32> cosineBackAPlan;
+    static CellPlan<float32> cosineBackBPlan;
     static CellPlan<float32> logSoftmaxBackPlan;
     static UnaryPlan<float32> negPlan;
     static UnaryPlan<float32> scalePlan;
@@ -245,6 +253,34 @@ public final class Patterns {
                                   int64 rows, int64 cols, float32 eps) {
         if (Patterns.cosineRowsPlan == null) { Patterns.cosineRowsPlan #= Patterns.cosineRows(); Patterns.made = Patterns.made + 1L; }
         Patterns.cosineRowsPlan.run(s, out, rows, cols, eps, a, b, cache);
+    }
+
+    /** The VJP of the mean cross-entropy from the saved log-sum-exp a row. */
+    public static #CellPlan<float32> crossEntropyBack() { return heap CellMapPlan<CrossEntropyEnter, CrossEntropyBackOut, Rows, Stable, float32>(); }
+
+    /** `out` = (softmax(x) - onehot(target)) g[0] / rows over `rows` rows of `cols`, from the logits `x` and `lse` a row; queued on `s`. */
+    public static void crossEntropyBack(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, KernelBuffer<float32> lse, KernelBuffer<float32> targets, KernelBuffer<float32> g,
+                                        int64 rows, int64 cols) {
+        if (Patterns.crossEntropyBackPlan == null) { Patterns.crossEntropyBackPlan #= Patterns.crossEntropyBack(); Patterns.made = Patterns.made + 1L; }
+        Patterns.crossEntropyBackPlan.run(s, out, rows, cols, 0.0f, x, lse, targets, g);
+    }
+
+    /** The VJP of the cosine a row for its first input, or for its second when `wantA` is false. */
+    public static #CellPlan<float32> cosineBack(boolean wantA) {
+        if (wantA) { return heap CellMapPlan<CosineEnterA, CosineBackOut, Rows, Stable, float32>(); }
+        return heap CellMapPlan<CosineEnterB, CosineBackOut, Rows, Stable, float32>();
+    }
+
+    /** `out` = the cosine VJP for `src` against `other` from the cotangent `g` a row and {@link #cosineRows}'s `cache`; `src` is its first input when `wantA`; queued on `s`. */
+    public static void cosineBack(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> g, KernelBuffer<float32> src, KernelBuffer<float32> other, KernelBuffer<float32> cache,
+                                  int64 rows, int64 cols, float32 eps, boolean wantA) {
+        if (wantA) {
+            if (Patterns.cosineBackAPlan == null) { Patterns.cosineBackAPlan #= Patterns.cosineBack(true); Patterns.made = Patterns.made + 1L; }
+            Patterns.cosineBackAPlan.run(s, out, rows, cols, eps, src, other, g, cache);
+            return;
+        }
+        if (Patterns.cosineBackBPlan == null) { Patterns.cosineBackBPlan #= Patterns.cosineBack(false); Patterns.made = Patterns.made + 1L; }
+        Patterns.cosineBackBPlan.run(s, out, rows, cols, eps, src, other, g, cache);
     }
 
     /** The VJP of the row softmax, or of the row log-softmax when `logForm`. */

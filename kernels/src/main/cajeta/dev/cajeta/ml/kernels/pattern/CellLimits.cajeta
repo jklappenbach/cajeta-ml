@@ -1,0 +1,22 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.XpuLaunchException;
+
+/** What a cell holds (kernel-patterns spec 6.12, 6.12a). */
+public final class CellLimits {
+    public CellLimits() { return; }
+
+    /** Refuses, naming the limit, a map whose stages read more than a cell holds; `w0` and `w1` are the row buffers' values a row. */
+    public static void map(int32 operands, int32 columns, int32 finishRows, int32 rowValues, int32 w0, int32 w1) {
+        if (operands < 1 || operands > 3) { throw heap XpuLaunchException("CellMap: a cell holds 1 to 3 operands, and this chain reads " + operands); }
+        if (columns > 2) { throw heap XpuLaunchException("CellMap: a cell holds at most 2 column values, and this chain reads " + columns); }
+        if (finishRows > 0) { throw heap XpuLaunchException("CellMap: the finish stage takes the row's values from the entry stage, and this one reads " + finishRows + " of its own"); }
+        if (rowValues > 2) { throw heap XpuLaunchException("CellMap: an entry stage reads at most 2 row buffers, and this one reads " + rowValues); }
+        if (rowValues > 0) { CellLimits.width(0, w0); }
+        if (rowValues > 1) { CellLimits.width(1, w1); }
+    }
+
+    static void width(int32 k, int32 w) {
+        if (w < 1 || w > 4) { throw heap XpuLaunchException("CellMap: a row buffer holds 1 to 4 values a row, and buffer " + k + " of this entry stage holds " + w); }
+    }
+}
