@@ -10,9 +10,9 @@ import cajeta.xpu.Vector;
 import cajeta.xpu.Workgroup;
 
 /**
- * Two-stage chain over cells, GPU workgroup form for any row: 256 lanes own a row and stride it once a stage and once
- * for the finish; each stage joins its partials in shared memory as `l` with `l + m` for m = 128 to 1. Lane 0 writes the
- * row stage's values.
+ * Two-stage chain over cells, GPU workgroup form for any row: 256 lanes own a row and stride it once a stage, up to eight loads
+ * ahead, and once for the finish; each stage joins its partials in shared memory as `l` with `l + m` for m = 128 to 1.
+ * Lane 0 writes the row stage's values.
  */
 public final class CellChain2Group<S1, S2, F, R, E> {
     public CellChain2Group() { return; }
@@ -50,6 +50,14 @@ public final class CellChain2Group<S1, S2, F, R, E> {
         return Cells.of(a, y, z, w);
     }
 
+    /** The finish of element `j` of the row at `base`. */
+    @Device
+    static float32 mapped(KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, float32 r0, float32 r1, uint32 base, uint32 j, Vector<float32,4> first, Vector<float32,4> p) {
+        Vector<float32,4> at = CellChain2Group.cell(x0, x1, x2, base + j);
+        Vector<float32,4> bd = CellChain2Group.bound(c0, c1, r0, r1, j);
+        return F.apply(at, bd, S2.lift(at, bd, first, (int64) j), p, (int64) j);
+    }
+
     @Kernel(targets = {"gpu"})
     public static void group(KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2,
                              KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> o0, KernelBuffer<E> o1, uint32 cols, float32 c) {
@@ -67,6 +75,30 @@ public final class CellChain2Group<S1, S2, F, R, E> {
         uint32 m = 0;
         Vector<float32,4> acc = S1.identity();
         uint32 i = lane;
+        uint32 ahead = 0;
+        if (cols > 768) { ahead = cols - 768; }
+        uint32 far = 0;
+        if (cols > 1792) { far = cols - 1792; }
+        while (i < far) {
+            Vector<float32,4> g0 = S1.lift(CellChain2Group.cell(x0, x1, x2, base + i), CellChain2Group.bound(c0, c1, r0, r1, i), (int64) i);
+            Vector<float32,4> g1 = S1.lift(CellChain2Group.cell(x0, x1, x2, base + i + 256), CellChain2Group.bound(c0, c1, r0, r1, i + 256), (int64) (i + 256));
+            Vector<float32,4> g2 = S1.lift(CellChain2Group.cell(x0, x1, x2, base + i + 512), CellChain2Group.bound(c0, c1, r0, r1, i + 512), (int64) (i + 512));
+            Vector<float32,4> g3 = S1.lift(CellChain2Group.cell(x0, x1, x2, base + i + 768), CellChain2Group.bound(c0, c1, r0, r1, i + 768), (int64) (i + 768));
+            Vector<float32,4> g4 = S1.lift(CellChain2Group.cell(x0, x1, x2, base + i + 1024), CellChain2Group.bound(c0, c1, r0, r1, i + 1024), (int64) (i + 1024));
+            Vector<float32,4> g5 = S1.lift(CellChain2Group.cell(x0, x1, x2, base + i + 1280), CellChain2Group.bound(c0, c1, r0, r1, i + 1280), (int64) (i + 1280));
+            Vector<float32,4> g6 = S1.lift(CellChain2Group.cell(x0, x1, x2, base + i + 1536), CellChain2Group.bound(c0, c1, r0, r1, i + 1536), (int64) (i + 1536));
+            Vector<float32,4> g7 = S1.lift(CellChain2Group.cell(x0, x1, x2, base + i + 1792), CellChain2Group.bound(c0, c1, r0, r1, i + 1792), (int64) (i + 1792));
+            acc = S1.combine(S1.combine(S1.combine(S1.combine(S1.combine(S1.combine(S1.combine(S1.combine(acc, g0), g1), g2), g3), g4), g5), g6), g7);
+            i = i + 2048;
+        }
+        while (i < ahead) {
+            Vector<float32,4> g0 = S1.lift(CellChain2Group.cell(x0, x1, x2, base + i), CellChain2Group.bound(c0, c1, r0, r1, i), (int64) i);
+            Vector<float32,4> g1 = S1.lift(CellChain2Group.cell(x0, x1, x2, base + i + 256), CellChain2Group.bound(c0, c1, r0, r1, i + 256), (int64) (i + 256));
+            Vector<float32,4> g2 = S1.lift(CellChain2Group.cell(x0, x1, x2, base + i + 512), CellChain2Group.bound(c0, c1, r0, r1, i + 512), (int64) (i + 512));
+            Vector<float32,4> g3 = S1.lift(CellChain2Group.cell(x0, x1, x2, base + i + 768), CellChain2Group.bound(c0, c1, r0, r1, i + 768), (int64) (i + 768));
+            acc = S1.combine(S1.combine(S1.combine(S1.combine(acc, g0), g1), g2), g3);
+            i = i + 1024;
+        }
         while (i < cols) {
             acc = S1.combine(acc, S1.lift(CellChain2Group.cell(x0, x1, x2, base + i), CellChain2Group.bound(c0, c1, r0, r1, i), (int64) i));
             i = i + 256;
@@ -93,6 +125,26 @@ public final class CellChain2Group<S1, S2, F, R, E> {
         Barrier.workgroup();
         acc = S2.identity();
         i = lane;
+        while (i < far) {
+            Vector<float32,4> g0 = S2.lift(CellChain2Group.cell(x0, x1, x2, base + i), CellChain2Group.bound(c0, c1, r0, r1, i), first, (int64) i);
+            Vector<float32,4> g1 = S2.lift(CellChain2Group.cell(x0, x1, x2, base + i + 256), CellChain2Group.bound(c0, c1, r0, r1, i + 256), first, (int64) (i + 256));
+            Vector<float32,4> g2 = S2.lift(CellChain2Group.cell(x0, x1, x2, base + i + 512), CellChain2Group.bound(c0, c1, r0, r1, i + 512), first, (int64) (i + 512));
+            Vector<float32,4> g3 = S2.lift(CellChain2Group.cell(x0, x1, x2, base + i + 768), CellChain2Group.bound(c0, c1, r0, r1, i + 768), first, (int64) (i + 768));
+            Vector<float32,4> g4 = S2.lift(CellChain2Group.cell(x0, x1, x2, base + i + 1024), CellChain2Group.bound(c0, c1, r0, r1, i + 1024), first, (int64) (i + 1024));
+            Vector<float32,4> g5 = S2.lift(CellChain2Group.cell(x0, x1, x2, base + i + 1280), CellChain2Group.bound(c0, c1, r0, r1, i + 1280), first, (int64) (i + 1280));
+            Vector<float32,4> g6 = S2.lift(CellChain2Group.cell(x0, x1, x2, base + i + 1536), CellChain2Group.bound(c0, c1, r0, r1, i + 1536), first, (int64) (i + 1536));
+            Vector<float32,4> g7 = S2.lift(CellChain2Group.cell(x0, x1, x2, base + i + 1792), CellChain2Group.bound(c0, c1, r0, r1, i + 1792), first, (int64) (i + 1792));
+            acc = S2.combine(S2.combine(S2.combine(S2.combine(S2.combine(S2.combine(S2.combine(S2.combine(acc, g0), g1), g2), g3), g4), g5), g6), g7);
+            i = i + 2048;
+        }
+        while (i < ahead) {
+            Vector<float32,4> g0 = S2.lift(CellChain2Group.cell(x0, x1, x2, base + i), CellChain2Group.bound(c0, c1, r0, r1, i), first, (int64) i);
+            Vector<float32,4> g1 = S2.lift(CellChain2Group.cell(x0, x1, x2, base + i + 256), CellChain2Group.bound(c0, c1, r0, r1, i + 256), first, (int64) (i + 256));
+            Vector<float32,4> g2 = S2.lift(CellChain2Group.cell(x0, x1, x2, base + i + 512), CellChain2Group.bound(c0, c1, r0, r1, i + 512), first, (int64) (i + 512));
+            Vector<float32,4> g3 = S2.lift(CellChain2Group.cell(x0, x1, x2, base + i + 768), CellChain2Group.bound(c0, c1, r0, r1, i + 768), first, (int64) (i + 768));
+            acc = S2.combine(S2.combine(S2.combine(S2.combine(acc, g0), g1), g2), g3);
+            i = i + 1024;
+        }
         while (i < cols) {
             acc = S2.combine(acc, S2.lift(CellChain2Group.cell(x0, x1, x2, base + i), CellChain2Group.bound(c0, c1, r0, r1, i), first, (int64) i));
             i = i + 256;
@@ -148,10 +200,19 @@ public final class CellChain2Group<S1, S2, F, R, E> {
         Vector<float32,4> p = F.scale(first, second, cols, c);
         uint32 j = lane;
         if (R.elements() == 0) { j = cols; }
+        while (j < ahead) {
+            float32 f0 = CellChain2Group.mapped(x0, x1, x2, c0, c1, r0, r1, base, j, first, p);
+            float32 f1 = CellChain2Group.mapped(x0, x1, x2, c0, c1, r0, r1, base, j + 256, first, p);
+            float32 f2 = CellChain2Group.mapped(x0, x1, x2, c0, c1, r0, r1, base, j + 512, first, p);
+            float32 f3 = CellChain2Group.mapped(x0, x1, x2, c0, c1, r0, r1, base, j + 768, first, p);
+            out[base + j] = (E) f0;
+            out[base + j + 256] = (E) f1;
+            out[base + j + 512] = (E) f2;
+            out[base + j + 768] = (E) f3;
+            j = j + 1024;
+        }
         while (j < cols) {
-            Vector<float32,4> at = CellChain2Group.cell(x0, x1, x2, base + j);
-            Vector<float32,4> bd = CellChain2Group.bound(c0, c1, r0, r1, j);
-            out[base + j] = (E) F.apply(at, bd, S2.lift(at, bd, first, (int64) j), p, (int64) j);
+            out[base + j] = (E) CellChain2Group.mapped(x0, x1, x2, c0, c1, r0, r1, base, j, first, p);
             j = j + 256;
         }
     }

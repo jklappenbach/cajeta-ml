@@ -11,11 +11,41 @@ import cajeta.xpu.Workgroup;
 
 /**
  * Chain over cells, group form: a workgroup of 256 lanes owns a row. The lanes stride the row for the reduce
- * stage `S`, join each partial in shared memory as `l` with `l + m` for m = 128 to 1, and each lane then writes its
+ * stage `S`, up to eight loads ahead and joined in order, join each partial in shared memory as `l` with `l + m` for m = 128 to 1, and each lane then writes its
  * share of the row through the finish stage `F`; lane 0 writes the row stage `R`'s values. The hand row kernels' shape, so their bits.
  */
 public final class CellChainGroup<S, F, R, E> {
     public CellChainGroup() { return; }
+
+    /** The reduce stage's lift of element `i` of the row at `base`. */
+    @Device
+    static Vector<float32,4> lifted(KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, float32 r0, float32 r1, uint32 base, uint32 i) {
+        float32 a0 = (float32) x0[base + i];
+        float32 a1 = 0.0f;
+        float32 a2 = 0.0f;
+        float32 k0 = 0.0f;
+        float32 k1 = 0.0f;
+        if (S.operands() > 1) { a1 = (float32) x1[base + i]; }
+        if (S.operands() > 2) { a2 = (float32) x2[base + i]; }
+        if (S.columns() > 0) { k0 = (float32) c0[i]; }
+        if (S.columns() > 1) { k1 = (float32) c1[i]; }
+        return S.lift(Cells.of(a0, a1, a2), Cells.of(k0, k1, r0, r1), (int64) i);
+    }
+
+    /** The finish of element `j` of the row at `base`. */
+    @Device
+    static float32 mapped(KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, float32 r0, float32 r1, uint32 base, uint32 j, Vector<float32,4> p) {
+        float32 a0 = (float32) x0[base + j];
+        float32 a1 = 0.0f;
+        float32 a2 = 0.0f;
+        float32 k0 = 0.0f;
+        float32 k1 = 0.0f;
+        if (F.operands() > 1) { a1 = (float32) x1[base + j]; }
+        if (F.operands() > 2) { a2 = (float32) x2[base + j]; }
+        if (F.columns() > 0) { k0 = (float32) c0[j]; }
+        if (F.columns() > 1) { k1 = (float32) c1[j]; }
+        return F.apply(Cells.of(a0, a1, a2), Cells.of(k0, k1, r0, r1), p, (int64) j);
+    }
 
     @Kernel(targets = {"gpu"})
     public static void group(KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2,
@@ -33,17 +63,32 @@ public final class CellChainGroup<S, F, R, E> {
         if (S.rowValues() > 1 || F.rowValues() > 1 || R.rowValues() > 1) { r1 = (float32) v1[row]; }
         Vector<float32,4> acc = S.identity();
         uint32 i = lane;
+        uint32 ahead = 0;
+        if (cols > 768) { ahead = cols - 768; }
+        uint32 far = 0;
+        if (cols > 1792) { far = cols - 1792; }
+        while (i < far) {
+            Vector<float32,4> g0 = CellChainGroup.lifted(x0, x1, x2, c0, c1, r0, r1, base, i);
+            Vector<float32,4> g1 = CellChainGroup.lifted(x0, x1, x2, c0, c1, r0, r1, base, i + 256);
+            Vector<float32,4> g2 = CellChainGroup.lifted(x0, x1, x2, c0, c1, r0, r1, base, i + 512);
+            Vector<float32,4> g3 = CellChainGroup.lifted(x0, x1, x2, c0, c1, r0, r1, base, i + 768);
+            Vector<float32,4> g4 = CellChainGroup.lifted(x0, x1, x2, c0, c1, r0, r1, base, i + 1024);
+            Vector<float32,4> g5 = CellChainGroup.lifted(x0, x1, x2, c0, c1, r0, r1, base, i + 1280);
+            Vector<float32,4> g6 = CellChainGroup.lifted(x0, x1, x2, c0, c1, r0, r1, base, i + 1536);
+            Vector<float32,4> g7 = CellChainGroup.lifted(x0, x1, x2, c0, c1, r0, r1, base, i + 1792);
+            acc = S.combine(S.combine(S.combine(S.combine(S.combine(S.combine(S.combine(S.combine(acc, g0), g1), g2), g3), g4), g5), g6), g7);
+            i = i + 2048;
+        }
+        while (i < ahead) {
+            Vector<float32,4> g0 = CellChainGroup.lifted(x0, x1, x2, c0, c1, r0, r1, base, i);
+            Vector<float32,4> g1 = CellChainGroup.lifted(x0, x1, x2, c0, c1, r0, r1, base, i + 256);
+            Vector<float32,4> g2 = CellChainGroup.lifted(x0, x1, x2, c0, c1, r0, r1, base, i + 512);
+            Vector<float32,4> g3 = CellChainGroup.lifted(x0, x1, x2, c0, c1, r0, r1, base, i + 768);
+            acc = S.combine(S.combine(S.combine(S.combine(acc, g0), g1), g2), g3);
+            i = i + 1024;
+        }
         while (i < cols) {
-            float32 a0 = (float32) x0[base + i];
-            float32 a1 = 0.0f;
-            float32 a2 = 0.0f;
-            float32 k0 = 0.0f;
-            float32 k1 = 0.0f;
-            if (S.operands() > 1) { a1 = (float32) x1[base + i]; }
-            if (S.operands() > 2) { a2 = (float32) x2[base + i]; }
-            if (S.columns() > 0) { k0 = (float32) c0[i]; }
-            if (S.columns() > 1) { k1 = (float32) c1[i]; }
-            acc = S.combine(acc, S.lift(Cells.of(a0, a1, a2), Cells.of(k0, k1, r0, r1), (int64) i));
+            acc = S.combine(acc, CellChainGroup.lifted(x0, x1, x2, c0, c1, r0, r1, base, i));
             i = i + 256;
         }
         pa[lane] = acc.x;
@@ -114,17 +159,19 @@ public final class CellChainGroup<S, F, R, E> {
         Vector<float32,4> p = F.scale(res, cols, c);
         uint32 j = lane;
         if (R.elements() == 0) { j = cols; }
+        while (j < ahead) {
+            float32 f0 = CellChainGroup.mapped(x0, x1, x2, c0, c1, r0, r1, base, j, p);
+            float32 f1 = CellChainGroup.mapped(x0, x1, x2, c0, c1, r0, r1, base, j + 256, p);
+            float32 f2 = CellChainGroup.mapped(x0, x1, x2, c0, c1, r0, r1, base, j + 512, p);
+            float32 f3 = CellChainGroup.mapped(x0, x1, x2, c0, c1, r0, r1, base, j + 768, p);
+            out[base + j] = (E) f0;
+            out[base + j + 256] = (E) f1;
+            out[base + j + 512] = (E) f2;
+            out[base + j + 768] = (E) f3;
+            j = j + 1024;
+        }
         while (j < cols) {
-            float32 a0 = (float32) x0[base + j];
-            float32 a1 = 0.0f;
-            float32 a2 = 0.0f;
-            float32 k0 = 0.0f;
-            float32 k1 = 0.0f;
-            if (F.operands() > 1) { a1 = (float32) x1[base + j]; }
-            if (F.operands() > 2) { a2 = (float32) x2[base + j]; }
-            if (F.columns() > 0) { k0 = (float32) c0[j]; }
-            if (F.columns() > 1) { k1 = (float32) c1[j]; }
-            out[base + j] = (E) F.apply(Cells.of(a0, a1, a2), Cells.of(k0, k1, r0, r1), p, (int64) j);
+            out[base + j] = (E) CellChainGroup.mapped(x0, x1, x2, c0, c1, r0, r1, base, j, p);
             j = j + 256;
         }
     }

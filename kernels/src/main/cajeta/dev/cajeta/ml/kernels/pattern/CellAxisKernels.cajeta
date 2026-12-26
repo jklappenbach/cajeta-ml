@@ -60,12 +60,27 @@ public final class CellAxisKernels<S, F, R, E> {
         return F.apply(Cells.of(a0, a1, a2), Cells.of(k0, k1, r0, r1), p, (int64) i);
     }
 
-    /** The partial of elements `first` to `end` of run `t`, which starts at `base`. */
+    /** The partial of elements `first` to `end` of run `t`, which starts at `base`: eight loads ahead, joined in order. */
     @Device
     static Vector<float32,4> reduced(KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, uint32 t, uint32 base, uint32 inner, uint32 first, uint32 end) {
         Vector<float32,4> acc = S.identity();
         uint32 at = base + first * inner;
         uint32 i = first;
+        uint32 ahead = first;
+        if (end > first + 7) { ahead = end - 7; }
+        while (i < ahead) {
+            Vector<float32,4> g0 = CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, (int64) t, (int64) at, i);
+            Vector<float32,4> g1 = CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, (int64) t, (int64) (at + inner), i + 1);
+            Vector<float32,4> g2 = CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, (int64) t, (int64) (at + 2 * inner), i + 2);
+            Vector<float32,4> g3 = CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, (int64) t, (int64) (at + 3 * inner), i + 3);
+            Vector<float32,4> g4 = CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, (int64) t, (int64) (at + 4 * inner), i + 4);
+            Vector<float32,4> g5 = CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, (int64) t, (int64) (at + 5 * inner), i + 5);
+            Vector<float32,4> g6 = CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, (int64) t, (int64) (at + 6 * inner), i + 6);
+            Vector<float32,4> g7 = CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, (int64) t, (int64) (at + 7 * inner), i + 7);
+            acc = S.combine(S.combine(S.combine(S.combine(S.combine(S.combine(S.combine(S.combine(acc, g0), g1), g2), g3), g4), g5), g6), g7);
+            at = at + 8 * inner;
+            i = i + 8;
+        }
         while (i < end) {
             acc = S.combine(acc, CellAxisKernels.lifted(x0, x1, x2, c0, c1, v0, v1, (int64) t, (int64) at, i));
             at = at + inner;
@@ -164,7 +179,20 @@ public final class CellAxisKernels<S, F, R, E> {
         }
     }
 
-    /** A lane joins the slices of a run in order and finishes it. */
+    /** Slice `q`'s partial of run `t`. */
+    @Device
+    static Vector<float32,4> slicePartial(KernelBuffer<float32> part, uint32 runs, uint32 splits, uint32 q, uint32 t) {
+        float32 a = part[q * runs + t];
+        float32 b = 0.0f;
+        float32 d = 0.0f;
+        float32 e = 0.0f;
+        if (S.partials() > 1) { b = part[(splits + q) * runs + t]; }
+        if (S.partials() > 2) { d = part[(2 * splits + q) * runs + t]; }
+        if (S.partials() > 3) { e = part[(3 * splits + q) * runs + t]; }
+        return Cells.of(a, b, d, e);
+    }
+
+    /** A lane joins the slices of a run in order, eight loads ahead, and finishes it. */
     @Kernel
     public static void join(KernelBuffer<E> out, KernelBuffer<float32> part, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> o0, KernelBuffer<E> o1,
                             uint32 runs, uint32 inner, uint32 axisLen, uint32 splits, float32 c) {
@@ -172,15 +200,20 @@ public final class CellAxisKernels<S, F, R, E> {
         if (t < runs) {
             Vector<float32,4> acc = S.identity();
             uint32 q = 0;
+            while (q + 7 < splits) {
+                Vector<float32,4> g0 = CellAxisKernels.slicePartial(part, runs, splits, q, t);
+                Vector<float32,4> g1 = CellAxisKernels.slicePartial(part, runs, splits, q + 1, t);
+                Vector<float32,4> g2 = CellAxisKernels.slicePartial(part, runs, splits, q + 2, t);
+                Vector<float32,4> g3 = CellAxisKernels.slicePartial(part, runs, splits, q + 3, t);
+                Vector<float32,4> g4 = CellAxisKernels.slicePartial(part, runs, splits, q + 4, t);
+                Vector<float32,4> g5 = CellAxisKernels.slicePartial(part, runs, splits, q + 5, t);
+                Vector<float32,4> g6 = CellAxisKernels.slicePartial(part, runs, splits, q + 6, t);
+                Vector<float32,4> g7 = CellAxisKernels.slicePartial(part, runs, splits, q + 7, t);
+                acc = S.combine(S.combine(S.combine(S.combine(S.combine(S.combine(S.combine(S.combine(acc, g0), g1), g2), g3), g4), g5), g6), g7);
+                q = q + 8;
+            }
             while (q < splits) {
-                float32 a = part[q * runs + t];
-                float32 b = 0.0f;
-                float32 d = 0.0f;
-                float32 e = 0.0f;
-                if (S.partials() > 1) { b = part[(splits + q) * runs + t]; }
-                if (S.partials() > 2) { d = part[(2 * splits + q) * runs + t]; }
-                if (S.partials() > 3) { e = part[(3 * splits + q) * runs + t]; }
-                acc = S.combine(acc, Cells.of(a, b, d, e));
+                acc = S.combine(acc, CellAxisKernels.slicePartial(part, runs, splits, q, t));
                 q = q + 1;
             }
             CellAxisKernels.finish(out, x0, x1, x2, c0, c1, v0, v1, o0, o1, t, CellAxisKernels.begins(t, inner, axisLen), inner, axisLen, acc, c);
