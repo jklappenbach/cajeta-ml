@@ -1,0 +1,477 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.Cajeta;
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Vector;
+import cajeta.xpu.XpuLaunchException;
+
+/**
+ * Forms of a {@link CellScan}: a lane a row, its elements `inner` apart (1 for `Rows`), and on a cpu 16 rows at once where
+ * they lie side by side and 16 elements at once where a row's lie so. Every form takes a row in element order, so all give the same bits.
+ */
+public final class CellScanForms<N, F, E> implements EntryForms<E> {
+    int32 layout;
+    boolean cpu;
+    uint32 inner;
+    uint32 axisLen;
+
+    /** Forms over the view of kind `layout`, `ViewArgs.ROWS` or `ViewArgs.AXIS`. */
+    public CellScanForms(int32 layout) {
+        this.layout = layout;
+        this.inner = 0;
+        if (layout == ViewArgs.ROWS) { this.inner = 1; }
+        this.axisLen = 0;
+        String bk #= "" + bands.registeredName();
+        this.cpu = Raw.serves(bk);
+    }
+
+    /** For `Axis`, the `Axis.of(inner, axisLen)` the runs that follow lie along; `Rows` binds nothing. */
+    public void bind(ViewArgs args) {
+        args.expect(this.layout);
+        if (this.layout == ViewArgs.AXIS) {
+            this.inner = args.first();
+            this.axisLen = args.second();
+        }
+    }
+
+    public #String kernel() {
+        if (this.cpu) { return "" + bands.registeredName(); }
+        return "" + lanes.registeredName();
+    }
+
+    /** The `w` values of row `r` in `v`, the rest zero. */
+    @Device
+    static Vector<float32,4> held(KernelBuffer<E> v, uint32 r, uint32 w) {
+        float32 a = (float32) v[r * w];
+        float32 b = 0.0f;
+        float32 c = 0.0f;
+        float32 d = 0.0f;
+        if (w > 1) { b = (float32) v[r * w + 1]; }
+        if (w > 2) { c = (float32) v[r * w + 2]; }
+        if (w > 3) { d = (float32) v[r * w + 3]; }
+        return Cells.of(a, b, c, d);
+    }
+
+    /** The entry stage's results for row `r`. */
+    @Device
+    static Vector<float32,4> entered(KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> v2, KernelBuffer<E> v3, KernelBuffer<E> g, uint32 r, uint32 rows, uint32 cols, float32 c) {
+        Vector<float32,4> a = Cells.zero();
+        Vector<float32,4> b = Cells.zero();
+        float32 run = 0.0f;
+        if (N.rowValues() > 2) {
+            float32 last = 0.0f;
+            if (N.rowValues() > 3) { last = (float32) v3[r]; }
+            a = Cells.of((float32) v0[r], (float32) v1[r], (float32) v2[r], last);
+        } else {
+            if (N.rowValues() > 0) { a = CellScanForms.held(v0, r, (uint32) N.width(0)); }
+            if (N.rowValues() > 1) { b = CellScanForms.held(v1, r, (uint32) N.width(1)); }
+        }
+        if (N.runValue() > 0) { run = (float32) g[0]; }
+        return N.enter(a, b, run, rows, cols, c);
+    }
+
+    /** The operands' values at place `at`. */
+    @Device
+    static Vector<float32,4> cell(KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, int64 at) {
+        float32 a0 = (float32) x0[at];
+        float32 a1 = 0.0f;
+        float32 a2 = 0.0f;
+        if (F.operands() > 1) { a1 = (float32) x1[at]; }
+        if (F.operands() > 2) { a2 = (float32) x2[at]; }
+        return Cells.of(a0, a1, a2);
+    }
+
+    /** The column values of element `j`. */
+    @Device
+    static Vector<float32,4> bound(KernelBuffer<E> c0, KernelBuffer<E> c1, uint32 j) {
+        float32 k0 = 0.0f;
+        float32 k1 = 0.0f;
+        if (F.columns() > 0) { k0 = (float32) c0[j]; }
+        if (F.columns() > 1) { k1 = (float32) c1[j]; }
+        return Cells.of(k0, k1);
+    }
+
+    /** Where row `r` begins. */
+    @Device
+    static int64 begins(uint32 r, uint32 inner, uint32 cols) {
+        uint32 block = r / inner;
+        return (int64) (block * inner * cols + (r - block * inner));
+    }
+
+    /** Rows `r` to `r + 3`, an element of each at a time, so what they carry overlaps. */
+    @Device
+    static void quad(KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> v2, KernelBuffer<E> v3, KernelBuffer<E> g, uint32 r, uint32 rows, uint32 inner, uint32 cols, float32 c) {
+        Vector<float32,4> id = F.identity();
+        Vector<float32,4> p0 = CellScanForms.entered(v0, v1, v2, v3, g, r + 0, rows, cols, c);
+        Vector<float32,4> s0 = id;
+        int64 a0 = CellScanForms.begins(r + 0, inner, cols);
+        Vector<float32,4> p1 = CellScanForms.entered(v0, v1, v2, v3, g, r + 1, rows, cols, c);
+        Vector<float32,4> s1 = id;
+        int64 a1 = CellScanForms.begins(r + 1, inner, cols);
+        Vector<float32,4> p2 = CellScanForms.entered(v0, v1, v2, v3, g, r + 2, rows, cols, c);
+        Vector<float32,4> s2 = id;
+        int64 a2 = CellScanForms.begins(r + 2, inner, cols);
+        Vector<float32,4> p3 = CellScanForms.entered(v0, v1, v2, v3, g, r + 3, rows, cols, c);
+        Vector<float32,4> s3 = id;
+        int64 a3 = CellScanForms.begins(r + 3, inner, cols);
+        uint32 j = 0;
+        while (j < cols) {
+            Vector<float32,4> b = CellScanForms.bound(c0, c1, j);
+            Vector<float32,4> q0 = CellScanForms.cell(x0, x1, x2, a0);
+            Vector<float32,4> q1 = CellScanForms.cell(x0, x1, x2, a1);
+            Vector<float32,4> q2 = CellScanForms.cell(x0, x1, x2, a2);
+            Vector<float32,4> q3 = CellScanForms.cell(x0, x1, x2, a3);
+            float32 o0 = F.apply(q0, b, p0, s0, (int64) j);
+            float32 o1 = F.apply(q1, b, p1, s1, (int64) j);
+            float32 o2 = F.apply(q2, b, p2, s2, (int64) j);
+            float32 o3 = F.apply(q3, b, p3, s3, (int64) j);
+            s0 = F.carry(q0, b, p0, s0, (int64) j);
+            s1 = F.carry(q1, b, p1, s1, (int64) j);
+            s2 = F.carry(q2, b, p2, s2, (int64) j);
+            s3 = F.carry(q3, b, p3, s3, (int64) j);
+            out[a0] = (E) o0;
+            a0 = a0 + (int64) inner;
+            out[a1] = (E) o1;
+            a1 = a1 + (int64) inner;
+            out[a2] = (E) o2;
+            a2 = a2 + (int64) inner;
+            out[a3] = (E) o3;
+            a3 = a3 + (int64) inner;
+            j = j + 1;
+        }
+    }
+
+    /** Row `r` from its first element to its last, eight loads ahead. */
+    @Device
+    static void along(KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> v2, KernelBuffer<E> v3, KernelBuffer<E> g, uint32 r, uint32 rows, uint32 inner, uint32 cols, float32 c) {
+        Vector<float32,4> p = CellScanForms.entered(v0, v1, v2, v3, g, r, rows, cols, c);
+        Vector<float32,4> carried = F.identity();
+        uint32 block = r / inner;
+        uint32 at = block * inner * cols + (r - block * inner);
+        uint32 j = 0;
+        while (j + 7 < cols) {
+            Vector<float32,4> q0 = CellScanForms.cell(x0, x1, x2, (int64) at);
+            Vector<float32,4> b0 = CellScanForms.bound(c0, c1, j);
+            Vector<float32,4> q1 = CellScanForms.cell(x0, x1, x2, (int64) (at + inner));
+            Vector<float32,4> b1 = CellScanForms.bound(c0, c1, j + 1);
+            Vector<float32,4> q2 = CellScanForms.cell(x0, x1, x2, (int64) (at + 2 * inner));
+            Vector<float32,4> b2 = CellScanForms.bound(c0, c1, j + 2);
+            Vector<float32,4> q3 = CellScanForms.cell(x0, x1, x2, (int64) (at + 3 * inner));
+            Vector<float32,4> b3 = CellScanForms.bound(c0, c1, j + 3);
+            Vector<float32,4> q4 = CellScanForms.cell(x0, x1, x2, (int64) (at + 4 * inner));
+            Vector<float32,4> b4 = CellScanForms.bound(c0, c1, j + 4);
+            Vector<float32,4> q5 = CellScanForms.cell(x0, x1, x2, (int64) (at + 5 * inner));
+            Vector<float32,4> b5 = CellScanForms.bound(c0, c1, j + 5);
+            Vector<float32,4> q6 = CellScanForms.cell(x0, x1, x2, (int64) (at + 6 * inner));
+            Vector<float32,4> b6 = CellScanForms.bound(c0, c1, j + 6);
+            Vector<float32,4> q7 = CellScanForms.cell(x0, x1, x2, (int64) (at + 7 * inner));
+            Vector<float32,4> b7 = CellScanForms.bound(c0, c1, j + 7);
+            float32 o0 = F.apply(q0, b0, p, carried, (int64) j);
+            carried = F.carry(q0, b0, p, carried, (int64) j);
+            float32 o1 = F.apply(q1, b1, p, carried, (int64) (j + 1));
+            carried = F.carry(q1, b1, p, carried, (int64) (j + 1));
+            float32 o2 = F.apply(q2, b2, p, carried, (int64) (j + 2));
+            carried = F.carry(q2, b2, p, carried, (int64) (j + 2));
+            float32 o3 = F.apply(q3, b3, p, carried, (int64) (j + 3));
+            carried = F.carry(q3, b3, p, carried, (int64) (j + 3));
+            float32 o4 = F.apply(q4, b4, p, carried, (int64) (j + 4));
+            carried = F.carry(q4, b4, p, carried, (int64) (j + 4));
+            float32 o5 = F.apply(q5, b5, p, carried, (int64) (j + 5));
+            carried = F.carry(q5, b5, p, carried, (int64) (j + 5));
+            float32 o6 = F.apply(q6, b6, p, carried, (int64) (j + 6));
+            carried = F.carry(q6, b6, p, carried, (int64) (j + 6));
+            float32 o7 = F.apply(q7, b7, p, carried, (int64) (j + 7));
+            carried = F.carry(q7, b7, p, carried, (int64) (j + 7));
+            out[at] = (E) o0;
+            out[at + inner] = (E) o1;
+            out[at + 2 * inner] = (E) o2;
+            out[at + 3 * inner] = (E) o3;
+            out[at + 4 * inner] = (E) o4;
+            out[at + 5 * inner] = (E) o5;
+            out[at + 6 * inner] = (E) o6;
+            out[at + 7 * inner] = (E) o7;
+            at = at + 8 * inner;
+            j = j + 8;
+        }
+        while (j < cols) {
+            Vector<float32,4> q = CellScanForms.cell(x0, x1, x2, (int64) at);
+            Vector<float32,4> b = CellScanForms.bound(c0, c1, j);
+            out[at] = (E) F.apply(q, b, p, carried, (int64) j);
+            carried = F.carry(q, b, p, carried, (int64) j);
+            at = at + inner;
+            j = j + 1;
+        }
+    }
+
+    @Device
+    static float32 applied(KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, Vector<float32,4> p, Vector<float32,4> carried, int64 at, uint32 j) {
+        return F.apply(CellScanForms.cell(x0, x1, x2, at), CellScanForms.bound(c0, c1, j), p, carried, (int64) j);
+    }
+
+    /** Carried value `q` after element `j`, which sits at `at`. */
+    @Device
+    static float32 next(int32 q, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, Vector<float32,4> p, Vector<float32,4> carried, int64 at, uint32 j) {
+        Vector<float32,4> n = F.carry(CellScanForms.cell(x0, x1, x2, at), CellScanForms.bound(c0, c1, j), p, carried, (int64) j);
+        if (q == 1) { return n.y; }
+        if (q == 2) { return n.z; }
+        if (q == 3) { return n.w; }
+        return n.x;
+    }
+
+    /** Carried value `q` of 16 neighbouring rows after element `j`, the first row's at `at`. */
+    @Device
+    static Vector<float32,16> stepped(int32 q, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, Vector<float32,4> p0, Vector<float32,4> p1, Vector<float32,4> p2, Vector<float32,4> p3, Vector<float32,4> p4, Vector<float32,4> p5, Vector<float32,4> p6, Vector<float32,4> p7, Vector<float32,4> p8, Vector<float32,4> p9, Vector<float32,4> p10, Vector<float32,4> p11, Vector<float32,4> p12, Vector<float32,4> p13, Vector<float32,4> p14, Vector<float32,4> p15,
+                       Vector<float32,16> sx, Vector<float32,16> sy, Vector<float32,16> sz, Vector<float32,16> sw, int64 at, uint32 j) {
+        return heap Vector<float32,16>(
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p0, Cells.of(sx[0], sy[0], sz[0], sw[0]), at + 0L, j),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p1, Cells.of(sx[1], sy[1], sz[1], sw[1]), at + 1L, j),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p2, Cells.of(sx[2], sy[2], sz[2], sw[2]), at + 2L, j),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p3, Cells.of(sx[3], sy[3], sz[3], sw[3]), at + 3L, j),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p4, Cells.of(sx[4], sy[4], sz[4], sw[4]), at + 4L, j),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p5, Cells.of(sx[5], sy[5], sz[5], sw[5]), at + 5L, j),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p6, Cells.of(sx[6], sy[6], sz[6], sw[6]), at + 6L, j),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p7, Cells.of(sx[7], sy[7], sz[7], sw[7]), at + 7L, j),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p8, Cells.of(sx[8], sy[8], sz[8], sw[8]), at + 8L, j),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p9, Cells.of(sx[9], sy[9], sz[9], sw[9]), at + 9L, j),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p10, Cells.of(sx[10], sy[10], sz[10], sw[10]), at + 10L, j),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p11, Cells.of(sx[11], sy[11], sz[11], sw[11]), at + 11L, j),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p12, Cells.of(sx[12], sy[12], sz[12], sw[12]), at + 12L, j),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p13, Cells.of(sx[13], sy[13], sz[13], sw[13]), at + 13L, j),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p14, Cells.of(sx[14], sy[14], sz[14], sw[14]), at + 14L, j),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p15, Cells.of(sx[15], sy[15], sz[15], sw[15]), at + 15L, j));
+    }
+
+    @Device
+    static Vector<float32,16> all(float32 v) { return heap Vector<float32,16>(v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v); }
+
+    /** The 16 rows from `run`, which lie side by side. */
+    @Device
+    static void together(KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> v2, KernelBuffer<E> v3, KernelBuffer<E> g, uint32 run, uint32 rows, uint32 inner, uint32 cols, float32 c) {
+        Vector<float32,4> p0 = CellScanForms.entered(v0, v1, v2, v3, g, run + 0, rows, cols, c);
+        Vector<float32,4> p1 = CellScanForms.entered(v0, v1, v2, v3, g, run + 1, rows, cols, c);
+        Vector<float32,4> p2 = CellScanForms.entered(v0, v1, v2, v3, g, run + 2, rows, cols, c);
+        Vector<float32,4> p3 = CellScanForms.entered(v0, v1, v2, v3, g, run + 3, rows, cols, c);
+        Vector<float32,4> p4 = CellScanForms.entered(v0, v1, v2, v3, g, run + 4, rows, cols, c);
+        Vector<float32,4> p5 = CellScanForms.entered(v0, v1, v2, v3, g, run + 5, rows, cols, c);
+        Vector<float32,4> p6 = CellScanForms.entered(v0, v1, v2, v3, g, run + 6, rows, cols, c);
+        Vector<float32,4> p7 = CellScanForms.entered(v0, v1, v2, v3, g, run + 7, rows, cols, c);
+        Vector<float32,4> p8 = CellScanForms.entered(v0, v1, v2, v3, g, run + 8, rows, cols, c);
+        Vector<float32,4> p9 = CellScanForms.entered(v0, v1, v2, v3, g, run + 9, rows, cols, c);
+        Vector<float32,4> p10 = CellScanForms.entered(v0, v1, v2, v3, g, run + 10, rows, cols, c);
+        Vector<float32,4> p11 = CellScanForms.entered(v0, v1, v2, v3, g, run + 11, rows, cols, c);
+        Vector<float32,4> p12 = CellScanForms.entered(v0, v1, v2, v3, g, run + 12, rows, cols, c);
+        Vector<float32,4> p13 = CellScanForms.entered(v0, v1, v2, v3, g, run + 13, rows, cols, c);
+        Vector<float32,4> p14 = CellScanForms.entered(v0, v1, v2, v3, g, run + 14, rows, cols, c);
+        Vector<float32,4> p15 = CellScanForms.entered(v0, v1, v2, v3, g, run + 15, rows, cols, c);
+        Vector<float32,4> id = F.identity();
+        Vector<float32,16> sx = CellScanForms.all(id.x);
+        Vector<float32,16> sy = CellScanForms.all(id.y);
+        Vector<float32,16> sz = CellScanForms.all(id.z);
+        Vector<float32,16> sw = CellScanForms.all(id.w);
+        uint32 block = run / inner;
+        int64 at = (int64) (block * inner * cols + (run - block * inner));
+        uint32 j = 0;
+        while (j < cols) {
+            Vector<E,16> made = heap Vector<E,16>(
+                (E) CellScanForms.applied(x0, x1, x2, c0, c1, p0, Cells.of(sx[0], sy[0], sz[0], sw[0]), at + 0L, j),
+                (E) CellScanForms.applied(x0, x1, x2, c0, c1, p1, Cells.of(sx[1], sy[1], sz[1], sw[1]), at + 1L, j),
+                (E) CellScanForms.applied(x0, x1, x2, c0, c1, p2, Cells.of(sx[2], sy[2], sz[2], sw[2]), at + 2L, j),
+                (E) CellScanForms.applied(x0, x1, x2, c0, c1, p3, Cells.of(sx[3], sy[3], sz[3], sw[3]), at + 3L, j),
+                (E) CellScanForms.applied(x0, x1, x2, c0, c1, p4, Cells.of(sx[4], sy[4], sz[4], sw[4]), at + 4L, j),
+                (E) CellScanForms.applied(x0, x1, x2, c0, c1, p5, Cells.of(sx[5], sy[5], sz[5], sw[5]), at + 5L, j),
+                (E) CellScanForms.applied(x0, x1, x2, c0, c1, p6, Cells.of(sx[6], sy[6], sz[6], sw[6]), at + 6L, j),
+                (E) CellScanForms.applied(x0, x1, x2, c0, c1, p7, Cells.of(sx[7], sy[7], sz[7], sw[7]), at + 7L, j),
+                (E) CellScanForms.applied(x0, x1, x2, c0, c1, p8, Cells.of(sx[8], sy[8], sz[8], sw[8]), at + 8L, j),
+                (E) CellScanForms.applied(x0, x1, x2, c0, c1, p9, Cells.of(sx[9], sy[9], sz[9], sw[9]), at + 9L, j),
+                (E) CellScanForms.applied(x0, x1, x2, c0, c1, p10, Cells.of(sx[10], sy[10], sz[10], sw[10]), at + 10L, j),
+                (E) CellScanForms.applied(x0, x1, x2, c0, c1, p11, Cells.of(sx[11], sy[11], sz[11], sw[11]), at + 11L, j),
+                (E) CellScanForms.applied(x0, x1, x2, c0, c1, p12, Cells.of(sx[12], sy[12], sz[12], sw[12]), at + 12L, j),
+                (E) CellScanForms.applied(x0, x1, x2, c0, c1, p13, Cells.of(sx[13], sy[13], sz[13], sw[13]), at + 13L, j),
+                (E) CellScanForms.applied(x0, x1, x2, c0, c1, p14, Cells.of(sx[14], sy[14], sz[14], sw[14]), at + 14L, j),
+                (E) CellScanForms.applied(x0, x1, x2, c0, c1, p15, Cells.of(sx[15], sy[15], sz[15], sw[15]), at + 15L, j));
+            Vector<float32,16> nx = CellScanForms.stepped(0, x0, x1, x2, c0, c1, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, sx, sy, sz, sw, at, j);
+            Vector<float32,16> ny = sy;
+            Vector<float32,16> nz = sz;
+            Vector<float32,16> nw = sw;
+            if (F.partials() > 1) { ny = CellScanForms.stepped(1, x0, x1, x2, c0, c1, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, sx, sy, sz, sw, at, j); }
+            if (F.partials() > 2) { nz = CellScanForms.stepped(2, x0, x1, x2, c0, c1, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, sx, sy, sz, sw, at, j); }
+            if (F.partials() > 3) { nw = CellScanForms.stepped(3, x0, x1, x2, c0, c1, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, sx, sy, sz, sw, at, j); }
+            out.vstore(at, made);
+            sx = nx;
+            sy = ny;
+            sz = nz;
+            sw = nw;
+            at = at + (int64) inner;
+            j = j + 1;
+        }
+    }
+
+    /** Carried value `q` after each of the 16 elements from `j`, were `carried` what all of them are given. */
+    @Device
+    static Vector<float32,16> after(int32 q, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, Vector<float32,4> p, Vector<float32,4> carried, int64 at, uint32 j) {
+        return heap Vector<float32,16>(
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p, carried, at + 0L, j + 0),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p, carried, at + 1L, j + 1),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p, carried, at + 2L, j + 2),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p, carried, at + 3L, j + 3),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p, carried, at + 4L, j + 4),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p, carried, at + 5L, j + 5),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p, carried, at + 6L, j + 6),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p, carried, at + 7L, j + 7),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p, carried, at + 8L, j + 8),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p, carried, at + 9L, j + 9),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p, carried, at + 10L, j + 10),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p, carried, at + 11L, j + 11),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p, carried, at + 12L, j + 12),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p, carried, at + 13L, j + 13),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p, carried, at + 14L, j + 14),
+            CellScanForms.next(q, x0, x1, x2, c0, c1, p, carried, at + 15L, j + 15));
+    }
+
+    /** How many of `n` have other bits than `s`. */
+    @Device
+    static uint32 differ(Vector<float32,16> n, float32 s) {
+        uint32 off = 0;
+        if (Cajeta.f32ToBits(n[0]) != Cajeta.f32ToBits(s)) { off = off + 1; }
+        if (Cajeta.f32ToBits(n[1]) != Cajeta.f32ToBits(s)) { off = off + 1; }
+        if (Cajeta.f32ToBits(n[2]) != Cajeta.f32ToBits(s)) { off = off + 1; }
+        if (Cajeta.f32ToBits(n[3]) != Cajeta.f32ToBits(s)) { off = off + 1; }
+        if (Cajeta.f32ToBits(n[4]) != Cajeta.f32ToBits(s)) { off = off + 1; }
+        if (Cajeta.f32ToBits(n[5]) != Cajeta.f32ToBits(s)) { off = off + 1; }
+        if (Cajeta.f32ToBits(n[6]) != Cajeta.f32ToBits(s)) { off = off + 1; }
+        if (Cajeta.f32ToBits(n[7]) != Cajeta.f32ToBits(s)) { off = off + 1; }
+        if (Cajeta.f32ToBits(n[8]) != Cajeta.f32ToBits(s)) { off = off + 1; }
+        if (Cajeta.f32ToBits(n[9]) != Cajeta.f32ToBits(s)) { off = off + 1; }
+        if (Cajeta.f32ToBits(n[10]) != Cajeta.f32ToBits(s)) { off = off + 1; }
+        if (Cajeta.f32ToBits(n[11]) != Cajeta.f32ToBits(s)) { off = off + 1; }
+        if (Cajeta.f32ToBits(n[12]) != Cajeta.f32ToBits(s)) { off = off + 1; }
+        if (Cajeta.f32ToBits(n[13]) != Cajeta.f32ToBits(s)) { off = off + 1; }
+        if (Cajeta.f32ToBits(n[14]) != Cajeta.f32ToBits(s)) { off = off + 1; }
+        if (Cajeta.f32ToBits(n[15]) != Cajeta.f32ToBits(s)) { off = off + 1; }
+        return off;
+    }
+
+    /** Row `r` of consecutive elements, 16 at a time where none of the 16 changes what is carried, else one at a time: the same bits. Returns how many sixteens changed it. */
+    @Device
+    static uint32 settled(KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> v2, KernelBuffer<E> v3, KernelBuffer<E> g, uint32 r, uint32 rows, uint32 cols, float32 c) {
+        Vector<float32,4> p = CellScanForms.entered(v0, v1, v2, v3, g, r, rows, cols, c);
+        Vector<float32,4> carried = F.identity();
+        int64 at = (int64) r * (int64) cols;
+        uint32 changed = 0;
+        uint32 j = 0;
+        while (j < cols) {
+            uint32 stop = cols;
+            if (j + 16 <= cols) {
+                stop = j + 16;
+                uint32 off = CellScanForms.differ(CellScanForms.after(0, x0, x1, x2, c0, c1, p, carried, at, j), carried.x);
+                if (F.partials() > 1) { off = off + CellScanForms.differ(CellScanForms.after(1, x0, x1, x2, c0, c1, p, carried, at, j), carried.y); }
+                if (F.partials() > 2) { off = off + CellScanForms.differ(CellScanForms.after(2, x0, x1, x2, c0, c1, p, carried, at, j), carried.z); }
+                if (F.partials() > 3) { off = off + CellScanForms.differ(CellScanForms.after(3, x0, x1, x2, c0, c1, p, carried, at, j), carried.w); }
+                if (off == 0) {
+                    Vector<E,16> made = heap Vector<E,16>(
+                        (E) CellScanForms.applied(x0, x1, x2, c0, c1, p, carried, at + 0L, j + 0),
+                        (E) CellScanForms.applied(x0, x1, x2, c0, c1, p, carried, at + 1L, j + 1),
+                        (E) CellScanForms.applied(x0, x1, x2, c0, c1, p, carried, at + 2L, j + 2),
+                        (E) CellScanForms.applied(x0, x1, x2, c0, c1, p, carried, at + 3L, j + 3),
+                        (E) CellScanForms.applied(x0, x1, x2, c0, c1, p, carried, at + 4L, j + 4),
+                        (E) CellScanForms.applied(x0, x1, x2, c0, c1, p, carried, at + 5L, j + 5),
+                        (E) CellScanForms.applied(x0, x1, x2, c0, c1, p, carried, at + 6L, j + 6),
+                        (E) CellScanForms.applied(x0, x1, x2, c0, c1, p, carried, at + 7L, j + 7),
+                        (E) CellScanForms.applied(x0, x1, x2, c0, c1, p, carried, at + 8L, j + 8),
+                        (E) CellScanForms.applied(x0, x1, x2, c0, c1, p, carried, at + 9L, j + 9),
+                        (E) CellScanForms.applied(x0, x1, x2, c0, c1, p, carried, at + 10L, j + 10),
+                        (E) CellScanForms.applied(x0, x1, x2, c0, c1, p, carried, at + 11L, j + 11),
+                        (E) CellScanForms.applied(x0, x1, x2, c0, c1, p, carried, at + 12L, j + 12),
+                        (E) CellScanForms.applied(x0, x1, x2, c0, c1, p, carried, at + 13L, j + 13),
+                        (E) CellScanForms.applied(x0, x1, x2, c0, c1, p, carried, at + 14L, j + 14),
+                        (E) CellScanForms.applied(x0, x1, x2, c0, c1, p, carried, at + 15L, j + 15));
+                    out.vstore(at, made);
+                    j = stop;
+                    at = at + 16L;
+                } else {
+                    changed = changed + 1;
+                }
+            }
+            while (j < stop) {
+                Vector<float32,4> q = CellScanForms.cell(x0, x1, x2, at);
+                Vector<float32,4> b = CellScanForms.bound(c0, c1, j);
+                out[at] = (E) F.apply(q, b, p, carried, (int64) j);
+                carried = F.carry(q, b, p, carried, (int64) j);
+                at = at + 1L;
+                j = j + 1;
+            }
+        }
+        return changed;
+    }
+
+    /** Rows `r` to `last` of consecutive elements: the first shows whether what is carried mostly stays, and the rest run by sixteens if so, else four rows at once. */
+    @Device
+    static void consecutive(KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> v2, KernelBuffer<E> v3, KernelBuffer<E> g, uint32 r, uint32 last, uint32 rows, uint32 cols, float32 c) {
+        boolean stays = false;
+        if (cols >= 32) {
+            uint32 changed = CellScanForms.settled(out, x0, x1, x2, c0, c1, v0, v1, v2, v3, g, r, rows, cols, c);
+            stays = changed * 2 <= cols / 16;
+            r = r + 1;
+        }
+        while (r < last) {
+            if (stays) {
+                uint32 same = CellScanForms.settled(out, x0, x1, x2, c0, c1, v0, v1, v2, v3, g, r, rows, cols, c);
+                r = r + 1;
+            } else if (r + 4 <= last) {
+                CellScanForms.quad(out, x0, x1, x2, c0, c1, v0, v1, v2, v3, g, r, rows, 1, cols, c);
+                r = r + 4;
+            } else {
+                CellScanForms.along(out, x0, x1, x2, c0, c1, v0, v1, v2, v3, g, r, rows, 1, cols, c);
+                r = r + 1;
+            }
+        }
+    }
+
+    /** A lane owns a row. */
+    @Kernel(targets = {"gpu"})
+    public static void lanes(KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> v2, KernelBuffer<E> v3, KernelBuffer<E> g, uint32 rows, uint32 inner, uint32 cols, float32 c) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < rows) { CellScanForms.along(out, x0, x1, x2, c0, c1, v0, v1, v2, v3, g, t, rows, inner, cols, c); }
+    }
+
+    /** A work item owns `per` rows: 16 at once where they lie side by side, {@link #consecutive} where they lie end to end, else four. */
+    @Kernel(targets = {"cpu"})
+    public static void bands(KernelBuffer<E> out, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> v2, KernelBuffer<E> v3, KernelBuffer<E> g, uint32 rows, uint32 inner, uint32 cols, uint32 per, float32 c) {
+        uint32 r = KernelThread.globalIdX() * per;
+        uint32 last = r + per;
+        if (last > rows) { last = rows; }
+        if (inner == 1 && r < last) {
+            CellScanForms.consecutive(out, x0, x1, x2, c0, c1, v0, v1, v2, v3, g, r, last, rows, cols, c);
+            return;
+        }
+        while (r < last) {
+            if (r + 16 <= last && r % inner + 16 <= inner) {
+                CellScanForms.together(out, x0, x1, x2, c0, c1, v0, v1, v2, v3, g, r, rows, inner, cols, c);
+                r = r + 16;
+            } else if (r + 4 <= last) {
+                CellScanForms.quad(out, x0, x1, x2, c0, c1, v0, v1, v2, v3, g, r, rows, inner, cols, c);
+                r = r + 4;
+            } else {
+                CellScanForms.along(out, x0, x1, x2, c0, c1, v0, v1, v2, v3, g, r, rows, inner, cols, c);
+                r = r + 1;
+            }
+        }
+    }
+
+    public void runOn(^KernelStream s, ^KernelBuffer<E> out, ^KernelBuffer<E> second, ^KernelBuffer<E> saved, ^KernelBuffer<E> x0, ^KernelBuffer<E> x1, ^KernelBuffer<E> x2, ^KernelBuffer<E> c0, ^KernelBuffer<E> c1,
+                      ^KernelBuffer<E> v0, ^KernelBuffer<E> v1, ^KernelBuffer<E> v2, ^KernelBuffer<E> v3, ^KernelBuffer<E> g, int64 rows, int64 cols, float32 c) {
+        if (this.inner == 0) { throw heap XpuLaunchException("CellScan over Axis: bind Axis.of(inner, axisLen) before a run"); }
+        if (this.layout == ViewArgs.AXIS && cols != (int64) this.axisLen) { throw heap XpuLaunchException("CellScan over Axis: the run asks for " + cols + " elements a row and the axis bound holds " + this.axisLen); }
+        if (!this.cpu) {
+            lanes.launch(s, grid: [((uint32) rows + 255) / 256], block: [256])(out, x0, x1, x2, c0, c1, v0, v1, v2, v3, g, (uint32) rows, this.inner, (uint32) cols, c);
+            return;
+        }
+        uint32 per = Pieces.of(rows * cols) / (uint32) cols;
+        if (this.inner >= 16) { per = (per / 16) * 16; if (per < 16) { per = 16; } }
+        if (per < 1) { per = 1; }
+        bands.launch(s, grid: [((uint32) rows + per - 1) / per], block: [1])(out, x0, x1, x2, c0, c1, v0, v1, v2, v3, g, (uint32) rows, this.inner, (uint32) cols, per, c);
+    }
+}

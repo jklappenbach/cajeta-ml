@@ -169,7 +169,7 @@ public class PatternCellMapTest {
 
     static boolean refuses(int32 operands, int32 columns, int32 finishRows, int32 rowValues, int32 w0, int32 w1, String word) {
         try {
-            CellLimits.map(operands, columns, finishRows, rowValues, w0, w1);
+            CellLimits.map("CellMap", operands, columns, finishRows, rowValues, w0, w1);
         } catch (XpuLaunchException e) {
             String msg = e.getMessage();
             return msg.contains(word);
@@ -180,12 +180,14 @@ public class PatternCellMapTest {
     /** Spec 6.12, 6.12a: a chain past a limit is refused with a message naming it; one at every limit is not. */
     @Test
     public void aMapPastALimitIsRefusedByName() {
-        CellLimits.map(3, 2, 0, 2, 4, 4);
-        CellLimits.map(1, 0, 0, 0, 1, 1);
+        CellLimits.map("CellMap", 3, 2, 0, 2, 4, 4);
+        CellLimits.map("CellMap", 1, 0, 0, 0, 1, 1);
         Assert.isTrue(PatternCellMapTest.refuses(4, 0, 0, 0, 1, 1, "operands"));
         Assert.isTrue(PatternCellMapTest.refuses(0, 0, 0, 0, 1, 1, "operands"));
         Assert.isTrue(PatternCellMapTest.refuses(1, 3, 0, 0, 1, 1, "column values"));
-        Assert.isTrue(PatternCellMapTest.refuses(1, 0, 0, 3, 1, 1, "row buffers"));
+        CellLimits.map("CellMap", 1, 0, 0, 4, 1, 1);
+        Assert.isTrue(PatternCellMapTest.refuses(1, 0, 0, 5, 1, 1, "row buffers"));
+        Assert.isTrue(PatternCellMapTest.refuses(1, 0, 0, 3, 2, 1, "one value a row"));
         Assert.isTrue(PatternCellMapTest.refuses(1, 0, 0, 1, 5, 1, "values a row"));
         Assert.isTrue(PatternCellMapTest.refuses(1, 0, 0, 2, 1, 0, "values a row"));
         Assert.isTrue(PatternCellMapTest.refuses(1, 0, 1, 1, 1, 1, "entry stage"));

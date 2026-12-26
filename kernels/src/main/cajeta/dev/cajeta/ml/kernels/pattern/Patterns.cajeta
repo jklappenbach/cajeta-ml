@@ -24,8 +24,23 @@ import dev.cajeta.ml.kernels.pattern.piece.CrossEntropyEnter;
 import dev.cajeta.ml.kernels.pattern.piece.CrossEntropyRows;
 import dev.cajeta.ml.kernels.pattern.piece.RowExpSum;
 import dev.cajeta.ml.kernels.pattern.piece.CosineSums;
-import dev.cajeta.ml.kernels.pattern.piece.AtFirstPeak;
-import dev.cajeta.ml.kernels.pattern.piece.FirstPeakAt;
+import dev.cajeta.ml.kernels.pattern.piece.OnFirstPeak;
+import dev.cajeta.ml.kernels.pattern.piece.MeanVarRows;
+import dev.cajeta.ml.kernels.pattern.piece.ProductSum;
+import dev.cajeta.ml.kernels.pattern.piece.SpreadAbout;
+import dev.cajeta.ml.kernels.pattern.piece.BatchNormEnter;
+import dev.cajeta.ml.kernels.pattern.piece.BatchNormOut;
+import dev.cajeta.ml.kernels.pattern.piece.BatchBackEnter;
+import dev.cajeta.ml.kernels.pattern.piece.BatchBackOut;
+import dev.cajeta.ml.kernels.pattern.piece.BatchEvalEnter;
+import dev.cajeta.ml.kernels.pattern.piece.ByEntered;
+import dev.cajeta.ml.kernels.pattern.piece.PairSumRows;
+import dev.cajeta.ml.kernels.pattern.piece.ScaleShiftSums;
+import dev.cajeta.ml.kernels.pattern.piece.AdamStep;
+import dev.cajeta.ml.kernels.pattern.piece.SgdStep;
+import dev.cajeta.ml.kernels.pattern.piece.MomentumStep;
+import dev.cajeta.ml.kernels.pattern.piece.DropoutMask;
+import dev.cajeta.ml.kernels.pattern.piece.PeakEnter;
 import dev.cajeta.ml.kernels.pattern.piece.LayerScaleSum;
 import dev.cajeta.ml.kernels.pattern.piece.MeanRows;
 import dev.cajeta.ml.kernels.pattern.piece.SumRows;
@@ -91,6 +106,20 @@ public final class Patterns {
     static CellPlan<float32> sumRunsPlan;
     static CellPlan<float32> meanRunsPlan;
     static CellPlan<float32> maxAxisBackPlan;
+    static CellPlan<float32> channelStatsPlan;
+    static CellPlan<float32> channelMeanPlan;
+    static CellPlan<float32> channelVarPlan;
+    static CellPlan<float32> batchNormScaleBackPlan;
+    static CellPlan<float32> batchNormShiftBackPlan;
+    static CellPlan<float32> batchNormPlan;
+    static CellPlan<float32> batchNormBackPlan;
+    static CellPlan<float32> batchNormEvalBackPlan;
+    static CellPlan<float32> batchNormParamsBackPlan;
+    static UpdatePlan<AdamStep, float32> adamPlan;
+    static UpdatePlan<SgdStep, float32> sgdPlan;
+    static UpdatePlan<MomentumStep, float32> momentumPlan;
+    static UpdatePlan<DropoutMask, float32> dropoutPlan;
+    static UpdateBatch<float32> dropoutBatch;
     static CellPlan<float32> meanOfPlan;
     static UnaryPlan<float32> negPlan;
     static UnaryPlan<float32> scalePlan;
@@ -285,7 +314,7 @@ public final class Patterns {
     }
 
     /** The VJP of the largest along an axis. */
-    public static #CellPlan<float32> maxAxisBack() { return heap CellChainPlan<FirstPeakAt, AtFirstPeak, NoRowOutputs, Axis, Stable, float32>(); }
+    public static #CellPlan<float32> maxAxisBack() { return heap CellScan<PeakEnter, OnFirstPeak, Axis>().prepare(); }
 
     /** `out` (outer x axisLen x inner) = `g[o * inner + j]` at the first element of each run of `x` that equals its largest, `mx`, and 0 elsewhere; queued on `s`. */
     public static void maxAxisBack(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, KernelBuffer<float32> mx, KernelBuffer<float32> g, int64 outer, int64 axisLen, int64 inner) {
@@ -335,7 +364,7 @@ public final class Patterns {
     }
 
     /** The VJP of the mean cross-entropy from the saved log-sum-exp a row. */
-    public static #CellPlan<float32> crossEntropyBack() { return heap CellMapPlan<CrossEntropyEnter, CrossEntropyBackOut, Rows, Stable, float32>(); }
+    public static #CellPlan<float32> crossEntropyBack() { return heap CellMap<CrossEntropyEnter, CrossEntropyBackOut>().prepare(); }
 
     /** `out` = (softmax(x) - onehot(target)) g[0] / rows over `rows` rows of `cols`, from the logits `x` and `lse` a row; queued on `s`. */
     public static void crossEntropyBack(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> x, KernelBuffer<float32> lse, KernelBuffer<float32> targets, KernelBuffer<float32> g,
@@ -346,8 +375,8 @@ public final class Patterns {
 
     /** The VJP of the cosine a row for its first input, or for its second when `wantA` is false. */
     public static #CellPlan<float32> cosineBack(boolean wantA) {
-        if (wantA) { return heap CellMapPlan<CosineEnterA, CosineBackOut, Rows, Stable, float32>(); }
-        return heap CellMapPlan<CosineEnterB, CosineBackOut, Rows, Stable, float32>();
+        if (wantA) { return heap CellMap<CosineEnterA, CosineBackOut>().prepare(); }
+        return heap CellMap<CosineEnterB, CosineBackOut>().prepare();
     }
 
     /** `out` = the cosine VJP for `src` against `other` from the cotangent `g` a row and {@link #cosineRows}'s `cache`; `src` is its first input when `wantA`; queued on `s`. */
@@ -555,4 +584,137 @@ public final class Patterns {
 
     /** One decoder layer of `d`'s kind under order contract `O` (kernel-patterns spec 15.3). */
     public static #LayerPlan decoderLayer<O>(Decoder d) { return heap LayerPlan(d, O.kind()); }
+
+    /** One Adam step over `batch`, its bias corrections each tensor's own numbers; `scale` as {@link UpdatePlan}'s. Queued on `s`. */
+    public static void adamStep(KernelStream s, UpdateBatch<float32> batch, float32 lr, float32 wd, KernelBuffer<float32> scale) {
+        if (Patterns.adamPlan == null) { Patterns.adamPlan #= heap Update<AdamStep>().prepare(#heap AdamStep(lr, wd)); Patterns.made = Patterns.made + 1L; }
+        Patterns.adamPlan.held().set(lr, wd);
+        Patterns.adamPlan.run(s, batch, scale);
+    }
+
+    /** One step of gradient descent over `batch`. */
+    public static void sgdStep(KernelStream s, UpdateBatch<float32> batch, float32 lr, KernelBuffer<float32> scale) {
+        if (Patterns.sgdPlan == null) { Patterns.sgdPlan #= heap Update<SgdStep>().prepare(#heap SgdStep(lr)); Patterns.made = Patterns.made + 1L; }
+        Patterns.sgdPlan.held().set(lr);
+        Patterns.sgdPlan.run(s, batch, scale);
+    }
+
+    /** One step of gradient descent with momentum over `batch`, whose one state is the velocity. */
+    public static void momentumStep(KernelStream s, UpdateBatch<float32> batch, float32 lr, float32 momentum, KernelBuffer<float32> scale) {
+        if (Patterns.momentumPlan == null) { Patterns.momentumPlan #= heap Update<MomentumStep>().prepare(#heap MomentumStep(lr, momentum)); Patterns.made = Patterns.made + 1L; }
+        Patterns.momentumPlan.held().set(lr, momentum);
+        Patterns.momentumPlan.run(s, batch, scale);
+    }
+
+    /** `out` = `x` with each element dropped at rate `p` and the rest scaled by 1 / (1 - p), and `mask` that factor; the same for a seed on every device. Queued on `s`. */
+    public static void dropout(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> mask, KernelBuffer<float32> x, int64 n, float32 p, uint64 seed) {
+        if (Patterns.dropoutPlan == null) {
+            Patterns.dropoutPlan #= heap Update<DropoutMask>().prepare(#heap DropoutMask(p, seed));
+            Patterns.dropoutBatch #= heap UpdateBatch<float32>();
+            Patterns.made = Patterns.made + 1L;
+        }
+        Patterns.dropoutPlan.held().set(p, seed);
+        Patterns.dropoutBatch.clear();
+        Patterns.dropoutBatch.add(out, mask, x, n, 0.0f, 0.0f);
+        Patterns.dropoutPlan.run(s, Patterns.dropoutBatch, null);
+    }
+
+    /** Each channel's mean and biased variance. */
+    public static #CellPlan<float32> channelStats() { return heap CellChain2<RowMean, RowSpread, Unmapped, MeanVarRows, Channels>().prepare(); }
+
+    /** `mean` and biased `variance`, a value a channel, of `x` (n x c x hw); queued on `s`. */
+    public static void channelStats(KernelStream s, KernelBuffer<float32> mean, KernelBuffer<float32> variance, KernelBuffer<float32> x, int64 n, int64 c, int64 hw) {
+        if (Patterns.channelStatsPlan == null) { Patterns.channelStatsPlan #= Patterns.channelStats(); Patterns.made = Patterns.made + 1L; }
+        ViewArgs block = stack ViewArgs(ViewArgs.CHANNELS, null, (uint32) c, (uint32) hw);
+        Patterns.channelStatsPlan.bind(block);
+        Patterns.channelStatsPlan.run(s, mean, c, n * hw, 0.0f, x, variance);
+    }
+
+    /** Batch norm's parameter gradients. */
+    public static #CellPlan<float32> batchNormParamsBack() { return heap CellChain<ScaleShiftSums, Unmapped, PairSumRows, Channels>().prepare(); }
+
+    /** `dw` = the sum of g xhat and `db` = the sum of g over each channel of the n x c x hw blocks `g` and `xhat`; queued on `s`. */
+    public static void batchNormParamsBack(KernelStream s, KernelBuffer<float32> dw, KernelBuffer<float32> db, KernelBuffer<float32> g, KernelBuffer<float32> xhat, int64 n, int64 c, int64 hw) {
+        if (Patterns.batchNormParamsBackPlan == null) { Patterns.batchNormParamsBackPlan #= Patterns.batchNormParamsBack(); Patterns.made = Patterns.made + 1L; }
+        ViewArgs block = stack ViewArgs(ViewArgs.CHANNELS, null, (uint32) c, (uint32) hw);
+        Patterns.batchNormParamsBackPlan.bind(block);
+        Patterns.batchNormParamsBackPlan.run(s, dw, c, n * hw, 0.0f, g, xhat, db);
+    }
+
+    /** Batch norm with its saved state. */
+    public static #CellPlan<float32> batchNorm() { return heap CellMap2<BatchNormEnter, BatchNormOut, Channels>().prepare(); }
+
+    /** `out` = gamma xhat + beta with xhat = (x - mean) / sqrt(variance + eps) over the n x c x hw block `x`, `xhat` and `invstd` (a value a channel) saved; queued on `s`. */
+    public static void batchNorm(KernelStream s, KernelBuffer<float32> out, KernelBuffer<float32> xhat, KernelBuffer<float32> invstd, KernelBuffer<float32> x,
+                                 KernelBuffer<float32> gamma, KernelBuffer<float32> beta, KernelBuffer<float32> mean, KernelBuffer<float32> variance, int64 n, int64 c, int64 hw, float32 eps) {
+        if (Patterns.batchNormPlan == null) { Patterns.batchNormPlan #= Patterns.batchNorm(); Patterns.made = Patterns.made + 1L; }
+        ViewArgs block = stack ViewArgs(ViewArgs.CHANNELS, null, (uint32) c, (uint32) hw);
+        Patterns.batchNormPlan.bind(block);
+        Patterns.batchNormPlan.run(s, out, c, n * hw, eps, x, gamma, beta, mean, variance, xhat, invstd);
+    }
+
+    /** Batch norm's input VJP in training. */
+    public static #CellPlan<float32> batchNormBack() { return heap CellMap<BatchBackEnter, BatchBackOut, Channels>().prepare(); }
+
+    /** Batch norm's input VJP outside training, where the statistics are constants. */
+    public static #CellPlan<float32> batchNormEvalBack() { return heap CellMap<BatchEvalEnter, ByEntered, Channels>().prepare(); }
+
+    /** `dx` from the cotangent `g`, the saved `xhat` and `invstd` and, in training, the gradients `dgamma` and `dbeta`; queued on `s`. */
+    public static void batchNormBack(KernelStream s, KernelBuffer<float32> dx, KernelBuffer<float32> g, KernelBuffer<float32> xhat, KernelBuffer<float32> gamma, KernelBuffer<float32> invstd,
+                                     KernelBuffer<float32> dgamma, KernelBuffer<float32> dbeta, int64 n, int64 c, int64 hw, boolean training) {
+        ViewArgs block = stack ViewArgs(ViewArgs.CHANNELS, null, (uint32) c, (uint32) hw);
+        if (training) {
+            if (Patterns.batchNormBackPlan == null) { Patterns.batchNormBackPlan #= Patterns.batchNormBack(); Patterns.made = Patterns.made + 1L; }
+            Patterns.batchNormBackPlan.bind(block);
+            Patterns.batchNormBackPlan.run(s, dx, c, n * hw, 0.0f, g, xhat, gamma, invstd, dgamma, dbeta);
+            return;
+        }
+        if (Patterns.batchNormEvalBackPlan == null) { Patterns.batchNormEvalBackPlan #= Patterns.batchNormEvalBack(); Patterns.made = Patterns.made + 1L; }
+        Patterns.batchNormEvalBackPlan.bind(block);
+        Patterns.batchNormEvalBackPlan.run(s, dx, c, n * hw, 0.0f, g, gamma, invstd);
+    }
+
+    /** Each channel's mean. */
+    public static #CellPlan<float32> channelMean() { return heap CellChain<RowMean, Unmapped, MeanRows, Channels>().prepare(); }
+
+    /** `mean`, a value a channel, of `x` (n x c x hw); queued on `s`. */
+    public static void channelMean(KernelStream s, KernelBuffer<float32> mean, KernelBuffer<float32> x, int64 n, int64 c, int64 hw) {
+        if (Patterns.channelMeanPlan == null) { Patterns.channelMeanPlan #= Patterns.channelMean(); Patterns.made = Patterns.made + 1L; }
+        ViewArgs block = stack ViewArgs(ViewArgs.CHANNELS, null, (uint32) c, (uint32) hw);
+        Patterns.channelMeanPlan.bind(block);
+        Patterns.channelMeanPlan.run(s, mean, c, n * hw, 0.0f, x);
+    }
+
+    /** Each channel's biased variance about its mean. */
+    public static #CellPlan<float32> channelVar() { return heap CellChain<SpreadAbout, Unmapped, MeanRows, Channels>().prepare(); }
+
+    /** `variance`, a value a channel, of `x` (n x c x hw) about `mean`; queued on `s`. */
+    public static void channelVar(KernelStream s, KernelBuffer<float32> variance, KernelBuffer<float32> x, KernelBuffer<float32> mean, int64 n, int64 c, int64 hw) {
+        if (Patterns.channelVarPlan == null) { Patterns.channelVarPlan #= Patterns.channelVar(); Patterns.made = Patterns.made + 1L; }
+        ViewArgs block = stack ViewArgs(ViewArgs.CHANNELS, null, (uint32) c, (uint32) hw);
+        Patterns.channelVarPlan.bind(block);
+        Patterns.channelVarPlan.run(s, variance, c, n * hw, 0.0f, x, mean);
+    }
+
+    /** The VJP of batch norm for its scale. */
+    public static #CellPlan<float32> batchNormScaleBack() { return heap CellChain<ProductSum, Unmapped, SumRows, Channels>().prepare(); }
+
+    /** `dw` = the sum of g xhat over each channel of the n x c x hw blocks `g` and `xhat`; queued on `s`. */
+    public static void batchNormScaleBack(KernelStream s, KernelBuffer<float32> dw, KernelBuffer<float32> g, KernelBuffer<float32> xhat, int64 n, int64 c, int64 hw) {
+        if (Patterns.batchNormScaleBackPlan == null) { Patterns.batchNormScaleBackPlan #= Patterns.batchNormScaleBack(); Patterns.made = Patterns.made + 1L; }
+        ViewArgs block = stack ViewArgs(ViewArgs.CHANNELS, null, (uint32) c, (uint32) hw);
+        Patterns.batchNormScaleBackPlan.bind(block);
+        Patterns.batchNormScaleBackPlan.run(s, dw, c, n * hw, 0.0f, g, xhat);
+    }
+
+    /** The VJP of batch norm for its shift. */
+    public static #CellPlan<float32> batchNormShiftBack() { return heap CellChain<RowMean, Unmapped, SumRows, Channels>().prepare(); }
+
+    /** `db` = the sum of `g` over each channel of the n x c x hw block; queued on `s`. */
+    public static void batchNormShiftBack(KernelStream s, KernelBuffer<float32> db, KernelBuffer<float32> g, int64 n, int64 c, int64 hw) {
+        if (Patterns.batchNormShiftBackPlan == null) { Patterns.batchNormShiftBackPlan #= Patterns.batchNormShiftBack(); Patterns.made = Patterns.made + 1L; }
+        ViewArgs block = stack ViewArgs(ViewArgs.CHANNELS, null, (uint32) c, (uint32) hw);
+        Patterns.batchNormShiftBackPlan.bind(block);
+        Patterns.batchNormShiftBackPlan.run(s, db, c, n * hw, 0.0f, g);
+    }
 }

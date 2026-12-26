@@ -1,0 +1,160 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Vector;
+import cajeta.xpu.XpuLaunchException;
+
+/**
+ * Forms of a {@link CellMap2} over planes of `hw` neighbouring elements, plane `p` belonging to row `p mod rows`: {@link Channels} and, as one block of planes, `Rows`.
+ * An element a lane on a GPU, a span of them a work item on a cpu. No form joins values, so both give the same bits.
+ */
+public final class CellPlane2Forms<N, F, E> implements EntryForms<E> {
+    int32 layout;
+    boolean cpu;
+    uint32 channels;
+    uint32 hw;
+
+    /** Forms over the view of kind `layout`, `ViewArgs.ROWS` or `ViewArgs.CHANNELS`. */
+    public CellPlane2Forms(int32 layout) {
+        this.layout = layout;
+        this.channels = 0;
+        this.hw = 0;
+        String ck #= "" + spans.registeredName();
+        this.cpu = Raw.serves(ck);
+    }
+
+    /** For `Channels`, the `Channels.of(c, hw)` the runs that follow read; `Rows` binds nothing. */
+    public void bind(ViewArgs args) {
+        args.expect(this.layout);
+        if (this.layout == ViewArgs.CHANNELS) {
+            this.channels = args.first();
+            this.hw = args.second();
+        }
+    }
+
+    public #String kernel() {
+        if (this.cpu) { return "" + spans.registeredName(); }
+        return "" + items.registeredName();
+    }
+
+    /** The `w` values of row `r` in `v`, the rest zero. */
+    @Device
+    static Vector<float32,4> held(KernelBuffer<E> v, uint32 r, uint32 w) {
+        float32 a = (float32) v[r * w];
+        float32 b = 0.0f;
+        float32 c = 0.0f;
+        float32 d = 0.0f;
+        if (w > 1) { b = (float32) v[r * w + 1]; }
+        if (w > 2) { c = (float32) v[r * w + 2]; }
+        if (w > 3) { d = (float32) v[r * w + 3]; }
+        return Cells.of(a, b, c, d);
+    }
+
+    /** The entry stage's results for row `r`. */
+    @Device
+    static Vector<float32,4> entered(KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> v2, KernelBuffer<E> v3, KernelBuffer<E> g, uint32 r, uint32 rows, uint32 cols, float32 c) {
+        Vector<float32,4> a = Cells.zero();
+        Vector<float32,4> b = Cells.zero();
+        float32 run = 0.0f;
+        if (N.rowValues() > 2) {
+            float32 last = 0.0f;
+            if (N.rowValues() > 3) { last = (float32) v3[r]; }
+            a = Cells.of((float32) v0[r], (float32) v1[r], (float32) v2[r], last);
+        } else {
+            if (N.rowValues() > 0) { a = CellPlane2Forms.held(v0, r, (uint32) N.width(0)); }
+            if (N.rowValues() > 1) { b = CellPlane2Forms.held(v1, r, (uint32) N.width(1)); }
+        }
+        if (N.runValue() > 0) { run = (float32) g[0]; }
+        return N.enter(a, b, run, rows, cols, c);
+    }
+
+    /** The operands' values at place `at`. */
+    @Device
+    static Vector<float32,4> cell(KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, int64 at) {
+        float32 a0 = (float32) x0[at];
+        float32 a1 = 0.0f;
+        float32 a2 = 0.0f;
+        if (F.operands() > 1) { a1 = (float32) x1[at]; }
+        if (F.operands() > 2) { a2 = (float32) x2[at]; }
+        return Cells.of(a0, a1, a2);
+    }
+
+    /** The column values of element `j`. */
+    @Device
+    static Vector<float32,4> bound(KernelBuffer<E> c0, KernelBuffer<E> c1, uint32 j) {
+        float32 k0 = 0.0f;
+        float32 k1 = 0.0f;
+        if (F.columns() > 0) { k0 = (float32) c0[j]; }
+        if (F.columns() > 1) { k1 = (float32) c1[j]; }
+        return Cells.of(k0, k1);
+    }
+
+    @Kernel(targets = {"gpu"})
+    public static void items(KernelBuffer<E> out, KernelBuffer<E> second, KernelBuffer<E> saved, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> v2, KernelBuffer<E> v3, KernelBuffer<E> g, uint32 rows, uint32 hw, uint32 cols, uint32 total, float32 c) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < total) {
+            uint32 plane = t / hw;
+            uint32 block = plane / rows;
+            uint32 r = plane - block * rows;
+            uint32 in = t - plane * hw;
+            Vector<float32,4> p = CellPlane2Forms.entered(v0, v1, v2, v3, g, r, rows, cols, c);
+            Vector<float32,4> q = CellPlane2Forms.cell(x0, x1, x2, (int64) t);
+            Vector<float32,4> b = CellPlane2Forms.bound(c0, c1, block * hw + in);
+            float32 y = F.apply(q, b, p, (int64) (block * hw + in));
+            float32 z = F.also(q, b, p, (int64) (block * hw + in));
+            second[t] = (E) z;
+            out[t] = (E) y;
+            if (F.saves() > 0 && block == 0 && in == 0) { saved[r] = (E) F.saved(p); }
+        }
+    }
+
+    /** Work item `i` maps the elements of [i span, (i + 1) span). */
+    @Kernel(targets = {"cpu"})
+    public static void spans(KernelBuffer<E> out, KernelBuffer<E> second, KernelBuffer<E> saved, KernelBuffer<E> x0, KernelBuffer<E> x1, KernelBuffer<E> x2, KernelBuffer<E> c0, KernelBuffer<E> c1, KernelBuffer<E> v0, KernelBuffer<E> v1, KernelBuffer<E> v2, KernelBuffer<E> v3, KernelBuffer<E> g, uint32 rows, uint32 hw, uint32 cols, uint32 total, uint32 span, float32 c) {
+        uint32 t = KernelThread.globalIdX() * span;
+        uint32 end = t + span;
+        if (end > total) { end = total; }
+        while (t < end) {
+            uint32 plane = t / hw;
+            uint32 block = plane / rows;
+            uint32 r = plane - block * rows;
+            uint32 start = plane * hw;
+            uint32 stop = start + hw;
+            if (stop > end) { stop = end; }
+            Vector<float32,4> p = CellPlane2Forms.entered(v0, v1, v2, v3, g, r, rows, cols, c);
+            if (F.saves() > 0 && block == 0 && t == start) { saved[r] = (E) F.saved(p); }
+            uint32 first = block * hw;
+            while (t < stop) {
+                Vector<float32,4> q = CellPlane2Forms.cell(x0, x1, x2, (int64) t);
+                Vector<float32,4> b = CellPlane2Forms.bound(c0, c1, first + (t - start));
+                float32 y = F.apply(q, b, p, (int64) (first + (t - start)));
+                float32 z = F.also(q, b, p, (int64) (first + (t - start)));
+                second[t] = (E) z;
+                out[t] = (E) y;
+                t = t + 1;
+            }
+        }
+    }
+
+    public void runOn(^KernelStream s, ^KernelBuffer<E> out, ^KernelBuffer<E> second, ^KernelBuffer<E> saved, ^KernelBuffer<E> x0, ^KernelBuffer<E> x1, ^KernelBuffer<E> x2, ^KernelBuffer<E> c0, ^KernelBuffer<E> c1,
+                      ^KernelBuffer<E> v0, ^KernelBuffer<E> v1, ^KernelBuffer<E> v2, ^KernelBuffer<E> v3, ^KernelBuffer<E> g, int64 rows, int64 cols, float32 c) {
+        uint32 plane = this.hw;
+        if (this.layout == ViewArgs.ROWS) { plane = (uint32) cols; }
+        else {
+            if (this.hw == 0) { throw heap XpuLaunchException("CellMap2 over Channels: bind Channels.of(c, hw) before a run"); }
+            if (rows != (int64) this.channels || cols % (int64) this.hw != 0L) {
+                throw heap XpuLaunchException("CellMap2 over Channels: the run asks for " + rows + " rows of " + cols + ", and the block bound has " + this.channels + " channels of planes of " + this.hw);
+            }
+        }
+        uint32 total = (uint32) (rows * cols);
+        if (this.cpu) {
+            uint32 span = Pieces.of(rows * cols);
+            spans.launch(s, grid: [(total + span - 1) / span], block: [1])(out, second, saved, x0, x1, x2, c0, c1, v0, v1, v2, v3, g, (uint32) rows, plane, (uint32) cols, total, span, c);
+            return;
+        }
+        items.launch(s, grid: [(total + 255) / 256], block: [256])(out, second, saved, x0, x1, x2, c0, c1, v0, v1, v2, v3, g, (uint32) rows, plane, (uint32) cols, total, c);
+    }
+}

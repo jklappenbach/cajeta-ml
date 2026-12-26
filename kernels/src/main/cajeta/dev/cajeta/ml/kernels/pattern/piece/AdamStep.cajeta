@@ -1,0 +1,31 @@
+package dev.cajeta.ml.kernels.pattern.piece;
+
+import cajeta.lang.Math;
+import cajeta.xpu.Vector;
+import dev.cajeta.ml.kernels.pattern.Cells;
+
+/** Update piece: Adam with decay `wd` applied to the parameter itself (0 for plain Adam). The states are the two moments and `own` the tensor's bias corrections, 1 - b1^t and 1 - b2^t. */
+public final class AdamStep {
+    float32 lr;
+    float32 wd;
+
+    public AdamStep(float32 lr, float32 wd) { this.lr = lr; this.wd = wd; }
+
+    /** The rate and decay of the steps that follow. */
+    public void set(float32 lr, float32 wd) { this.lr = lr; this.wd = wd; }
+
+    @Device
+    public static int32 states() { return 2; }
+
+    @Device
+    public static int32 reads() { return 1; }
+
+    @Device
+    public Vector<float32,4> apply(Vector<float32,4> kept, float32 input, Vector<float32,4> own, int64 i) {
+        float32 m = 0.9f * kept.y + 0.1f * input;
+        float32 v = 0.999f * kept.z + 0.001f * input * input;
+        float32 mhat = m / own.x;
+        float32 vhat = v / own.y;
+        return Cells.of(kept.x - this.lr * (mhat / (Math.sqrt(vhat) + 0.00000001f) + this.wd * kept.x), m, v);
+    }
+}

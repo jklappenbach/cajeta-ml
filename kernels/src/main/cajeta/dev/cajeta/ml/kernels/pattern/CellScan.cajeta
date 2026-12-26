@@ -1,0 +1,23 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.XpuLaunchException;
+
+/**
+ * Chain over cells whose finish carries values along the row (kernel-patterns spec 6.15): `enter` is a {@link CellMap}'s
+ * entry stage, and `map` runs once an element in element order. `map` gives `operands()`, `columns()`, `rowValues()` 0,
+ * `partials()` 1 to 4 and `identity()`, what is carried into the first element; `apply(cell, bound, entered, carried, i)`,
+ * the output there; and `carry(cell, bound, entered, carried, i)`, what the next element gets. A row runs in one lane and
+ * is not split. `layout` is `Rows` or `Axis`, whose runs are then the rows.
+ */
+public final class CellScan<enter, map, layout = Rows, order = Stable, element = float32> {
+    public CellScan() { return; }
+
+    /** The plan for the active device. */
+    public #CellEntryPlan<element> prepare() {
+        if (layout.kind() != ViewArgs.ROWS && layout.kind() != ViewArgs.AXIS) { throw heap XpuLaunchException("CellScan reads through Rows or Axis; another layout was given"); }
+        CellLimits.map("CellScan", map.operands(), map.columns(), map.rowValues(), enter.rowValues(), enter.width(0), enter.width(1));
+        if (map.partials() < 1 || map.partials() > 4) { throw heap XpuLaunchException("CellScan: a finish carries 1 to 4 values, and this one carries " + map.partials()); }
+        int32 any = order.allowsDeviceShape();
+        return heap CellEntryPlan<element>("CellScan", #heap CellScanForms<enter, map, element>(layout.kind()), map.operands(), map.columns(), enter.rowValues(), enter.runValue(), 0);
+    }
+}

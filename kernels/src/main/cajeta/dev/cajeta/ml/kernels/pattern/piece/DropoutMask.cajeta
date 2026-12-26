@@ -1,0 +1,51 @@
+package dev.cajeta.ml.kernels.pattern.piece;
+
+import cajeta.xpu.Vector;
+import dev.cajeta.ml.kernels.pattern.Cells;
+
+/** Update piece: inverted dropout. Element i is dropped when a hash of (seed, i) falls below p, else scaled by 1 / (1 - p); the state is the mask, 0 or that scale. */
+public final class DropoutMask {
+    float32 p;
+    float32 keep;
+    uint32 lo;
+    uint32 hi;
+
+    public DropoutMask(float32 p, uint64 seed) { this.set(p, seed); }
+
+    /** The rate and seed of the runs that follow. */
+    public void set(float32 p, uint64 seed) {
+        this.p = p;
+        this.keep = 1.0f / (1.0f - p);
+        this.lo = (uint32) (seed & 4294967295L);
+        this.hi = (uint32) (seed >> 32);
+    }
+
+    @Device
+    static float32 uniform(uint32 i, uint32 lo, uint32 hi) {
+        uint32 h = i ^ lo;
+        h = h ^ (h >> 16);
+        h = h * (uint32) 2246822507L;
+        h = h ^ (h >> 13);
+        h = h ^ hi;
+        h = h * (uint32) 3266489909L;
+        h = h ^ (h >> 16);
+        h = h ^ 1540483477;
+        h = h * (uint32) 2246822507L;
+        h = h ^ (h >> 15);
+        return (float32) (h >> 8) * 0.000000059604645f;
+    }
+
+    @Device
+    public static int32 states() { return 1; }
+
+    /** 0: the old output and mask are written over unread. */
+    @Device
+    public static int32 reads() { return 0; }
+
+    @Device
+    public Vector<float32,4> apply(Vector<float32,4> kept, float32 input, Vector<float32,4> own, int64 i) {
+        float32 m = this.keep;
+        if (DropoutMask.uniform((uint32) i, this.lo, this.hi) < this.p) { m = 0.0f; }
+        return Cells.of(input * m, m);
+    }
+}

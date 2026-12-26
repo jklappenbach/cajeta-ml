@@ -1,0 +1,205 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.Optim;
+import dev.cajeta.ml.kernels.nn.Dropout;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.Update;
+import dev.cajeta.ml.kernels.pattern.UpdateBatch;
+import dev.cajeta.ml.kernels.pattern.UpdatePlan;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns spec 4.17 to 4.19: a target and its states rewritten in place, up to four tensors a launch. */
+public class PatternUpdateTest {
+    public PatternUpdateTest() { return; }
+
+    static #KernelBuffer<float32> positive(int64 n, int64 salt) {
+        float32[] h = heap float32[n];
+        int64 i = 0L;
+        while (i < n) { h[i] = (float32) (((i + salt) * 7919L) % 2003L) * 0.001f; i = i + 1L; }
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) n);
+        b.upload(h);
+        return #b;
+    }
+
+    static #KernelBuffer<float32> one(float32 v) {
+        float32[] h = [v];
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) 1L);
+        b.upload(h);
+        return #b;
+    }
+
+    /** Two steps over `count` tensors, `kind` 0 Adam, 1 SGD, 2 momentum, against the hand kernel; `sc` below 0 binds no scale. */
+    static void steps(int32 kind, int32 count, float32 sc) {
+        int64[] ns = [1000L, 1L, 257L, 5000L];
+        KernelBuffer<float32>[] p = heap KernelBuffer<float32>[4];
+        KernelBuffer<float32>[] m = heap KernelBuffer<float32>[4];
+        KernelBuffer<float32>[] v = heap KernelBuffer<float32>[4];
+        KernelBuffer<float32>[] g = heap KernelBuffer<float32>[4];
+        KernelBuffer<float32>[] hp = heap KernelBuffer<float32>[4];
+        KernelBuffer<float32>[] hm = heap KernelBuffer<float32>[4];
+        KernelBuffer<float32>[] hv = heap KernelBuffer<float32>[4];
+        float32[] c1 = [0.1f, 0.19f, 0.271f, 0.5f];
+        float32[] c2 = [0.001f, 0.002f, 0.003f, 0.01f];
+        int32 k = 0;
+        while (k < 4) {
+            int64 salt = (int64) k * 10L;
+            p[k] #= PatternCellChainTest.filled(ns[k], 3L + salt, 0.0f);
+            hp[k] #= PatternCellChainTest.filled(ns[k], 3L + salt, 0.0f);
+            m[k] #= PatternCellChainTest.filled(ns[k], 5L + salt, 0.0f);
+            hm[k] #= PatternCellChainTest.filled(ns[k], 5L + salt, 0.0f);
+            v[k] #= PatternUpdateTest.positive(ns[k], 7L + salt);
+            hv[k] #= PatternUpdateTest.positive(ns[k], 7L + salt);
+            g[k] #= PatternCellChainTest.filled(ns[k], 9L + salt, 0.1f);
+            k = k + 1;
+        }
+        KernelBuffer<float32> scale #= PatternUpdateTest.one(sc);
+        KernelBuffer<float32> bound = null;
+        if (sc >= 0.0f) { bound = scale; }
+        KernelStream s #= KernelStream.current();
+        UpdateBatch<float32> b = heap UpdateBatch<float32>();
+        int32 step = 0;
+        while (step < 2) {
+            float32 lr = 0.01f + 0.005f * (float32) step;
+            b.clear();
+            k = 0;
+            while (k < count) {
+                if (kind == 0) { b.add(p[k], m[k], v[k], g[k], ns[k], c1[k], c2[k]); }
+                if (kind == 1) { b.add(p[k], g[k], ns[k], 0.0f, 0.0f); }
+                if (kind == 2) { b.add(p[k], m[k], g[k], ns[k], 0.0f, 0.0f); }
+                k = k + 1;
+            }
+            if (kind == 0) {
+                Patterns.adamStep(s, b, lr, 0.02f, bound);
+                Optim.adamStepSlots<float32>(hp, hm, hv, g, ns, count, c1, c2, lr, 0.02f, bound);
+            }
+            if (kind == 1) {
+                Patterns.sgdStep(s, b, lr, bound);
+                Optim.sgdStepSlots<float32>(hp, hm, g, ns, count, lr, 0.0f, bound);
+            }
+            if (kind == 2) {
+                Patterns.momentumStep(s, b, lr, 0.9f, bound);
+                Optim.sgdStepSlots<float32>(hp, hm, g, ns, count, lr, 0.9f, bound);
+            }
+            step = step + 1;
+        }
+        s.sync();
+        k = 0;
+        while (k < 4) {
+            String what = "update kind " + kind + " of " + count + ", scale " + sc + ", tensor " + k;
+            PatternCellChainTest.same(what + " target", p[k], hp[k], ns[k]);
+            PatternCellChainTest.same(what + " state 0", m[k], hm[k], ns[k]);
+            PatternCellChainTest.same(what + " state 1", v[k], hv[k], ns[k]);
+            k = k + 1;
+        }
+    }
+
+    /** One launch over one to four tensors gives the hand optimizer kernels' bits, and leaves the tensors it was not given alone. */
+    @Test
+    public void theOptimizerStepsGiveTheHandKernelsBits() {
+        int64[] m #= ValueCheck.mark();
+        int32 kind = 0;
+        while (kind < 3) {
+            PatternUpdateTest.steps(kind, 1, -1.0f);
+            PatternUpdateTest.steps(kind, 3, -1.0f);
+            PatternUpdateTest.steps(kind, 4, 0.25f);
+            PatternUpdateTest.steps(kind, 2, 0.0f);
+            kind = kind + 1;
+        }
+        ValueCheck.credit(m);
+    }
+
+    /** Dropout writes its output and its mask, the hand kernel's bits. */
+    @Test
+    public void dropoutGivesTheHandKernelsBits() {
+        int64[] m #= ValueCheck.mark();
+        int64 n = 10001L;
+        KernelBuffer<float32> x #= PatternCellChainTest.filled(n, 3L, 0.0f);
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> gotMask = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> wantMask = heap KernelBuffer<float32>((uint64) n);
+        KernelStream s #= KernelStream.current();
+        uint64[] seeds = [(uint64) 1L, (uint64) 987654321987654L];
+        int32 t = 0;
+        while (t < 2) {
+            Patterns.dropout(s, got, gotMask, x, n, 0.3f, seeds[t]);
+            Dropout.apply<float32>(want, wantMask, x, n, 0.3f, seeds[t]);
+            s.sync();
+            PatternCellChainTest.same("dropout seed " + t, got, want, n);
+            PatternCellChainTest.same("dropout mask, seed " + t, gotMask, wantMask, n);
+            t = t + 1;
+        }
+        ValueCheck.credit(m);
+    }
+
+    /** A caller's own piece of three states, over whole numbers, gives the host's bits. */
+    @Test
+    public void aCallersOwnUpdateGivesTheHostsBits() {
+        int64[] m #= ValueCheck.mark();
+        int64 n = 9001L;
+        float32[] ht = heap float32[n];
+        float32[] ha = heap float32[n];
+        float32[] hb = heap float32[n];
+        float32[] hc = heap float32[n];
+        float32[] hg = heap float32[n];
+        KernelBuffer<float32> t #= PatternCellMapTest.whole(n, 3L, ht);
+        KernelBuffer<float32> a #= PatternCellMapTest.whole(n, 5L, ha);
+        KernelBuffer<float32> b #= PatternCellMapTest.whole(n, 7L, hb);
+        KernelBuffer<float32> c #= PatternCellMapTest.whole(n, 11L, hc);
+        KernelBuffer<float32> g #= PatternCellMapTest.whole(n, 13L, hg);
+        UpdatePlan<ThreeStates, float32> p #= heap Update<ThreeStates>().prepare(#heap ThreeStates(4.0f));
+        UpdateBatch<float32> batch = heap UpdateBatch<float32>();
+        batch.add(t, a, b, c, g, n, 5.0f, 6.0f);
+        KernelStream s #= KernelStream.current();
+        p.run(s, batch, null);
+        s.sync();
+        float32[] gt = heap float32[n];
+        float32[] ga = heap float32[n];
+        float32[] gb = heap float32[n];
+        float32[] gc = heap float32[n];
+        t.download(gt);
+        a.download(ga);
+        b.download(gb);
+        c.download(gc);
+        int64 bad = 0L;
+        int64 i = 0L;
+        while (i < n) {
+            bad = PatternCellAxisTest.differ("target " + i, gt[i], ht[i] + 5.0f - 4.0f + hb[i], bad);
+            bad = PatternCellAxisTest.differ("state 0 " + i, ga[i], ha[i] + hg[i], bad);
+            bad = PatternCellAxisTest.differ("state 1 " + i, gb[i], hg[i] + 6.0f, bad);
+            bad = PatternCellAxisTest.differ("state 2 " + i, gc[i], hc[i] + (float32) (i % 9L), bad);
+            i = i + 1L;
+        }
+        Assert.equals(0L, bad);
+        ValueCheck.credit(m);
+    }
+
+    /** A batch that is empty, too full, or gives another number of states is refused, naming what was given. */
+    @Test
+    public void aBatchThatDoesNotFitIsRefused() {
+        KernelBuffer<float32> x #= PatternCellChainTest.filled(8L, 3L, 0.0f);
+        UpdatePlan<ThreeStates, float32> p #= heap Update<ThreeStates>().prepare(#heap ThreeStates(4.0f));
+        UpdateBatch<float32> batch = heap UpdateBatch<float32>();
+        boolean empty = false;
+        try { p.run(KernelStream.current(), batch, null); }
+        catch (XpuLaunchException e) { String msg = e.getMessage(); empty = msg.contains("no tensor"); }
+        Assert.isTrue(empty);
+        batch.add(x, x, 8L, 0.0f, 0.0f);
+        boolean states = false;
+        try { p.run(KernelStream.current(), batch, null); }
+        catch (XpuLaunchException e) { String msg = e.getMessage(); states = msg.contains("3 states") && msg.contains("gives 0"); }
+        Assert.isTrue(states);
+        batch.add(x, x, 8L, 0.0f, 0.0f);
+        batch.add(x, x, 8L, 0.0f, 0.0f);
+        batch.add(x, x, 8L, 0.0f, 0.0f);
+        boolean full = false;
+        try { batch.add(x, x, 8L, 0.0f, 0.0f); }
+        catch (XpuLaunchException e) { String msg = e.getMessage(); full = msg.contains("at most 4"); }
+        Assert.isTrue(full);
+    }
+}

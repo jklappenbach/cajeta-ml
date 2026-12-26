@@ -1,0 +1,56 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+
+/** A prepared {@link Update}: the form chosen for this device, and the piece. */
+public final class UpdatePlan<F, E> implements Plan {
+    UpdateSlots<F, E> slots;
+    F piece;
+    boolean cpu;
+    KernelBuffer<float32> unit;
+
+    public UpdatePlan(#F p) {
+        if (F.states() < 0 || F.states() > 3) { throw heap XpuLaunchException("Update: a piece keeps 0 to 3 states, and this one keeps " + F.states()); }
+        this.piece #= p;
+        this.slots #= heap UpdateSlots<F, E>();
+        String ck #= this.slots.cpuKernel();
+        this.cpu = Raw.serves(ck);
+        if (!this.cpu) {
+            String gk #= this.slots.gpuKernel();
+            RawPlan check #= Raw.prepare(gk);
+        }
+        this.unit #= heap KernelBuffer<float32>((uint64) 1L);
+    }
+
+    /** An update reads its tensors as they lie and binds nothing. */
+    public void bind(ViewArgs args) { args.expect(ViewArgs.ROWS); }
+
+    public #String kernel() {
+        if (this.cpu) { return this.slots.cpuKernel(); }
+        return this.slots.gpuKernel();
+    }
+
+    public boolean virtualWave() { return false; }
+
+    public int64 selections() { return 1L; }
+
+    /** The piece; a number set on it reaches the runs that follow. */
+    public ^F held() { return this.piece; }
+
+    /** One step over `batch`; each input is read times `scale[0]` when `scale` is not null, and a scale of 0 changes nothing. Queued on `s`. */
+    public void run(KernelStream s, UpdateBatch<E> batch, KernelBuffer<float32> scale) {
+        if (batch.count < 1) { throw heap XpuLaunchException("Update run: the batch holds no tensor"); }
+        int32 k = 0;
+        while (k < batch.count) {
+            if (batch.states[k] != F.states()) {
+                throw heap XpuLaunchException("Update run: the piece keeps " + F.states() + " states, and tensor " + k + " of the batch gives " + batch.states[k]);
+            }
+            k = k + 1;
+        }
+        if (scale != null) { this.slots.runOn(s, this.cpu, batch, scale, 1, this.piece); return; }
+        this.slots.runOn(s, this.cpu, batch, this.unit, 0, this.piece);
+    }
+}

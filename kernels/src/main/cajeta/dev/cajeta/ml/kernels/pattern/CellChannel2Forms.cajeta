@@ -1,0 +1,68 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+
+/** A two-stage chain over cells through {@link Channels}: a channel whole, or few long ones as slices joined in order through a buffer kept between runs when the second stage `merges`. */
+public final class CellChannel2Forms<S1, S2, F, R, E> implements CellForms<E> {
+    CellChannel2Kernels<S1, S2, F, R, E> forms;
+    boolean cpu;
+    uint32 channels;
+    uint32 hw;
+    KernelBuffer<float32> part;
+    uint64 partCap;
+
+    public CellChannel2Forms() {
+        this.forms #= heap CellChannel2Kernels<S1, S2, F, R, E>();
+        String ck #= this.forms.cpuKernel();
+        this.cpu = Raw.serves(ck);
+        if (!this.cpu) {
+            String gk #= this.forms.gpuKernel();
+            RawPlan check #= Raw.prepare(gk);
+        }
+        this.channels = 0;
+        this.hw = 0;
+        this.partCap = (uint64) 64L;
+        this.part #= heap KernelBuffer<float32>(this.partCap);
+    }
+
+    /** The `Channels.of(c, hw)` the runs that follow read. */
+    public void bind(ViewArgs args) {
+        args.expect(ViewArgs.CHANNELS);
+        this.channels = args.first();
+        this.hw = args.second();
+    }
+
+    public #String kernelFor(int64 cols) {
+        if (this.cpu) { return this.forms.cpuKernel(); }
+        return this.forms.gpuKernel();
+    }
+
+    /** Slices for `rows` channels of `cols` elements: enough for about 256 in all, of at least 2048 elements. */
+    public static uint32 splits(int64 rows, int64 cols) {
+        int64 want = (256L + rows - 1L) / rows;
+        int64 most = cols / 2048L;
+        if (want > most) { want = most; }
+        if (want < 1L) { want = 1L; }
+        return (uint32) want;
+    }
+
+    public void runOn(^KernelStream s, ^KernelBuffer<E> out, ^KernelBuffer<E> x0, ^KernelBuffer<E> x1, ^KernelBuffer<E> x2,
+                      ^KernelBuffer<E> c0, ^KernelBuffer<E> c1, ^KernelBuffer<E> v0, ^KernelBuffer<E> v1, ^KernelBuffer<E> o0, ^KernelBuffer<E> o1, int64 rows, int64 cols, float32 c) {
+        if (this.hw == 0) { throw heap XpuLaunchException("CellChain2 over Channels: bind Channels.of(c, hw) before a run"); }
+        if (rows != (int64) this.channels || cols % (int64) this.hw != 0L) {
+            throw heap XpuLaunchException("CellChain2 over Channels: the run asks for " + rows + " rows of " + cols + ", and the block bound has " + this.channels + " channels of planes of " + this.hw);
+        }
+        uint32 k = 1;
+        if (R.elements() == 0 && S2.merges() == 1) { k = CellChannel2Forms.splits(rows, cols); }
+        uint64 need = (uint64) (rows * (int64) k * 9L);
+        if (k > 1 && need > this.partCap) {
+            s.sync();
+            this.part #= heap KernelBuffer<float32>(need);
+            this.partCap = need;
+        }
+        this.forms.runOn(s, this.cpu, this.part, out, x0, x1, x2, c0, c1, v0, v1, o0, o1, (uint32) rows, this.hw, (uint32) cols, k, c);
+    }
+}

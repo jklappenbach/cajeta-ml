@@ -1,9 +1,12 @@
 package dev.cajeta.ml.kernels.pattern;
 
+import cajeta.xpu.XpuLaunchException;
+
 /**
  * Chain over cells with no reduce stage (kernel-patterns spec 6.10, 6.10a): the entry stage `enter` turns a row's bound
  * values and the run's into up to four results, and the finish stage `map` runs once an element with them.
- * `enter` gives `rowValues()`, up to two buffers of `width(k)` values a row each, at most four; `runValue()`, 1 when a run
+ * `enter` gives `rowValues()`, up to two buffers of `width(k)` values a row each, at most four, or three or four of one
+ * value each, which reach it together as `a`; `runValue()`, 1 when a run
  * binds a one-element buffer; and `enter(a, b, run, rows, cols, c)` over those. It may run more than once a row, so it
  * reads nothing else. `map` is a {@link CellChain}'s finish with no `scale` and no row values of its own:
  * `operands()`, `columns()`, `rowValues()` 0 and `apply(cell, bound, entered, i)`, `bound` holding the column values.
@@ -12,5 +15,10 @@ public final class CellMap<enter, map, layout = Rows, order = Stable, element = 
     public CellMap() { return; }
 
     /** The plan for the active device. */
-    public #CellMapPlan<enter, map, layout, order, element> prepare() { return heap CellMapPlan<enter, map, layout, order, element>(); }
+    public #CellEntryPlan<element> prepare() {
+        if (layout.kind() != ViewArgs.ROWS && layout.kind() != ViewArgs.CHANNELS) { throw heap XpuLaunchException("CellMap reads through Rows or Channels; another layout was given"); }
+        CellLimits.map("CellMap", map.operands(), map.columns(), map.rowValues(), enter.rowValues(), enter.width(0), enter.width(1));
+        int32 any = order.allowsDeviceShape();
+        return heap CellEntryPlan<element>("CellMap", #layout.maps<enter, map, element>(), map.operands(), map.columns(), enter.rowValues(), enter.runValue(), 0);
+    }
 }

@@ -1,0 +1,165 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.nn.BatchNorm;
+import dev.cajeta.ml.kernels.pattern.Axis;
+import dev.cajeta.ml.kernels.pattern.CellPlan;
+import dev.cajeta.ml.kernels.pattern.Channels;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns spec 6.16, 6.17: chains over cells whose rows are the channels of an n x c x hw block. */
+public class PatternChannelsTest {
+    public PatternChannelsTest() { return; }
+
+    /** Channel statistics and batch norm's parameter gradients: the hand kernels' bits on a GPU, their values on a cpu. */
+    static void block(int64 n, int64 c, int64 hw) {
+        int64 total = n * c * hw;
+        KernelBuffer<float32> x #= PatternCellChainTest.filled(total, 3L, 0.4f);
+        KernelBuffer<float32> g #= PatternCellChainTest.filled(total, 11L, 0.0f);
+        KernelBuffer<float32> mean = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> variance = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> dw = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> db = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> mean2 = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> variance2 = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> dw2 = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> db2 = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> hm = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> hv = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> hw1 = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> hb = heap KernelBuffer<float32>((uint64) c);
+        KernelStream s #= KernelStream.current();
+        Patterns.channelStats(s, mean, variance, x, n, c, hw);
+        Patterns.channelStats(s, mean2, variance2, x, n, c, hw);
+        BatchNorm.channelStats<float32>(hm, hv, x, n, c, hw);
+        Patterns.batchNormParamsBack(s, dw, db, g, x, n, c, hw);
+        Patterns.batchNormParamsBack(s, dw2, db2, g, x, n, c, hw);
+        BatchNorm.channelParamGrads<float32>(hw1, hb, g, x, n, c, hw);
+        s.sync();
+        KernelBuffer<float32> one = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> two = heap KernelBuffer<float32>((uint64) c);
+        float32 slack = PatternCellChainTest.slack(n * hw);
+        String shape = n + "x" + c + "x" + hw;
+        Patterns.channelMean(s, one, x, n, c, hw);
+        Patterns.channelMean(s, two, x, n, c, hw);
+        s.sync();
+        PatternCellChainTest.near("channel mean alone " + shape, one, two, hm, c, slack);
+        Patterns.channelVar(s, one, x, hm, n, c, hw);
+        Patterns.channelVar(s, two, x, hm, n, c, hw);
+        s.sync();
+        PatternCellChainTest.near("channel variance alone " + shape, one, two, hv, c, slack);
+        Patterns.batchNormScaleBack(s, one, g, x, n, c, hw);
+        Patterns.batchNormScaleBack(s, two, g, x, n, c, hw);
+        s.sync();
+        PatternCellChainTest.near("scale gradient alone " + shape, one, two, hw1, c, slack);
+        Patterns.batchNormShiftBack(s, one, g, n, c, hw);
+        Patterns.batchNormShiftBack(s, two, g, n, c, hw);
+        s.sync();
+        PatternCellChainTest.near("shift gradient alone " + shape, one, two, hb, c, slack);
+        CellPlan<float32> p #= Patterns.channelStats();
+        String k #= p.kernelFor(n * hw);
+        String what = "channels of " + n + "x" + c + "x" + hw;
+        if (k.contains("_slices")) {
+            PatternCellChainTest.same(what + " mean", mean, hm, c);
+            PatternCellChainTest.same(what + " variance", variance, hv, c);
+            PatternCellChainTest.same(what + " scale gradient", dw, hw1, c);
+            PatternCellChainTest.same(what + " shift gradient", db, hb, c);
+        }
+        float32 tol = PatternCellChainTest.slack(n * hw);
+        PatternCellChainTest.near(what + " mean", mean, mean2, hm, c, tol);
+        PatternCellChainTest.near(what + " variance", variance, variance2, hv, c, tol);
+        PatternCellChainTest.near(what + " scale gradient", dw, dw2, hw1, c, tol);
+        PatternCellChainTest.near(what + " shift gradient", db, db2, hb, c, tol);
+    }
+
+    /** Short channels, planes of odd sizes, a plane of one element, and channels long enough to split. */
+    @Test
+    public void aChannelIsARow() {
+        int64[] m #= ValueCheck.mark();
+        PatternChannelsTest.block(1L, 1L, 1L);
+        PatternChannelsTest.block(3L, 5L, 7L);
+        PatternChannelsTest.block(64L, 10L, 1L);
+        PatternChannelsTest.block(4L, 6L, 49L);
+        PatternChannelsTest.block(32L, 16L, 196L);
+        PatternChannelsTest.block(16L, 3L, 1000L);
+        PatternChannelsTest.block(64L, 1L, 784L);
+        ValueCheck.credit(m);
+    }
+
+    /** Batch norm and its input VJPs over a block, against the hand kernels: the forward's bits, the VJPs within rounding. */
+    static void norms(int64 n, int64 c, int64 hw) {
+        int64 total = n * c * hw;
+        KernelBuffer<float32> x #= PatternCellChainTest.filled(total, 3L, 0.4f);
+        KernelBuffer<float32> g #= PatternCellChainTest.filled(total, 11L, 0.0f);
+        KernelBuffer<float32> gamma #= PatternCellChainTest.filled(c, 5L, 0.7f);
+        KernelBuffer<float32> beta #= PatternCellChainTest.filled(c, 9L, 0.0f);
+        KernelBuffer<float32> mean = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> variance = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> dw = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> db = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) total);
+        KernelBuffer<float32> again = heap KernelBuffer<float32>((uint64) total);
+        KernelBuffer<float32> gotHat = heap KernelBuffer<float32>((uint64) total);
+        KernelBuffer<float32> gotInv = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) total);
+        KernelBuffer<float32> wantHat = heap KernelBuffer<float32>((uint64) total);
+        KernelBuffer<float32> wantInv = heap KernelBuffer<float32>((uint64) c);
+        KernelStream s #= KernelStream.current();
+        BatchNorm.channelStats<float32>(mean, variance, x, n, c, hw);
+        Patterns.batchNorm(s, got, gotHat, gotInv, x, gamma, beta, mean, variance, n, c, hw, 0.00001f);
+        BatchNorm.apply<float32>(want, wantHat, wantInv, x, gamma, beta, mean, variance, n, c, hw, 0.00001f);
+        s.sync();
+        String what = "batch norm " + n + "x" + c + "x" + hw;
+        PatternCellChainTest.same(what, got, want, total);
+        PatternCellChainTest.same(what + " xhat", gotHat, wantHat, total);
+        PatternCellChainTest.same(what + " invstd", gotInv, wantInv, c);
+        BatchNorm.channelParamGrads<float32>(dw, db, g, wantHat, n, c, hw);
+        int32 k = 0;
+        while (k < 2) {
+            Patterns.batchNormBack(s, got, g, wantHat, gamma, wantInv, dw, db, n, c, hw, k == 0);
+            Patterns.batchNormBack(s, again, g, wantHat, gamma, wantInv, dw, db, n, c, hw, k == 0);
+            BatchNorm.backwardInput<float32>(want, g, wantHat, gamma, wantInv, dw, db, n, c, hw, k == 0);
+            s.sync();
+            PatternCellChainTest.near(what + " input gradient, case " + k, got, again, want, total, 0.000002f);
+            k = k + 1;
+        }
+    }
+
+    /** Spec 6.10b, 6.12b, 6.16a: four row buffers, two outputs an element and a value a channel, in one launch. */
+    @Test
+    public void aMapOverChannelsWritesTwoOutputs() {
+        int64[] m #= ValueCheck.mark();
+        PatternChannelsTest.norms(1L, 1L, 1L);
+        PatternChannelsTest.norms(3L, 5L, 7L);
+        PatternChannelsTest.norms(64L, 10L, 1L);
+        PatternChannelsTest.norms(32L, 16L, 196L);
+        PatternChannelsTest.norms(2L, 3L, 9001L);
+        ValueCheck.credit(m);
+    }
+
+    /** A run before a binding, another view's arguments and a run of another shape are refused by name. */
+    @Test
+    public void aChainOverChannelsChecksItsBinding() {
+        CellPlan<float32> p #= Patterns.channelStats();
+        KernelBuffer<float32> x #= PatternCellChainTest.filled(64L, 3L, 0.0f);
+        boolean early = false;
+        try { p.run(KernelStream.current(), x, 4L, 16L, 0.0f, x, x); }
+        catch (XpuLaunchException e) { String msg = e.getMessage(); early = msg.contains("Channels") && msg.contains("bind"); }
+        Assert.isTrue(early);
+        boolean named = false;
+        try { p.bind(Axis.of((uint32) 4, (uint32) 4)); }
+        catch (XpuLaunchException e) { String msg = e.getMessage(); named = msg.contains("Axis") && msg.contains("Channels"); }
+        Assert.isTrue(named);
+        p.bind(Channels.of((uint32) 4, (uint32) 8));
+        boolean shape = false;
+        try { p.run(KernelStream.current(), x, 5L, 16L, 0.0f, x, x); }
+        catch (XpuLaunchException e) { String msg = e.getMessage(); shape = msg.contains("5 rows") && msg.contains("4 channels"); }
+        Assert.isTrue(shape);
+    }
+}

@@ -1,0 +1,69 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.XpuLaunchException;
+
+/** The one to four tensors a launch of {@link Update} rewrites. It borrows their buffers, and `clear` readies it for the next step. */
+public final class UpdateBatch<E> {
+    /** The most tensors one launch takes. */
+    public static final int32 MOST = 4;
+
+    KernelBuffer<E>[] target;
+    KernelBuffer<E>[] s0;
+    KernelBuffer<E>[] s1;
+    KernelBuffer<E>[] s2;
+    KernelBuffer<E>[] input;
+    uint32[] n;
+    float32[] own0;
+    float32[] own1;
+    int32[] states;
+    int32 count;
+
+    public UpdateBatch() {
+        this.target #= heap KernelBuffer<E>[4];
+        this.s0 #= heap KernelBuffer<E>[4];
+        this.s1 #= heap KernelBuffer<E>[4];
+        this.s2 #= heap KernelBuffer<E>[4];
+        this.input #= heap KernelBuffer<E>[4];
+        this.n #= heap uint32[4];
+        this.own0 #= heap float32[4];
+        this.own1 #= heap float32[4];
+        this.states #= heap int32[4];
+        this.count = 0;
+    }
+
+    public int32 size() { return this.count; }
+
+    /** True when the next `add` would be refused. */
+    public boolean full() { return this.count == 4; }
+
+    public void clear() { this.count = 0; }
+
+    void put(int32 states, ^KernelBuffer<E> target, ^KernelBuffer<E> a, ^KernelBuffer<E> b, ^KernelBuffer<E> c, ^KernelBuffer<E> input, int64 n, float32 own0, float32 own1) {
+        if (this.count == 4) { throw heap XpuLaunchException("UpdateBatch: a fifth tensor; one launch takes at most 4"); }
+        if (n < 1L || n > 4294967295L) { throw heap XpuLaunchException("UpdateBatch: a tensor of " + n + " elements; 1 to 4294967295 fit"); }
+        int32 k = this.count;
+        this.target[k] = target;
+        this.s0[k] = a;
+        this.s1[k] = b;
+        this.s2[k] = c;
+        this.input[k] = input;
+        this.n[k] = (uint32) n;
+        this.own0[k] = own0;
+        this.own1[k] = own1;
+        this.states[k] = states;
+        this.count = k + 1;
+    }
+
+    /** `target`, of `n` elements, with no state; `own0` and `own1` reach the piece as `own`. */
+    public void add(^KernelBuffer<E> target, ^KernelBuffer<E> input, int64 n, float32 own0, float32 own1) { this.put(0, target, target, target, target, input, n, own0, own1); }
+
+    /** `target` with one state. */
+    public void add(^KernelBuffer<E> target, ^KernelBuffer<E> state0, ^KernelBuffer<E> input, int64 n, float32 own0, float32 own1) { this.put(1, target, state0, target, target, input, n, own0, own1); }
+
+    /** `target` with two states. */
+    public void add(^KernelBuffer<E> target, ^KernelBuffer<E> state0, ^KernelBuffer<E> state1, ^KernelBuffer<E> input, int64 n, float32 own0, float32 own1) { this.put(2, target, state0, state1, target, input, n, own0, own1); }
+
+    /** `target` with three states. */
+    public void add(^KernelBuffer<E> target, ^KernelBuffer<E> state0, ^KernelBuffer<E> state1, ^KernelBuffer<E> state2, ^KernelBuffer<E> input, int64 n, float32 own0, float32 own1) { this.put(3, target, state0, state1, state2, input, n, own0, own1); }
+}

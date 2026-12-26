@@ -1,0 +1,110 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Vector;
+
+/** Forms of {@link Update}: item i of up to four tensors laid end to end, a lane an element on a GPU and a span of them a work item on a cpu. Both give the same bits. */
+public final class UpdateSlots<F, E> {
+    public UpdateSlots() { return; }
+
+    /** Element `i` of one tensor, its input read times `sc`. */
+    @Device
+    static void one(KernelBuffer<E> t, KernelBuffer<E> a, KernelBuffer<E> b, KernelBuffer<E> d, KernelBuffer<E> g, uint32 i, float32 sc, float32 x, float32 y, F p) {
+        float32 k0 = 0.0f;
+        float32 k1 = 0.0f;
+        float32 k2 = 0.0f;
+        float32 k3 = 0.0f;
+        if (F.reads() > 0) {
+            k0 = (float32) t[i];
+            if (F.states() > 0) { k1 = (float32) a[i]; }
+            if (F.states() > 1) { k2 = (float32) b[i]; }
+            if (F.states() > 2) { k3 = (float32) d[i]; }
+        }
+        Vector<float32,4> made = p.apply(Cells.of(k0, k1, k2, k3), (float32) g[i] * sc, Cells.of(x, y), (int64) i);
+        if (F.states() > 0) { a[i] = (E) made.y; }
+        if (F.states() > 1) { b[i] = (E) made.z; }
+        if (F.states() > 2) { d[i] = (E) made.w; }
+        t[i] = (E) made.x;
+    }
+
+    /** Elements `from` to `end` of the tensors laid end to end that fall in one tensor, which starts at `base` and holds `n`. */
+    @Device
+    static void part(KernelBuffer<E> t, KernelBuffer<E> a, KernelBuffer<E> b, KernelBuffer<E> d, KernelBuffer<E> g, uint32 from, uint32 end, uint32 base, uint32 n, float32 sc, float32 x, float32 y, F p) {
+        uint32 i = 0;
+        if (from > base) { i = from - base; }
+        uint32 last = 0;
+        if (end > base) { last = end - base; }
+        if (last > n) { last = n; }
+        while (i < last) {
+            UpdateSlots.one(t, a, b, d, g, i, sc, x, y, p);
+            i = i + 1;
+        }
+    }
+
+    @Kernel(targets = {"gpu"})
+    public static void items(KernelBuffer<E> t0, KernelBuffer<E> a0, KernelBuffer<E> b0, KernelBuffer<E> d0, KernelBuffer<E> g0,
+                             KernelBuffer<E> t1, KernelBuffer<E> a1, KernelBuffer<E> b1, KernelBuffer<E> d1, KernelBuffer<E> g1,
+                             KernelBuffer<E> t2, KernelBuffer<E> a2, KernelBuffer<E> b2, KernelBuffer<E> d2, KernelBuffer<E> g2,
+                             KernelBuffer<E> t3, KernelBuffer<E> a3, KernelBuffer<E> b3, KernelBuffer<E> d3, KernelBuffer<E> g3,
+                             uint32 n0, uint32 n1, uint32 n2, uint32 n3, KernelBuffer<float32> scale, uint32 scaled, float32 x0, float32 y0, float32 x1, float32 y1, float32 x2, float32 y2, float32 x3, float32 y3, F p) {
+        uint32 i = KernelThread.globalIdX();
+        float32 sc = 1.0f;
+        if (scaled != 0) { sc = scale[0]; }
+        if (scaled != 0 && sc == 0.0f) { return; }
+        uint32 e1 = n0 + n1;
+        uint32 e2 = e1 + n2;
+        uint32 e3 = e2 + n3;
+        if (i < n0) { UpdateSlots.one(t0, a0, b0, d0, g0, i, sc, x0, y0, p); }
+        if (i >= n0 && i < e1) { UpdateSlots.one(t1, a1, b1, d1, g1, i - n0, sc, x1, y1, p); }
+        if (i >= e1 && i < e2) { UpdateSlots.one(t2, a2, b2, d2, g2, i - e1, sc, x2, y2, p); }
+        if (i >= e2 && i < e3) { UpdateSlots.one(t3, a3, b3, d3, g3, i - e2, sc, x3, y3, p); }
+    }
+
+    @Kernel(targets = {"cpu"})
+    public static void spans(KernelBuffer<E> t0, KernelBuffer<E> a0, KernelBuffer<E> b0, KernelBuffer<E> d0, KernelBuffer<E> g0,
+                             KernelBuffer<E> t1, KernelBuffer<E> a1, KernelBuffer<E> b1, KernelBuffer<E> d1, KernelBuffer<E> g1,
+                             KernelBuffer<E> t2, KernelBuffer<E> a2, KernelBuffer<E> b2, KernelBuffer<E> d2, KernelBuffer<E> g2,
+                             KernelBuffer<E> t3, KernelBuffer<E> a3, KernelBuffer<E> b3, KernelBuffer<E> d3, KernelBuffer<E> g3,
+                             uint32 n0, uint32 n1, uint32 n2, uint32 n3, KernelBuffer<float32> scale, uint32 scaled, float32 x0, float32 y0, float32 x1, float32 y1, float32 x2, float32 y2, float32 x3, float32 y3, uint32 span, F p) {
+        uint32 from = KernelThread.globalIdX() * span;
+        uint32 end = from + span;
+        float32 sc = 1.0f;
+        if (scaled != 0) { sc = scale[0]; }
+        if (scaled != 0 && sc == 0.0f) { return; }
+        UpdateSlots.part(t0, a0, b0, d0, g0, from, end, 0, n0, sc, x0, y0, p);
+        UpdateSlots.part(t1, a1, b1, d1, g1, from, end, n0, n1, sc, x1, y1, p);
+        UpdateSlots.part(t2, a2, b2, d2, g2, from, end, n0 + n1, n2, sc, x2, y2, p);
+        UpdateSlots.part(t3, a3, b3, d3, g3, from, end, n0 + n1 + n2, n3, sc, x3, y3, p);
+    }
+
+    public #String gpuKernel() { return "" + items.registeredName(); }
+
+    public #String cpuKernel() { return "" + spans.registeredName(); }
+
+    /** `b`'s tensors, each input read times `scale[0]` when `scaled`; queued on `s`. */
+    public void runOn(^KernelStream s, boolean cpu, ^UpdateBatch<E> b, ^KernelBuffer<float32> scale, uint32 scaled, ^F p) {
+        int32 k1 = 0;
+        int32 k2 = 0;
+        int32 k3 = 0;
+        uint32 n1 = 0;
+        uint32 n2 = 0;
+        uint32 n3 = 0;
+        if (b.count > 1) { k1 = 1; n1 = b.n[1]; }
+        if (b.count > 2) { k2 = 2; n2 = b.n[2]; }
+        if (b.count > 3) { k3 = 3; n3 = b.n[3]; }
+        uint32 total = b.n[0] + n1 + n2 + n3;
+        if (cpu) {
+            uint32 span = Pieces.of((int64) total);
+            spans.launch(s, grid: [(total + span - 1) / span], block: [1])(b.target[0], b.s0[0], b.s1[0], b.s2[0], b.input[0], b.target[k1], b.s0[k1], b.s1[k1], b.s2[k1], b.input[k1],
+                b.target[k2], b.s0[k2], b.s1[k2], b.s2[k2], b.input[k2], b.target[k3], b.s0[k3], b.s1[k3], b.s2[k3], b.input[k3],
+                b.n[0], n1, n2, n3, scale, scaled, b.own0[0], b.own1[0], b.own0[k1], b.own1[k1], b.own0[k2], b.own1[k2], b.own0[k3], b.own1[k3], span, p);
+            return;
+        }
+        items.launch(s, grid: [(total + 255) / 256], block: [256])(b.target[0], b.s0[0], b.s1[0], b.s2[0], b.input[0], b.target[k1], b.s0[k1], b.s1[k1], b.s2[k1], b.input[k1],
+            b.target[k2], b.s0[k2], b.s1[k2], b.s2[k2], b.input[k2], b.target[k3], b.s0[k3], b.s1[k3], b.s2[k3], b.input[k3],
+            b.n[0], n1, n2, n3, scale, scaled, b.own0[0], b.own1[0], b.own0[k1], b.own1[k1], b.own0[k2], b.own1[k2], b.own0[k3], b.own1[k3], p);
+    }
+}

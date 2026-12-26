@@ -1,0 +1,27 @@
+package dev.cajeta.ml.kernels.pattern.piece;
+
+import cajeta.xpu.Vector;
+import dev.cajeta.ml.kernels.pattern.Cells;
+
+/** Update piece: gradient descent with momentum: v = momentum v + input, then target - lr v. */
+public final class MomentumStep {
+    float32 lr;
+    float32 momentum;
+
+    public MomentumStep(float32 lr, float32 momentum) { this.lr = lr; this.momentum = momentum; }
+
+    /** The rate and momentum of the steps that follow. */
+    public void set(float32 lr, float32 momentum) { this.lr = lr; this.momentum = momentum; }
+
+    @Device
+    public static int32 states() { return 1; }
+
+    @Device
+    public static int32 reads() { return 1; }
+
+    @Device
+    public Vector<float32,4> apply(Vector<float32,4> kept, float32 input, Vector<float32,4> own, int64 i) {
+        float32 v = this.momentum * kept.y + input;
+        return Cells.of(kept.x - this.lr * v, v);
+    }
+}

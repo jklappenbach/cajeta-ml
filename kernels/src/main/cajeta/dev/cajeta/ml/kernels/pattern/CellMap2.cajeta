@@ -1,0 +1,21 @@
+package dev.cajeta.ml.kernels.pattern;
+
+import cajeta.xpu.XpuLaunchException;
+
+/**
+ * A {@link CellMap} that writes two values an element in one launch (kernel-patterns spec 6.10b), and with `saves()` 1 a
+ * value a row. `map` gives what a `CellMap`'s does, and `also(cell, bound, entered, i)`, the second output;
+ * `saves()`; and `saved(entered)`, the row's value. A run gives the second output, then the saved values, after
+ * everything it reads.
+ */
+public final class CellMap2<enter, map, layout = Rows, order = Stable, element = float32> {
+    public CellMap2() { return; }
+
+    /** The plan for the active device. */
+    public #CellEntryPlan<element> prepare() {
+        if (layout.kind() != ViewArgs.ROWS && layout.kind() != ViewArgs.CHANNELS) { throw heap XpuLaunchException("CellMap2 reads through Rows or Channels; another layout was given"); }
+        CellLimits.map("CellMap2", map.operands(), map.columns(), map.rowValues(), enter.rowValues(), enter.width(0), enter.width(1));
+        int32 any = order.allowsDeviceShape();
+        return heap CellEntryPlan<element>("CellMap2", #layout.maps2<enter, map, element>(), map.operands(), map.columns(), enter.rowValues(), enter.runValue(), 1 + map.saves());
+    }
+}

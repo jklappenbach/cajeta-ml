@@ -1,0 +1,184 @@
+package dev.cajeta.ml.kernels.selftest;
+
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.pattern.Axis;
+import dev.cajeta.ml.kernels.pattern.CellPlan;
+import dev.cajeta.ml.kernels.pattern.CellScan;
+import dev.cajeta.ml.kernels.pattern.Strided;
+import dev.cajeta.ml.kernels.pattern.piece.OnFirstPeak;
+import dev.cajeta.ml.kernels.pattern.piece.PeakEnter;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+
+/** kernel-patterns spec 6.15: a finish that carries values along its row. */
+public class PatternCellScanTest {
+    public PatternCellScanTest() { return; }
+
+    /** A full cell with four carried values against the host: `outer * inner` runs of `len`, `inner` apart. */
+    static void full(CellPlan<float32> p, int64 outer, int64 len, int64 inner) {
+        int64 n = outer * len * inner;
+        int64 runs = outer * inner;
+        float32[] hx = heap float32[n];
+        float32[] hy = heap float32[n];
+        float32[] hz = heap float32[n];
+        float32[] h0 = heap float32[len];
+        float32[] h1 = heap float32[len];
+        float32[] ha = heap float32[runs * 4L];
+        float32[] hb = heap float32[runs * 2L];
+        float32[] hr = heap float32[1];
+        KernelBuffer<float32> x #= PatternCellMapTest.whole(n, 3L, hx);
+        KernelBuffer<float32> y #= PatternCellMapTest.whole(n, 5L, hy);
+        KernelBuffer<float32> z #= PatternCellMapTest.whole(n, 7L, hz);
+        KernelBuffer<float32> c0 #= PatternCellMapTest.whole(len, 11L, h0);
+        KernelBuffer<float32> c1 #= PatternCellMapTest.whole(len, 13L, h1);
+        KernelBuffer<float32> a #= PatternCellMapTest.whole(runs * 4L, 17L, ha);
+        KernelBuffer<float32> b #= PatternCellMapTest.whole(runs * 2L, 19L, hb);
+        KernelBuffer<float32> run #= PatternCellMapTest.whole(1L, 23L, hr);
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) n);
+        KernelStream s #= KernelStream.current();
+        p.run(s, got, runs, len, 6.0f, x, y, z, c0, c1, a, b, run);
+        s.sync();
+        float32[] hg = heap float32[n];
+        got.download(hg);
+        String shape #= "" + outer + "x" + len + "x" + inner;
+        int64 bad = 0L;
+        int64 r = 0L;
+        while (r < runs) {
+            float32 e0 = ha[r * 4L] + 2.0f * ha[r * 4L + 1L];
+            float32 e1 = ha[r * 4L + 2L] - ha[r * 4L + 3L];
+            float32 e2 = hb[r * 2L] + 3.0f * hb[r * 2L + 1L];
+            float32 e3 = hr[0] + 6.0f + (float32) runs + (float32) len;
+            float32 sum = 1.0f;
+            float32 last = 2.0f;
+            float32 top = -100000.0f;
+            float32 count = 0.0f;
+            int64 at = (r / inner) * inner * len + r % inner;
+            int64 j = 0L;
+            while (j < len) {
+                float32 want = sum + 2.0f * last + top - count + hx[at] - h0[j] + 3.0f * h1[j] + e0 - e1 + e2 + e3;
+                bad = PatternCellAxisTest.differ("carried " + shape + " run " + r + " element " + j, hg[at], want, bad);
+                sum = sum + hx[at];
+                last = hy[at];
+                if (hz[at] > top) { top = hz[at]; }
+                count = count + 1.0f;
+                at = at + inner;
+                j = j + 1L;
+            }
+            r = r + 1L;
+        }
+        Assert.equals(0L, bad);
+    }
+
+    /** Over `Rows`: each row carries from its first element to its last. */
+    @Test
+    public void aFinishCarriesValuesAlongARow() {
+        int64[] m #= ValueCheck.mark();
+        CellScan<WideEnter, RunningFinish> op = heap CellScan<WideEnter, RunningFinish>();
+        CellPlan<float32> p #= op.prepare();
+        PatternCellScanTest.full(p, 1L, 1L, 1L);
+        PatternCellScanTest.full(p, 11L, 9L, 1L);
+        PatternCellScanTest.full(p, 300L, 100L, 1L);
+        PatternCellScanTest.full(p, 3L, 5000L, 1L);
+        ValueCheck.credit(m);
+    }
+
+    /** Over `Axis`: runs that lie 16 side by side, fewer, and a last few. */
+    @Test
+    public void aFinishCarriesValuesAlongAnAxis() {
+        int64[] m #= ValueCheck.mark();
+        CellScan<WideEnter, RunningFinish, Axis> op = heap CellScan<WideEnter, RunningFinish, Axis>();
+        CellPlan<float32> p #= op.prepare();
+        int64[] of = [1L, 64L, 100L, 3L, 7L, 5L, 2L, 257L, 48L, 5L, 40L, 23L];
+        int32 t = 0;
+        while (t < 12) {
+            p.bind(Axis.of((uint32) of[t + 2], (uint32) of[t + 1]));
+            PatternCellScanTest.full(p, of[t], of[t + 1], of[t + 2]);
+            t = t + 3;
+        }
+        ValueCheck.credit(m);
+    }
+
+    /** `rows` rows of `len` whose carried values seldom change, against the host: the first peak's cotangent when `peak`, else the largest so far and its place. */
+    static void seldom(CellPlan<float32> p, boolean peak, int64 rows, int64 len) {
+        int64 n = rows * len;
+        float32[] hx = heap float32[n];
+        float32[] hm = heap float32[rows];
+        float32[] hg = heap float32[rows];
+        KernelBuffer<float32> x #= PatternCellMapTest.whole(n, 3L, hx);
+        KernelBuffer<float32> mx #= PatternCellMapTest.whole(rows, 5L, hm);
+        KernelBuffer<float32> g #= PatternCellMapTest.whole(rows, 7L, hg);
+        int64 r = 0L;
+        while (r < rows) {
+            float32 top = hx[r * len];
+            int64 k = 1L;
+            while (k < len) { if (hx[r * len + k] > top) { top = hx[r * len + k]; } k = k + 1L; }
+            hm[r] = top;
+            if (r % 9L == 4L) { hm[r] = top + 1.0f; }
+            r = r + 1L;
+        }
+        mx.upload(hm);
+        KernelBuffer<float32> got = heap KernelBuffer<float32>((uint64) n);
+        KernelStream s #= KernelStream.current();
+        p.run(s, got, rows, len, 0.0f, x, mx, g);
+        s.sync();
+        float32[] out = heap float32[n];
+        got.download(out);
+        String shape #= "" + rows + "x" + len;
+        int64 bad = 0L;
+        r = 0L;
+        while (r < rows) {
+            float32 best = -100000.0f;
+            float32 at = -1.0f;
+            boolean found = false;
+            int64 j = 0L;
+            while (j < len) {
+                float32 v = hx[r * len + j];
+                float32 want = best - v + 3.0f * at + hm[r] - hg[r];
+                if (peak) {
+                    want = 0.0f;
+                    if (!found && v == hm[r]) { want = hg[r]; found = true; }
+                }
+                bad = PatternCellAxisTest.differ("seldom " + shape + " row " + r + " element " + j, out[r * len + j], want, bad);
+                if (v > best) { best = v; at = (float32) j; }
+                j = j + 1L;
+            }
+            r = r + 1L;
+        }
+        Assert.equals(0L, bad);
+    }
+
+    /** Values that mostly stay as they are give the same output as one element at a time, over short rows and long ones. */
+    @Test
+    public void valuesThatSeldomChangeGiveTheSameBits() {
+        int64[] m #= ValueCheck.mark();
+        CellPlan<float32> peak #= heap CellScan<PeakEnter, OnFirstPeak>().prepare();
+        CellPlan<float32> rising #= heap CellScan<PeakEnter, RisingFinish>().prepare();
+        int64[] of = [64L, 10L, 37L, 31L, 50L, 32L, 64L, 100L, 21L, 1000L, 3L, 8193L];
+        int32 t = 0;
+        while (t < 12) {
+            PatternCellScanTest.seldom(peak, true, of[t], of[t + 1]);
+            PatternCellScanTest.seldom(rising, false, of[t], of[t + 1]);
+            t = t + 2;
+        }
+        ValueCheck.credit(m);
+    }
+
+    /** A run before a binding, and another view's arguments, are refused by name. */
+    @Test
+    public void aCarryingFinishChecksItsBinding() {
+        CellScan<WideEnter, RunningFinish, Axis> op = heap CellScan<WideEnter, RunningFinish, Axis>();
+        CellPlan<float32> p #= op.prepare();
+        KernelBuffer<float32> x #= PatternCellChainTest.filled(64L, 3L, 0.0f);
+        boolean early = false;
+        try { p.run(KernelStream.current(), x, 4L, 4L, 0.0f, x, x, x, x, x, x, x, x); }
+        catch (XpuLaunchException e) { String msg = e.getMessage(); early = msg.contains("CellScan") && msg.contains("bind"); }
+        Assert.isTrue(early);
+        boolean named = false;
+        try { p.bind(Strided.of(1, 2)); }
+        catch (XpuLaunchException e) { String msg = e.getMessage(); named = msg.contains("Strided") && msg.contains("Axis"); }
+        Assert.isTrue(named);
+    }
+}
