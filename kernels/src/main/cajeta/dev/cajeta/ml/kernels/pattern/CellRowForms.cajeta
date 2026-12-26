@@ -5,23 +5,14 @@ import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 
-/** A chain over cells through {@link Rows}: the cpu form, or a GPU's two with rows shorter than six wave widths taking the wave form. */
+/** A chain over cells through {@link Rows}: {@link CellGroupForms}' forms, and on a GPU the wave form for rows shorter than six wave widths. */
 public final class CellRowForms<S, F, R, E> implements CellForms<E> {
-    CellChainRows<S, F, R, E> serial;
-    CellChainGroup<S, F, R, E> group;
+    CellGroupForms<S, F, R, E> groups;
     CellChainWave<S, F, R, E> wave;
-    boolean byRows;
     int64 waveCols;
 
     public CellRowForms() {
-        this.group #= heap CellChainGroup<S, F, R, E>();
-        this.serial #= heap CellChainRows<S, F, R, E>();
-        String rk #= this.serial.kernel();
-        this.byRows = Raw.serves(rk);
-        if (!this.byRows) {
-            String gk #= this.group.kernel();
-            RawPlan check #= Raw.prepare(gk);
-        }
+        this.groups #= heap CellGroupForms<S, F, R, E>();
         this.wave #= heap CellChainWave<S, F, R, E>();
         String wk #= this.wave.kernel();
         this.waveCols = 0L;
@@ -29,18 +20,16 @@ public final class CellRowForms<S, F, R, E> implements CellForms<E> {
     }
 
     /** `Rows` binds nothing. */
-    public void bind(ViewArgs args) { args.expect(ViewArgs.ROWS); }
+    public void bind(ViewArgs args) { this.groups.bind(args); }
 
     public #String kernelFor(int64 cols) {
-        if (this.byRows) { return this.serial.kernel(); }
         if (cols <= this.waveCols) { return this.wave.kernel(); }
-        return this.group.kernel();
+        return this.groups.kernelFor(cols);
     }
 
     public void runOn(^KernelStream s, ^KernelBuffer<E> out, ^KernelBuffer<E> x0, ^KernelBuffer<E> x1, ^KernelBuffer<E> x2,
                       ^KernelBuffer<E> c0, ^KernelBuffer<E> c1, ^KernelBuffer<E> v0, ^KernelBuffer<E> v1, ^KernelBuffer<E> o0, ^KernelBuffer<E> o1, int64 rows, int64 cols, float32 c) {
-        if (this.byRows) { this.serial.runOn(s, out, x0, x1, x2, c0, c1, v0, v1, o0, o1, (uint32) rows, (uint32) cols, c); return; }
         if (cols <= this.waveCols) { this.wave.runOn(s, out, x0, x1, x2, c0, c1, v0, v1, o0, o1, (uint32) rows, (uint32) cols, c); return; }
-        this.group.runOn(s, out, x0, x1, x2, c0, c1, v0, v1, o0, o1, (uint32) rows, (uint32) cols, c);
+        this.groups.runOn(s, out, x0, x1, x2, c0, c1, v0, v1, o0, o1, rows, cols, c);
     }
 }

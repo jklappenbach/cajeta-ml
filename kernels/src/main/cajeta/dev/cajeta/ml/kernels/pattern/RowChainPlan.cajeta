@@ -3,57 +3,30 @@ package dev.cajeta.ml.kernels.pattern;
 import cajeta.lang.String;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
+import cajeta.xpu.XpuLaunchException;
+import dev.cajeta.ml.kernels.pattern.piece.NoRowOutputs;
+import dev.cajeta.ml.kernels.pattern.piece.OneValue;
+import dev.cajeta.ml.kernels.pattern.piece.OneValueOut;
 
-/** A prepared {@link RowChain}: the form chosen for this device. */
+/** A prepared {@link RowChain}: a chain over cells of one operand and one column value (kernel-patterns spec 6.14). */
 public final class RowChainPlan<S, F, V, O, E> implements RowPlan<E> {
-    RowChainRows<S, F, V, E> rows;
-    RowChainGroup<S, F, V, E> group;
-    boolean byRows;
-    KernelBuffer<int32> aux;
-    KernelBuffer<int32> none;
-    uint32 p0;
-    uint32 p1;
+    CellChainPlan<OneValue<S>, OneValueOut<F>, NoRowOutputs, RowGroups, O, E> cells;
 
     public RowChainPlan() {
-        this.rows #= heap RowChainRows<S, F, V, E>();
-        this.group #= heap RowChainGroup<S, F, V, E>();
-        this.none #= heap KernelBuffer<int32>((uint64) 1L);
-        this.aux = null;
-        this.p0 = 0;
-        this.p1 = 0;
-        String rk #= this.rows.kernel();
-        this.byRows = Raw.serves(rk);
-        if (!this.byRows) {
-            String gk #= this.group.kernel();
-            RawPlan check #= Raw.prepare(gk);
-        }
+        if (V.kind() != ViewArgs.ROWS) { throw heap XpuLaunchException("RowChain reads through Rows; another layout was given"); }
+        this.cells #= heap CellChainPlan<OneValue<S>, OneValueOut<F>, NoRowOutputs, RowGroups, O, E>();
     }
 
-    /** The view's arguments for the runs that follow; the plan borrows their table. */
-    public void bind(ViewArgs args) {
-        args.expect(V.kind());
-        this.aux #= args.table();
-        this.p0 = args.first();
-        this.p1 = args.second();
-    }
+    /** The view's arguments for the runs that follow. */
+    public void bind(ViewArgs args) { this.cells.bind(args); }
 
-    /** The bound view buffer, or the plan's own placeholder when none is bound. */
-    KernelBuffer<int32> bound() {
-        if (this.aux == null) { return this.none; }
-        return this.aux;
-    }
-
-    public #String kernel() {
-        if (this.byRows) { return this.rows.kernel(); }
-        return this.group.kernel();
-    }
+    public #String kernel() { return this.cells.kernel(); }
 
     public boolean virtualWave() { return false; }
 
     public int64 selections() { return 1L; }
 
     public void run(KernelStream s, KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, int64 rows, int64 cols, float32 c) {
-        if (this.byRows) { this.rows.runOn(s, out, x, this.bound(), this.p0, this.p1, w, (uint32) rows, (uint32) cols, c); }
-        else { this.group.runOn(s, out, x, this.bound(), this.p0, this.p1, w, (uint32) rows, (uint32) cols, c); }
+        this.cells.run(s, out, rows, cols, c, x, w);
     }
 }

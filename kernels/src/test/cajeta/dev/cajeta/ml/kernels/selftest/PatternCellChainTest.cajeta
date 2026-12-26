@@ -400,6 +400,31 @@ public class PatternCellChainTest {
         ValueCheck.credit(m);
     }
 
+    /** Layer norm written over its own input against the same run into another buffer. */
+    static void layerInPlace(int64 rows, int64 cols) {
+        KernelBuffer<float32> x #= PatternCellChainTest.filled(rows * cols, 3L, 0.0f);
+        KernelBuffer<float32> w #= PatternCellChainTest.filled(cols, 5L, 0.0f);
+        KernelBuffer<float32> b #= PatternCellChainTest.filled(cols, 7L, 0.0f);
+        KernelBuffer<float32> want = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> mean = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> inv = heap KernelBuffer<float32>((uint64) rows);
+        KernelStream s #= KernelStream.current();
+        Patterns.layerNormSaved(s, want, mean, inv, x, w, b, rows, cols, 0.00001f);
+        Patterns.layerNormSaved(s, x, mean, inv, x, w, b, rows, cols, 0.00001f);
+        s.sync();
+        PatternCellChainTest.same("layer norm in place " + rows + "x" + cols, x, want, rows * cols);
+    }
+
+    /** A finish that reads the operand and does not `rest` may write over it: the second stage's lifts are not left in the output. */
+    @Test
+    public void aFinishThatReadsTheOperandMayWriteOverIt() {
+        int64[] m #= ValueCheck.mark();
+        PatternCellChainTest.layerInPlace(9L, 10L);
+        PatternCellChainTest.layerInPlace(17L, 512L);
+        PatternCellChainTest.layerInPlace(7L, 2049L);
+        ValueCheck.credit(m);
+    }
+
     /** The cross-entropy rows against `Act.crossEntropyRows`: two values a row, one read at the row's target, a target outside the row giving NaN. */
     static void crossEntropy(int64 rows, int64 cols) {
         KernelBuffer<float32> x #= PatternCellChainTest.filled(rows * cols, 3L, 0.0f);
