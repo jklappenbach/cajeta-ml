@@ -1,13 +1,16 @@
 package dev.cajeta.ml.kernels.attn;
 
 import cajeta.lang.Math;
+import cajeta.lang.String;
 import cajeta.xpu.Barrier;
 import cajeta.xpu.GroupOp;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.KernelThread;
+import cajeta.xpu.Shared;
 import cajeta.xpu.Vector;
 import cajeta.xpu.Workgroup;
+import cajeta.xpu.XpuLaunchException;
 
 /** Query and key preparation (kernel-patterns 9d): `prepRows` serves any shape; the others are llm's prep
  *  kernels as drivers, the cache row taken through the page table. */
@@ -184,7 +187,7 @@ public final class AttnPrep {
 
     /** One head at `b` rotated on 16-lane vectors by the cosines at `cs[0, half)` and sines at `cs[half, 2 half)`. */
     @Device
-    static void rotateHead(KernelBuffer<float32> x, KernelBuffer<float32> cs, int64 b, int64 half) {
+    static void rotateHead(KernelBuffer<float32> x, Shared<float32> cs, int64 b, int64 half) {
         int64 c = 0;
         while (c < half) {
             Vector<float32,16> co = cs.vload<16>(c);
@@ -197,15 +200,16 @@ public final class AttnPrep {
         }
     }
 
-    /** llm's `qkPrepCpuKernel`, one work item, `hd` a multiple of 32 up to 256: each angle's cos and sin once into `cs`, every head rotated on 16-lane vectors. */
+    /** llm's `qkPrepCpuKernel`, one work item: each angle's cos and sin once into the kernel's own 256 floats, every head rotated on 16-lane vectors. A head size that is no multiple of 32 up to 256 writes nothing. */
     @Kernel(targets = {"cpu"})
     public static void prepDecodeCpu(KernelBuffer<float32> q,
             KernelBuffer<float32> k, KernelBuffer<float32> v,
             KernelBuffer<float16> kPool, KernelBuffer<float16> vPool, KernelBuffer<int32> pgTab,
             KernelBuffer<float32> qw, KernelBuffer<float32> kw,
-            KernelBuffer<float32> invFreq, KernelBuffer<float32> cs, uint32 nH, uint32 nKv, uint32 hd,
+            KernelBuffer<float32> invFreq, uint32 nH, uint32 nKv, uint32 hd,
             uint32 norm, float32 eps, int32 form, uint32 pgBase, uint32 p) {
-        if (KernelThread.globalIdX() == 0) {
+        Shared<float32> cs = shared float32[256];
+        if (KernelThread.globalIdX() == 0 && hd > 0 && hd <= 256 && hd % 32 == 0) {
             int64 nq = (int64) nH;
             int64 nk = (int64) nKv;
             int64 w = (int64) hd;
@@ -437,15 +441,30 @@ public final class AttnPrep {
         return;
     }
 
-    /** `prepDecodeCpu` for the row at position `p`, `hd` a multiple of 32 up to 256; `cs` holds `hd` floats. */
+    /** Refuses buffer `what` when it holds fewer than `needs` values, before a kernel can write past it. */
+    static void holds(String what, int64 has, int64 needs) {
+        if (has < needs) { throw heap XpuLaunchException("prepDecodeCpu: " + what + " holds " + has + " values and the heads need " + needs); }
+    }
+
+    /** `prepDecodeCpu` for the row at position `p`. Refused before the launch: a head size that is no multiple of 32 up to 256, and queries, keys, values, weights or frequencies too short for the heads. */
     public static void runDecodeCpuOn(KernelStream s, KernelBuffer<float32> q, KernelBuffer<float32> k, KernelBuffer<float32> v,
             KernelBuffer<float16> kPool, KernelBuffer<float16> vPool, KernelBuffer<int32> pgTab, KernelBuffer<float32> qw,
-            KernelBuffer<float32> kw, KernelBuffer<float32> invFreq, KernelBuffer<float32> cs, int32 nH, int32 nKv, int32 hd,
+            KernelBuffer<float32> kw, KernelBuffer<float32> invFreq, int32 nH, int32 nKv, int32 hd,
             boolean norm, float32 eps, int32 form, int32 pgBase, int32 p) {
+        if (hd < 32 || hd > 256 || hd % 32 != 0) { throw heap XpuLaunchException("prepDecodeCpu: a head size of " + hd + " is no multiple of 32 up to 256"); }
+        int64 w = (int64) hd;
+        AttnPrep.holds("the query buffer", (int64) q.length(), (int64) nH * w);
+        AttnPrep.holds("the key buffer", (int64) k.length(), (int64) nKv * w);
+        AttnPrep.holds("the value buffer", (int64) v.length(), (int64) nKv * w);
+        AttnPrep.holds("the frequency buffer", (int64) invFreq.length(), w / 2L);
         uint32 nn = 0;
-        if (norm) { nn = 1; }
+        if (norm) {
+            nn = 1;
+            AttnPrep.holds("the query norm weights", (int64) qw.length(), w);
+            AttnPrep.holds("the key norm weights", (int64) kw.length(), w);
+        }
         prepDecodeCpu.launch(s, grid: [1], block: [1])
-            (q, k, v, kPool, vPool, pgTab, qw, kw, invFreq, cs, (uint32) nH, (uint32) nKv, (uint32) hd, nn, eps, form,
+            (q, k, v, kPool, vPool, pgTab, qw, kw, invFreq, (uint32) nH, (uint32) nKv, (uint32) hd, nn, eps, form,
              (uint32) pgBase, (uint32) p);
         return;
     }

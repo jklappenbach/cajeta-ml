@@ -7,6 +7,7 @@ import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.XpuLaunchException;
 import dev.cajeta.unit.Assert;
+import dev.cajeta.ml.kernels.attn.AttnPrep;
 import dev.cajeta.ml.kernels.pattern.At;
 import dev.cajeta.ml.kernels.pattern.AttendRange;
 import dev.cajeta.ml.kernels.pattern.AttentionPlan;
@@ -246,6 +247,42 @@ public class PatternPrepTest {
         PatternPrepTest.prepCase(256L, 2, several, shared, false, 0);
         PatternPrepTest.prepCase(96L, 3, prefill, own, false, 0);
         ValueCheck.credit(m);
+    }
+
+    /** True when the cpu decode kernel refuses `nH` query heads of `hd` in buffers for `room` values, naming `why`, and leaves the queries as they were. */
+    static boolean refuses(int32 nH, int32 hd, int64 room, String why) {
+        float32[] h = heap float32[room];
+        int64 i = 0L;
+        while (i < room) { h[(int32) i] = 1.0f + (float32) i; i = i + 1L; }
+        KernelBuffer<float32> q = heap KernelBuffer<float32>((uint64) room);
+        KernelBuffer<float32> k = heap KernelBuffer<float32>((uint64) 4096L);
+        KernelBuffer<float16> pool = heap KernelBuffer<float16>((uint64) 65536L);
+        KernelBuffer<int32> pages = heap KernelBuffer<int32>((uint64) 4L);
+        int32[] zeros = heap int32[4];
+        pages.upload(zeros);
+        q.upload(h);
+        KernelStream s #= KernelStream.current();
+        boolean named = false;
+        try { AttnPrep.runDecodeCpuOn(s, q, k, k, pool, pool, pages, k, k, k, nH, 1, hd, false, 0.0f, 0, 0, 3); }
+        catch (XpuLaunchException e) { String msg = e.getMessage(); named = msg.contains(why); }
+        s.sync();
+        float32[] after = heap float32[room];
+        q.download(after);
+        i = 0L;
+        while (i < room) { if (after[(int32) i] != 1.0f + (float32) i) { return false; } i = i + 1L; }
+        return named;
+    }
+
+    /** The cpu decode kernel keeps its angles in memory of its own, and a head size or a buffer that would run past an end is an error before anything is written. */
+    @Test
+    public void theCpuDecodeRefusesWhatItCannotHold() {
+        if (!Device.kernelUsable("prepDecodeCpu")) { return; }
+        Assert.isTrue(PatternPrepTest.refuses(1, 257, 1024L, "head size of 257"));
+        Assert.isTrue(PatternPrepTest.refuses(1, 288, 1024L, "head size of 288"));
+        Assert.isTrue(PatternPrepTest.refuses(1, 48, 1024L, "head size of 48"));
+        Assert.isTrue(PatternPrepTest.refuses(1, 0, 1024L, "head size of 0"));
+        Assert.isTrue(PatternPrepTest.refuses(2, 256, 511L, "query buffer holds 511"));
+        Assert.isTrue(!PatternPrepTest.refuses(2, 256, 512L, "query"));
     }
 
     /** kernel-patterns plan 9d.1.2: with norm weights, queries and keys are RMS-normalized per head before rotation, as `x·w` or `x·(1 + w)`; head size 288 takes the general form everywhere. */
