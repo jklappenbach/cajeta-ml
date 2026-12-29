@@ -51,7 +51,8 @@ public final class Optim {
      * the step reads nothing back. A norm of zero gives 1, as the host clip does.
      */
     @Kernel
-    public static void clipScale(KernelBuffer<float32> scale, KernelBuffer<float32> parts, uint32 count, float32 maxNorm) {
+    public static void clipScale(@Extent(1) KernelBuffer<float32> scale, @Extent(count) KernelBuffer<float32> parts,
+                                 uint32 count, float32 maxNorm) {
         if (KernelThread.globalIdX() == 0) {
             float32 sq = 0.0f;
             uint32 i = 0;
@@ -68,7 +69,7 @@ public final class Optim {
 
     /** x[i] *= scale[0], the scale a device scalar. */
     @Kernel
-    public static void scaleBy<E>(KernelBuffer<E> x, KernelBuffer<float32> scale, uint32 n) {
+    public static void scaleBy<E>(@Extent(n) KernelBuffer<E> x, @Extent(1) KernelBuffer<float32> scale, uint32 n) {
         uint32 i = KernelThread.globalIdX();
         if (i < n) { x[i] = (E) ((float32) x[i] * scale[0]); }
     }
@@ -81,7 +82,8 @@ public final class Optim {
 
     /** scale[0] = 0 when accepted[0] is 0 (no update), else clip[0] where `hasClip`, else 1. */
     @Kernel
-    public static void liveScale(KernelBuffer<float32> scale, KernelBuffer<float32> clip, KernelBuffer<float32> accepted, uint32 hasClip) {
+    public static void liveScale(@Extent(1) KernelBuffer<float32> scale, KernelBuffer<float32> clip,
+                                 @Extent(1) KernelBuffer<float32> accepted, uint32 hasClip) {
         if (KernelThread.globalIdX() == 0) {
             float32 r = 1.0f;
             if (hasClip != 0) { r = clip[0]; }
@@ -142,10 +144,11 @@ public final class Optim {
      * records the launch (spela-kernels 3).
      */
     @Kernel
-    public static void adamSlots<E>(KernelBuffer<E> p0, KernelBuffer<E> m0, KernelBuffer<E> v0, KernelBuffer<E> g0,
-                                    KernelBuffer<E> p1, KernelBuffer<E> m1, KernelBuffer<E> v1, KernelBuffer<E> g1,
-                                    KernelBuffer<E> p2, KernelBuffer<E> m2, KernelBuffer<E> v2, KernelBuffer<E> g2,
-                                    KernelBuffer<E> p3, KernelBuffer<E> m3, KernelBuffer<E> v3, KernelBuffer<E> g3,
+    public static void adamSlots<E>(
+            @Extent(n0) KernelBuffer<E> p0, @Extent(n0) KernelBuffer<E> m0, @Extent(n0) KernelBuffer<E> v0, @Extent(n0) KernelBuffer<E> g0,
+            @Extent(n1) KernelBuffer<E> p1, @Extent(n1) KernelBuffer<E> m1, @Extent(n1) KernelBuffer<E> v1, @Extent(n1) KernelBuffer<E> g1,
+            @Extent(n2) KernelBuffer<E> p2, @Extent(n2) KernelBuffer<E> m2, @Extent(n2) KernelBuffer<E> v2, @Extent(n2) KernelBuffer<E> g2,
+            @Extent(n3) KernelBuffer<E> p3, @Extent(n3) KernelBuffer<E> m3, @Extent(n3) KernelBuffer<E> v3, @Extent(n3) KernelBuffer<E> g3,
                                     uint32 n0, uint32 n1, uint32 n2, uint32 n3, KernelBuffer<float32> scale, uint32 useScale,
                                     float32 lr, float32 wd, float32 a0, float32 b0, float32 a1, float32 b1,
                                     float32 a2, float32 b2, float32 a3, float32 b3) {
@@ -165,9 +168,11 @@ public final class Optim {
 
     /** SGD over up to four tensors in one launch, as adamSlots. */
     @Kernel
-    public static void sgdSlots<E>(KernelBuffer<E> p0, KernelBuffer<E> v0, KernelBuffer<E> g0, KernelBuffer<E> p1, KernelBuffer<E> v1,
-                                   KernelBuffer<E> g1, KernelBuffer<E> p2, KernelBuffer<E> v2, KernelBuffer<E> g2,
-                                   KernelBuffer<E> p3, KernelBuffer<E> v3, KernelBuffer<E> g3,
+    public static void sgdSlots<E>(
+            @Extent(n0) KernelBuffer<E> p0, KernelBuffer<E> v0, @Extent(n0) KernelBuffer<E> g0,
+            @Extent(n1) KernelBuffer<E> p1, KernelBuffer<E> v1, @Extent(n1) KernelBuffer<E> g1,
+            @Extent(n2) KernelBuffer<E> p2, KernelBuffer<E> v2, @Extent(n2) KernelBuffer<E> g2,
+            @Extent(n3) KernelBuffer<E> p3, KernelBuffer<E> v3, @Extent(n3) KernelBuffer<E> g3,
                                    uint32 n0, uint32 n1, uint32 n2, uint32 n3, KernelBuffer<float32> scale, uint32 useScale,
                                    float32 lr, float32 momentum, int32 useMomentum) {
         uint32 i = KernelThread.globalIdX();
