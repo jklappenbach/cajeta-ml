@@ -113,6 +113,8 @@ public final class KernelCensus {
         int32 uncovered = 0;
         int32 stale = 0;
         int32 noManifest = 0;
+        int32 unstated = 0;
+        int32 unstatedKernels = 0;
         int32 i = 0;
         while (i < n) {
             String name #= Device.registeredKernel(i);
@@ -124,6 +126,16 @@ public final class KernelCensus {
             if (m == null) {
                 noManifest = noManifest + 1;
                 manifestCol = "no-manifest";
+            } else {
+                // A buffer that states no @Extent and is bounds-checked at each access: listed, never a failure.
+                int32 u = 0;
+                while (u < m.unstatedCount()) {
+                    System.stdout.println("census-unstated\t" + backend + "\t" + name + "\t" + m.unstatedParam(u)
+                        + "\t" + m.unstatedChecks(u));
+                    unstated = unstated + 1;
+                    u = u + 1;
+                }
+                if (m.unstatedCount() > 0) { unstatedKernels = unstatedKernels + 1; }
             }
             String cls = "";
             if (launches > 0L) {
@@ -216,6 +228,8 @@ public final class KernelCensus {
             + ", external " + externalN + ", variants " + variants
             + ", unavailable " + unavailable + ", out of target " + offTarget + ", uncovered " + uncovered
             + ", stale " + stale + ", without manifest " + noManifest);
+        System.stdout.println("unstated extents (" + backend + "): " + unstated + " buffer(s) of " + unstatedKernels
+            + " kernel(s) state no extent and are bounds-checked at each access");
         if (ran == 0) {
             System.stdout.println("KERNEL CENSUS: nothing ran on " + backend
                 + " — an empty census is not a clean one");
