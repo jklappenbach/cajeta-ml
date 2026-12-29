@@ -23,12 +23,14 @@ public final class Conv {
      *  accumulators, so one LDS read of a weight feeds two multiply-adds and one input load feeds sixteen. */
     @Kernel
     @Occupancy(maxThreads = 256)
-    public static void conv2dTiled<E>(KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b,
+    public static void conv2dTiled<E>(@Extent(n * oc * oh * ow) KernelBuffer<E> out, @Extent(n * c * h * wd) KernelBuffer<E> x,
+                                      @Extent(oc * c * kh * kw) KernelBuffer<E> w, @Extent(oc) KernelBuffer<E> b,
                                       uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oc, uint32 kh, uint32 kw,
                                       uint32 oh, uint32 ow, int32 stride, int32 pad, uint32 chunk) {
         Shared<float32> sw = shared float32[4096];
         uint32 tid = KernelThread.x();
-        uint32 owHalf = (ow + 1) / 2;
+        uint32 owUp = ow + 1;
+        uint32 owHalf = owUp / 2;
         uint32 p = Workgroup.x() * 256 + tid;
         uint32 ocBase = Workgroup.y() * 16;
         uint32 positions = n * oh * owHalf;
@@ -113,47 +115,80 @@ public final class Conv {
         }
         if (active) {
             uint32 plane = oh * ow;
-            uint32 o0 = (bn * oc + ocBase) * plane + y * ow + xx0;
-            if (ocBase + 0 < oc) { out[o0 + 0 * plane] = (E) (a0 + (float32) b[ocBase + 0]); }
-            if (ocBase + 1 < oc) { out[o0 + 1 * plane] = (E) (a1 + (float32) b[ocBase + 1]); }
-            if (ocBase + 2 < oc) { out[o0 + 2 * plane] = (E) (a2 + (float32) b[ocBase + 2]); }
-            if (ocBase + 3 < oc) { out[o0 + 3 * plane] = (E) (a3 + (float32) b[ocBase + 3]); }
-            if (ocBase + 4 < oc) { out[o0 + 4 * plane] = (E) (a4 + (float32) b[ocBase + 4]); }
-            if (ocBase + 5 < oc) { out[o0 + 5 * plane] = (E) (a5 + (float32) b[ocBase + 5]); }
-            if (ocBase + 6 < oc) { out[o0 + 6 * plane] = (E) (a6 + (float32) b[ocBase + 6]); }
-            if (ocBase + 7 < oc) { out[o0 + 7 * plane] = (E) (a7 + (float32) b[ocBase + 7]); }
-            if (ocBase + 8 < oc) { out[o0 + 8 * plane] = (E) (a8 + (float32) b[ocBase + 8]); }
-            if (ocBase + 9 < oc) { out[o0 + 9 * plane] = (E) (a9 + (float32) b[ocBase + 9]); }
-            if (ocBase + 10 < oc) { out[o0 + 10 * plane] = (E) (a10 + (float32) b[ocBase + 10]); }
-            if (ocBase + 11 < oc) { out[o0 + 11 * plane] = (E) (a11 + (float32) b[ocBase + 11]); }
-            if (ocBase + 12 < oc) { out[o0 + 12 * plane] = (E) (a12 + (float32) b[ocBase + 12]); }
-            if (ocBase + 13 < oc) { out[o0 + 13 * plane] = (E) (a13 + (float32) b[ocBase + 13]); }
-            if (ocBase + 14 < oc) { out[o0 + 14 * plane] = (E) (a14 + (float32) b[ocBase + 14]); }
-            if (ocBase + 15 < oc) { out[o0 + 15 * plane] = (E) (a15 + (float32) b[ocBase + 15]); }
+            uint32 at0 = y * ow + xx0;
+            uint32 o = ocBase;
+            if (o < oc) { out[(bn * oc + o) * plane + at0] = (E) (a0 + (float32) b[o]); }
+            o = ocBase + 1;
+            if (o < oc) { out[(bn * oc + o) * plane + at0] = (E) (a1 + (float32) b[o]); }
+            o = ocBase + 2;
+            if (o < oc) { out[(bn * oc + o) * plane + at0] = (E) (a2 + (float32) b[o]); }
+            o = ocBase + 3;
+            if (o < oc) { out[(bn * oc + o) * plane + at0] = (E) (a3 + (float32) b[o]); }
+            o = ocBase + 4;
+            if (o < oc) { out[(bn * oc + o) * plane + at0] = (E) (a4 + (float32) b[o]); }
+            o = ocBase + 5;
+            if (o < oc) { out[(bn * oc + o) * plane + at0] = (E) (a5 + (float32) b[o]); }
+            o = ocBase + 6;
+            if (o < oc) { out[(bn * oc + o) * plane + at0] = (E) (a6 + (float32) b[o]); }
+            o = ocBase + 7;
+            if (o < oc) { out[(bn * oc + o) * plane + at0] = (E) (a7 + (float32) b[o]); }
+            o = ocBase + 8;
+            if (o < oc) { out[(bn * oc + o) * plane + at0] = (E) (a8 + (float32) b[o]); }
+            o = ocBase + 9;
+            if (o < oc) { out[(bn * oc + o) * plane + at0] = (E) (a9 + (float32) b[o]); }
+            o = ocBase + 10;
+            if (o < oc) { out[(bn * oc + o) * plane + at0] = (E) (a10 + (float32) b[o]); }
+            o = ocBase + 11;
+            if (o < oc) { out[(bn * oc + o) * plane + at0] = (E) (a11 + (float32) b[o]); }
+            o = ocBase + 12;
+            if (o < oc) { out[(bn * oc + o) * plane + at0] = (E) (a12 + (float32) b[o]); }
+            o = ocBase + 13;
+            if (o < oc) { out[(bn * oc + o) * plane + at0] = (E) (a13 + (float32) b[o]); }
+            o = ocBase + 14;
+            if (o < oc) { out[(bn * oc + o) * plane + at0] = (E) (a14 + (float32) b[o]); }
+            o = ocBase + 15;
+            if (o < oc) { out[(bn * oc + o) * plane + at0] = (E) (a15 + (float32) b[o]); }
             if (col1) {
-                uint32 o1 = o0 + owHalf;
-                if (ocBase + 0 < oc) { out[o1 + 0 * plane] = (E) (c0 + (float32) b[ocBase + 0]); }
-                if (ocBase + 1 < oc) { out[o1 + 1 * plane] = (E) (c1 + (float32) b[ocBase + 1]); }
-                if (ocBase + 2 < oc) { out[o1 + 2 * plane] = (E) (c2 + (float32) b[ocBase + 2]); }
-                if (ocBase + 3 < oc) { out[o1 + 3 * plane] = (E) (c3 + (float32) b[ocBase + 3]); }
-                if (ocBase + 4 < oc) { out[o1 + 4 * plane] = (E) (c4 + (float32) b[ocBase + 4]); }
-                if (ocBase + 5 < oc) { out[o1 + 5 * plane] = (E) (c5 + (float32) b[ocBase + 5]); }
-                if (ocBase + 6 < oc) { out[o1 + 6 * plane] = (E) (c6 + (float32) b[ocBase + 6]); }
-                if (ocBase + 7 < oc) { out[o1 + 7 * plane] = (E) (c7 + (float32) b[ocBase + 7]); }
-                if (ocBase + 8 < oc) { out[o1 + 8 * plane] = (E) (c8 + (float32) b[ocBase + 8]); }
-                if (ocBase + 9 < oc) { out[o1 + 9 * plane] = (E) (c9 + (float32) b[ocBase + 9]); }
-                if (ocBase + 10 < oc) { out[o1 + 10 * plane] = (E) (c10 + (float32) b[ocBase + 10]); }
-                if (ocBase + 11 < oc) { out[o1 + 11 * plane] = (E) (c11 + (float32) b[ocBase + 11]); }
-                if (ocBase + 12 < oc) { out[o1 + 12 * plane] = (E) (c12 + (float32) b[ocBase + 12]); }
-                if (ocBase + 13 < oc) { out[o1 + 13 * plane] = (E) (c13 + (float32) b[ocBase + 13]); }
-                if (ocBase + 14 < oc) { out[o1 + 14 * plane] = (E) (c14 + (float32) b[ocBase + 14]); }
-                if (ocBase + 15 < oc) { out[o1 + 15 * plane] = (E) (c15 + (float32) b[ocBase + 15]); }
+                uint32 at1 = y * ow + xx1;
+                o = ocBase + 0;
+                if (o < oc) { out[(bn * oc + o) * plane + at1] = (E) (c0 + (float32) b[o]); }
+                o = ocBase + 1;
+                if (o < oc) { out[(bn * oc + o) * plane + at1] = (E) (c1 + (float32) b[o]); }
+                o = ocBase + 2;
+                if (o < oc) { out[(bn * oc + o) * plane + at1] = (E) (c2 + (float32) b[o]); }
+                o = ocBase + 3;
+                if (o < oc) { out[(bn * oc + o) * plane + at1] = (E) (c3 + (float32) b[o]); }
+                o = ocBase + 4;
+                if (o < oc) { out[(bn * oc + o) * plane + at1] = (E) (c4 + (float32) b[o]); }
+                o = ocBase + 5;
+                if (o < oc) { out[(bn * oc + o) * plane + at1] = (E) (c5 + (float32) b[o]); }
+                o = ocBase + 6;
+                if (o < oc) { out[(bn * oc + o) * plane + at1] = (E) (c6 + (float32) b[o]); }
+                o = ocBase + 7;
+                if (o < oc) { out[(bn * oc + o) * plane + at1] = (E) (c7 + (float32) b[o]); }
+                o = ocBase + 8;
+                if (o < oc) { out[(bn * oc + o) * plane + at1] = (E) (c8 + (float32) b[o]); }
+                o = ocBase + 9;
+                if (o < oc) { out[(bn * oc + o) * plane + at1] = (E) (c9 + (float32) b[o]); }
+                o = ocBase + 10;
+                if (o < oc) { out[(bn * oc + o) * plane + at1] = (E) (c10 + (float32) b[o]); }
+                o = ocBase + 11;
+                if (o < oc) { out[(bn * oc + o) * plane + at1] = (E) (c11 + (float32) b[o]); }
+                o = ocBase + 12;
+                if (o < oc) { out[(bn * oc + o) * plane + at1] = (E) (c12 + (float32) b[o]); }
+                o = ocBase + 13;
+                if (o < oc) { out[(bn * oc + o) * plane + at1] = (E) (c13 + (float32) b[o]); }
+                o = ocBase + 14;
+                if (o < oc) { out[(bn * oc + o) * plane + at1] = (E) (c14 + (float32) b[o]); }
+                o = ocBase + 15;
+                if (o < oc) { out[(bn * oc + o) * plane + at1] = (E) (c15 + (float32) b[o]); }
             }
         }
     }
 
     @Kernel
-    public static void conv2d<E>(KernelBuffer<E> out, KernelBuffer<E> x, KernelBuffer<E> w, KernelBuffer<E> b,
+    public static void conv2d<E>(@Extent(n * oc * oh * ow) KernelBuffer<E> out, @Extent(n * c * h * wd) KernelBuffer<E> x,
+                                 @Extent(oc * c * kh * kw) KernelBuffer<E> w, @Extent(oc) KernelBuffer<E> b,
                                  uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oc, uint32 kh, uint32 kw,
                                  uint32 oh, uint32 ow, int32 stride, int32 pad) {
         uint32 t = KernelThread.globalIdX();
@@ -236,7 +271,8 @@ public final class Conv {
 
     /** dx[bn][ci][ih][iw] = sum over the outputs whose window covers it of g * w, one lane per input element. */
     @Kernel
-    public static void convBackIn<E>(KernelBuffer<E> dx, KernelBuffer<E> g, KernelBuffer<E> w,
+    public static void convBackIn<E>(@Extent(n * c * h * wd) KernelBuffer<E> dx, @Extent(n * oc * oh * ow) KernelBuffer<E> g,
+                                 @Extent(oc * c * kh * kw) KernelBuffer<E> w,
                                  uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oc, uint32 kh, uint32 kw,
                                  uint32 oh, uint32 ow, int32 stride, int32 pad) {
         uint32 t = KernelThread.globalIdX();
@@ -251,12 +287,12 @@ public final class Conv {
             uint32 a = 0;
             while (a < kh) {
                 int32 yn = (int32) ih + pad - (int32) a;
-                if (yn >= 0 && yn - (yn / stride) * stride == 0 && yn / stride < (int32) oh) {
+                if (yn >= 0 && yn - (yn / stride) * stride == 0 && (uint32) (yn / stride) < oh) {
                     uint32 y = (uint32) (yn / stride);
                     uint32 e = 0;
                     while (e < kw) {
                         int32 xn = (int32) iw + pad - (int32) e;
-                        if (xn >= 0 && xn - (xn / stride) * stride == 0 && xn / stride < (int32) ow) {
+                        if (xn >= 0 && xn - (xn / stride) * stride == 0 && (uint32) (xn / stride) < ow) {
                             uint32 xx = (uint32) (xn / stride);
                             uint32 o = 0;
                             while (o < oc) {
@@ -285,7 +321,8 @@ public final class Conv {
 
     /** part[w * splits + p] = the weight VJP of weight w over the batch slice p of `splits`: one lane per (weight, slice). */
     @Kernel
-    public static void convBackWeightSplit<E>(KernelBuffer<float32> part, KernelBuffer<E> g, KernelBuffer<E> x,
+    public static void convBackWeightSplit<E>(@Extent(oc * c * kh * kw * splits) KernelBuffer<float32> part,
+                                          @Extent(n * oc * oh * ow) KernelBuffer<E> g, @Extent(n * c * h * wd) KernelBuffer<E> x,
                                           uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oc, uint32 kh, uint32 kw,
                                           uint32 oh, uint32 ow, int32 stride, int32 pad, uint32 splits) {
         uint32 lane = KernelThread.globalIdX();
@@ -327,7 +364,8 @@ public final class Conv {
      *  It runs at the target's own width (datacenter-gpus 3.2.1), so a sum is deterministic on each backend and
      *  may round differently between backends of different widths. */
     @Kernel
-    public static void convBackWeight3x3<E>(KernelBuffer<E> dw, KernelBuffer<E> g, KernelBuffer<E> x,
+    public static void convBackWeight3x3<E>(@Extent(oc * c * 9) KernelBuffer<E> dw, @Extent(n * oc * oh * ow) KernelBuffer<E> g,
+                                            @Extent(n * c * h * wd) KernelBuffer<E> x,
                                             uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oc,
                                             uint32 oh, uint32 ow, int32 stride, int32 pad) {
         uint32 wg = Workgroup.x();
@@ -467,7 +505,8 @@ public final class Conv {
 
     /** dw[w] = the sum of its `splits` partials, in slice order. */
     @Kernel
-    public static void convBackWeightSum<E>(KernelBuffer<E> dw, KernelBuffer<float32> part, uint32 weights, uint32 splits) {
+    public static void convBackWeightSum<E>(@Extent(weights) KernelBuffer<E> dw, @Extent(weights * splits) KernelBuffer<float32> part,
+                                            uint32 weights, uint32 splits) {
         uint32 t = KernelThread.globalIdX();
         if (t < weights) {
             float32 acc = 0.0f;

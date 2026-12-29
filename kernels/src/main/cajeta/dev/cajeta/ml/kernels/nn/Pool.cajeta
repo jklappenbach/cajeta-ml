@@ -14,7 +14,8 @@ public final class Pool {
     public Pool() { return; }
 
     @Kernel
-    public static void max2d<E>(KernelBuffer<E> out, KernelBuffer<E> argmax, KernelBuffer<E> x,
+    public static void max2d<E>(@Extent(n * c * oh * ow) KernelBuffer<E> out, @Extent(n * c * oh * ow) KernelBuffer<E> argmax,
+                                @Extent(n * c * h * wd) KernelBuffer<E> x,
                                 uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oh, uint32 ow,
                                 int32 k, int32 stride, int32 pad) {
         uint32 t = KernelThread.globalIdX();
@@ -50,7 +51,7 @@ public final class Pool {
     }
 
     @Kernel
-    public static void avg2d<E>(KernelBuffer<E> out, KernelBuffer<E> x,
+    public static void avg2d<E>(@Extent(n * c * oh * ow) KernelBuffer<E> out, @Extent(n * c * h * wd) KernelBuffer<E> x,
                                 uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oh, uint32 ow,
                                 int32 k, int32 stride, int32 pad) {
         uint32 t = KernelThread.globalIdX();
@@ -81,7 +82,7 @@ public final class Pool {
     }
 
     @Kernel
-    public static void adaptive2d<E>(KernelBuffer<E> out, KernelBuffer<E> x,
+    public static void adaptive2d<E>(@Extent(n * c * oh * ow) KernelBuffer<E> out, @Extent(n * c * h * wd) KernelBuffer<E> x,
                                      uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oh, uint32 ow) {
         uint32 t = KernelThread.globalIdX();
         uint32 total = n * c * oh * ow;
@@ -137,7 +138,8 @@ public final class Pool {
 
     /** Max-pool VJP: one lane per input element summing the cotangents of the windows whose argmax is it. */
     @Kernel
-    public static void maxBack<E>(KernelBuffer<E> dx, KernelBuffer<E> g, KernelBuffer<E> argmax,
+    public static void maxBack<E>(@Extent(n * c * h * wd) KernelBuffer<E> dx, @Extent(n * c * oh * ow) KernelBuffer<E> g,
+                                  @Extent(n * c * oh * ow) KernelBuffer<E> argmax,
                                   uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oh, uint32 ow, int32 k, int32 stride, int32 pad) {
         uint32 t = KernelThread.globalIdX();
         if (t < n * c * h * wd) {
@@ -149,12 +151,12 @@ public final class Pool {
             int32 a = 0;
             while (a < k) {
                 int32 yn = (int32) ih + pad - a;
-                if (yn >= 0 && yn - (yn / stride) * stride == 0 && yn / stride < (int32) oh) {
+                if (yn >= 0 && yn - (yn / stride) * stride == 0 && (uint32) (yn / stride) < oh) {
                     uint32 y = (uint32) (yn / stride);
                     int32 e = 0;
                     while (e < k) {
                         int32 xn = (int32) iw + pad - e;
-                        if (xn >= 0 && xn - (xn / stride) * stride == 0 && xn / stride < (int32) ow) {
+                        if (xn >= 0 && xn - (xn / stride) * stride == 0 && (uint32) (xn / stride) < ow) {
                             uint32 gi = (plane * oh + y) * ow + (uint32) (xn / stride);
                             if ((uint32) ((float32) argmax[gi]) == t) { acc = acc + (float32) g[gi]; }
                         }
@@ -169,7 +171,7 @@ public final class Pool {
 
     /** Average-pool VJP: each covering window hands the input g / (k*k). */
     @Kernel
-    public static void avgBack<E>(KernelBuffer<E> dx, KernelBuffer<E> g,
+    public static void avgBack<E>(@Extent(n * c * h * wd) KernelBuffer<E> dx, @Extent(n * c * oh * ow) KernelBuffer<E> g,
                                   uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oh, uint32 ow, int32 k, int32 stride, int32 pad) {
         uint32 t = KernelThread.globalIdX();
         if (t < n * c * h * wd) {
@@ -181,12 +183,12 @@ public final class Pool {
             int32 a = 0;
             while (a < k) {
                 int32 yn = (int32) ih + pad - a;
-                if (yn >= 0 && yn - (yn / stride) * stride == 0 && yn / stride < (int32) oh) {
+                if (yn >= 0 && yn - (yn / stride) * stride == 0 && (uint32) (yn / stride) < oh) {
                     uint32 y = (uint32) (yn / stride);
                     int32 e = 0;
                     while (e < k) {
                         int32 xn = (int32) iw + pad - e;
-                        if (xn >= 0 && xn - (xn / stride) * stride == 0 && xn / stride < (int32) ow) {
+                        if (xn >= 0 && xn - (xn / stride) * stride == 0 && (uint32) (xn / stride) < ow) {
                             acc = acc + (float32) g[(plane * oh + y) * ow + (uint32) (xn / stride)];
                         }
                         e = e + 1;
@@ -200,7 +202,7 @@ public final class Pool {
 
     /** Adaptive-average VJP: each output window containing the input hands it g / area. */
     @Kernel
-    public static void adaptiveBack<E>(KernelBuffer<E> dx, KernelBuffer<E> g,
+    public static void adaptiveBack<E>(@Extent(n * c * h * wd) KernelBuffer<E> dx, @Extent(n * c * oh * ow) KernelBuffer<E> g,
                                        uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oh, uint32 ow) {
         uint32 t = KernelThread.globalIdX();
         if (t < n * c * h * wd) {
