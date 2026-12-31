@@ -17,7 +17,11 @@ public final class DenseTile16<LA, RB, Epi, E> {
     public DenseTile16() { return; }
 
     @Kernel
-    public static void tile(KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, uint32 m, uint32 n, uint32 k, KernelBuffer<E> aux, Epi p) {
+    @Occupancy(maxThreads = 256)
+    @Grid(x = ((m + 15) / 16) * ((n + 15) / 16) * batch)
+    public static void tile(@Extent(batch * m * n) KernelBuffer<E> c, @Extent(batch * LA.extent(m, k)) KernelBuffer<E> a,
+            @Extent(batch * RB.extent(n, k)) KernelBuffer<E> b, uint32 m, uint32 n, uint32 k, uint32 batch,
+            @Extent(Epi.extent(batch * m * n, n)) KernelBuffer<E> aux, Epi p) {
         Shared<float32> sa = shared float32[256];
         Shared<float32> sb = shared float32[256];
         uint32 t = KernelThread.x();
@@ -73,6 +77,6 @@ public final class DenseTile16<LA, RB, Epi, E> {
         uint32 um = (uint32) m;
         uint32 un = (uint32) n;
         uint32 tiles = ((um + 15) / 16) * ((un + 15) / 16);
-        tile.launch(s, grid: [tiles * (uint32) batch], block: [256])(c, a, b, um, un, (uint32) k, aux, p);
+        tile.launch(s, grid: [tiles * (uint32) batch], block: [256])(c, a, b, um, un, (uint32) k, (uint32) batch, aux, p);
     }
 }

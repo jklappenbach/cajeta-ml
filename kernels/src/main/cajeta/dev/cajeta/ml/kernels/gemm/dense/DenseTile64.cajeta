@@ -29,10 +29,15 @@ public final class DenseTile64<LA, RB, Epi, E> {
 
     @Kernel(targets = {"cpu", "nvptx", "amdgpu"})
     @Occupancy(maxThreads = 256)
-    public static void tile(KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, uint32 m, uint32 n, uint32 k,
+    @Grid(x = ((m + 63) / 64) * ((n + 63) / 64) * outers * heads)
+    public static void tile(@Extent((outers - 1) * cout + (heads - 1) * cin + (m - 1) * crow + (n - 1) * ccol + 1) KernelBuffer<E> c,
+                            @Extent((outers - 1) * aout + (heads - 1) * ain + (m - 1) * arow + (k - 1) * acol + 1) KernelBuffer<E> a,
+                            @Extent((outers - 1) * bout + (heads - 1) * bin + (k - 1) * brow + (n - 1) * bcol + 1) KernelBuffer<E> b,
+                            uint32 m, uint32 n, uint32 k, uint32 outers,
                             uint32 heads, uint32 aout, uint32 ain, uint32 arow, uint32 acol,
                             uint32 bout, uint32 bin, uint32 brow, uint32 bcol,
-                            uint32 cout, uint32 cin, uint32 crow, uint32 ccol, KernelBuffer<E> aux, Epi p) {
+                            uint32 cout, uint32 cin, uint32 crow, uint32 ccol,
+                            @Extent(Epi.extent((outers - 1) * cout + (heads - 1) * cin + (m - 1) * crow + (n - 1) * ccol + 1, n)) KernelBuffer<E> aux, Epi p) {
         Shared<float32> sa = shared float32[1088];
         Shared<float32> sb = shared float32[1088];
         uint32 t = KernelThread.x();
@@ -165,7 +170,7 @@ public final class DenseTile64<LA, RB, Epi, E> {
         uint32 um = (uint32) m;
         uint32 un = (uint32) n;
         uint32 tiles = ((um + 63) / 64) * ((un + 63) / 64);
-        tile.launch(s, grid: [tiles * (uint32) batch], block: [256])(c, a, b, um, un, (uint32) k, (uint32) heads,
+        tile.launch(s, grid: [tiles * (uint32) batch], block: [256])(c, a, b, um, un, (uint32) k, (uint32) (batch / heads), (uint32) heads,
             (uint32) sa[0], (uint32) sa[1], (uint32) sa[2], (uint32) sa[3], (uint32) sb[0], (uint32) sb[1], (uint32) sb[2], (uint32) sb[3],
             (uint32) sc[0], (uint32) sc[1], (uint32) sc[2], (uint32) sc[3], aux, p);
     }

@@ -10,7 +10,8 @@ public final class DenseJoin<Epi, E> {
     public DenseJoin() { return; }
 
     @Kernel
-    public static void join(KernelBuffer<E> c, KernelBuffer<E> parts, uint32 mn, uint32 n, uint32 splits, KernelBuffer<E> aux, Epi p) {
+    public static void join(@Extent(mn) KernelBuffer<E> c, @Extent(splits * mn) KernelBuffer<E> parts, uint32 mn, uint32 n, uint32 splits,
+            @Extent(Epi.extent(mn, n)) KernelBuffer<E> aux, Epi p) {
         uint32 t = KernelThread.globalIdX();
         if (t < mn) {
             float32 acc = 0.0f;
@@ -20,7 +21,9 @@ public final class DenseJoin<Epi, E> {
                 pl = pl + 1;
             }
             float32 column = 0.0f;
-            if (Epi.columns() == 1) { column = (float32) aux[t % n]; }
+            if (Epi.columns() == 1) {
+                if (n > 0) { column = (float32) aux[t % n]; }
+            }
             float32 cell = 0.0f;
             if (Epi.cells() == 1) { cell = (float32) aux[t]; }
             c[t] = (E) p.apply(acc, column, cell);
