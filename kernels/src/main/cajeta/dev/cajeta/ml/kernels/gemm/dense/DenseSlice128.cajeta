@@ -3,6 +3,8 @@ package dev.cajeta.ml.kernels.gemm.dense;
 import cajeta.lang.Math;
 import cajeta.lang.String;
 import cajeta.xpu.Barrier;
+import cajeta.xpu.Extent;
+import cajeta.xpu.Grid;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.KernelThread;
@@ -22,7 +24,9 @@ public final class DenseSlice128<LA, RB, E> {
 
     @Kernel(targets = {"cpu", "nvptx", "amdgpu"})
     @Occupancy(maxThreads = 256, minResident = 2)
-    public static void tile(KernelBuffer<E> c, KernelBuffer<E> a, KernelBuffer<E> b, uint32 m, uint32 n, uint32 k, uint32 kChunk) {
+    @Grid(x = ((m + 127) / 128) * ((n + 127) / 128) * used)
+    public static void tile(@Extent(used * m * n) KernelBuffer<E> c, @Extent(LA.extent(m, k)) KernelBuffer<E> a, @Extent(RB.extent(n, k)) KernelBuffer<E> b,
+            uint32 m, uint32 n, uint32 k, uint32 kChunk, uint32 used) {
         Shared<float32> sa = shared float32[2112];
         Shared<float32> sb = shared float32[2112];
         uint32 t = KernelThread.x();
@@ -104,7 +108,7 @@ public final class DenseSlice128<LA, RB, E> {
         float32 c75 = 0.0f;
         float32 c76 = 0.0f;
         float32 c77 = 0.0f;
-        boolean wide = m0 + 128 <= m && n0 + 128 <= n && LA.aligned(m, k) && RB.aligned(n, k);
+        boolean wide = kBeg < kEnd && m0 + 128 <= m && n0 + 128 <= n && LA.aligned(m, k) && RB.aligned(n, k);
         uint32 kFull = kBeg;
         if (wide) { kFull = kBeg + ((kEnd - kBeg) / 16) * 16; }
         uint32 k0 = kBeg;
@@ -1711,6 +1715,6 @@ public final class DenseSlice128<LA, RB, E> {
         uint32 um = (uint32) m;
         uint32 un = (uint32) n;
         uint32 tiles = ((um + 127) / 128) * ((un + 127) / 128);
-        tile.launch(s, grid: [tiles * used], block: [256])(parts, a, b, um, un, (uint32) k, chunk);
+        tile.launch(s, grid: [tiles * used], block: [256])(parts, a, b, um, un, (uint32) k, chunk, used);
     }
 }
