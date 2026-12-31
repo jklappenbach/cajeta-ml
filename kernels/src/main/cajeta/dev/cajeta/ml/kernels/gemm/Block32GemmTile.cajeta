@@ -45,10 +45,7 @@ public final class Block32GemmTile<P, uint32 TM, uint32 TN, uint32 WM, uint32 WN
             && rows > 0L && outDim > 0L && cols > 0L;
     }
 
-    /** Bytes the weight buffer holds past its last row: a block's staging reads 32 bytes. */
-    public int64 tailBytes() { return 32L; }
-
-    /** `y[token * outDim + row]` set (or added to) from `packed` ({@link Block32GemvWave#pack}'s layout plus {@link #tailBytes}) and `xp` (q8_K rows, a scale per block); with `splits > 1` each workgroup writes its partial tile to `part`. Queued on `s`. */
+    /** `y[token * outDim + row]` set (or added to) from `packed` ({@link Block32GemvWave#pack}'s layout) and `xp` (q8_K rows, a scale per block); with `splits > 1` each workgroup writes its partial tile to `part`. Queued on `s`. */
     public void runOn(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> packed,
             KernelBuffer<int8> xp, int64 rows, int64 outDim, int64 cols,
             KernelBuffer<float32> part, int64 splits, uint32 accum) {
@@ -92,6 +89,21 @@ public final class Block32GemmTile<P, uint32 TM, uint32 TN, uint32 WM, uint32 WN
         if (off == 0) { return w[0]; }
         int32 top = 0 - 2139062144;
         return ((w[0] | top) - off * 16843009) ^ top;
+    }
+
+    /** A block's words 4 .. 7 from `at`, sixteen bytes into it: those the block holds, zero for the rest. */
+    @Device
+    static Vector<int32,4> upper(KernelBuffer<int8> packed, int64 at) {
+        int64 words = ((int64) (P.planeBytes() + 4 * P.quads()) - 16L) / 4L;
+        if (words >= 4L) { return packed.vload<16>(at, align: 4).asWords(); }
+        Vector<int32,4> out = heap Vector<int32,4>(0, 0, 0, 0);
+        for (int64 q = Unroll.from(0L); q < 4L; q = q + 1L) {
+            if (q < words) {
+                Vector<int32,1> w = packed.vload<4>(at + 4L * q, align: 4).asWords();
+                out[q] = w[0];
+            }
+        }
+        return out;
     }
 
     /** Value words `j .. j + 3` (of eight) of a block whose raw words are `a`, `b`: the piece's unpack less `fileOffset()`. */
@@ -169,9 +181,9 @@ public final class Block32GemmTile<P, uint32 TM, uint32 TN, uint32 WM, uint32 WN
         Vector<int32,4> pa3 = xp.vload<16>(aSrc0 + xrP + xrP + xrP).asWords();
         int64 bS0 = sRo + 2L * bs * (int64) sH;
         Vector<int32,4> pl0 = packed.vload<16>(bS0, align: 4).asWords();
-        Vector<int32,4> pl1 = packed.vload<16>(bS0 + 16L, align: 4).asWords();
+        Vector<int32,4> pl1 = Block32GemmTile.upper(packed, bS0 + 16L);
         Vector<int32,4> ph0 = packed.vload<16>(bS0 + bs, align: 4).asWords();
-        Vector<int32,4> ph1 = packed.vload<16>(bS0 + bs + 16L, align: 4).asWords();
+        Vector<int32,4> ph1 = Block32GemmTile.upper(packed, bS0 + bs + 16L);
         Vector<int32,1> px = xp.vload<4>(sXb + 288L).asWords();
 
         uint32 nh = (uint32) nbs * 2;
@@ -218,9 +230,9 @@ public final class Block32GemmTile<P, uint32 TM, uint32 TN, uint32 WM, uint32 WN
                 pa3 = xp.vload<16>(aS).asWords();
                 int64 bS = sRo + (nb * 8L + 4L * (int64) nH + 2L * (int64) sH) * bs;
                 pl0 = packed.vload<16>(bS, align: 4).asWords();
-                pl1 = packed.vload<16>(bS + 16L, align: 4).asWords();
+                pl1 = Block32GemmTile.upper(packed, bS + 16L);
                 ph0 = packed.vload<16>(bS + bs, align: 4).asWords();
-                ph1 = packed.vload<16>(bS + bs + 16L, align: 4).asWords();
+                ph1 = Block32GemmTile.upper(packed, bS + bs + 16L);
                 if (sH == 1 && nH == 0) {
                     px = xp.vload<4>(sXb + nb * 320L + 288L).asWords();
                 }

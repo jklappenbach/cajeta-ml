@@ -87,7 +87,7 @@ public final class Block32Gemm<P> implements QuantGemm {
     /** `cols` raised to whole 256s: a GPU's members read whole q8_K blocks, so its loaded rows end in zero blocks. */
     int64 whole(int64 cols) { return (cols + 255L) / 256L * 256L; }
 
-    /** The weight on the device in this device's packing, from `rows` rows of `cols / 32` file blocks at `file[off ..)`; on a GPU each row padded to whole 256s, with the tile's tail bytes. */
+    /** The weight on the device in this device's packing, from `rows` rows of `cols / 32` file blocks at `file[off ..)`; on a GPU each row padded to whole 256s. */
     public #KernelBuffer<int8> load(int8[] file, int64 off, int64 rows, int64 cols) {
         int64 nb = cols / 32L;
         if (this.byRows()) {
@@ -100,7 +100,7 @@ public final class Block32Gemm<P> implements QuantGemm {
         }
         Block32GemvWave<P, 1> lay = heap Block32GemvWave<P, 1>();
         int64 np = this.whole(cols) / 32L;
-        int64 n = rows * lay.rowBytes(np) + 32L;
+        int64 n = rows * lay.rowBytes(np);
         int8[] split #= heap int8[n];
         if (np == nb) {
             lay.pack(file, off, rows, nb, split, 0L);
