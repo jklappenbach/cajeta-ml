@@ -7,25 +7,11 @@ import cajeta.xpu.KernelStream;
 import cajeta.xpu.KernelThread;
 import cajeta.xpu.Vector;
 import cajeta.xpu.Wave;
+import dev.cajeta.ml.kernels.quant.Q4kBlock;
 
 /** llm's Q6_K decode mat-vecs on the split layout {@link BlockGemm} keeps Q6_K in on a GPU (row prefix of word-aligned scales, 208-byte blocks), plain and prefetching (kernel-patterns 9g.2.4). */
 public final class Q6SplitGemv {
     public Q6SplitGemv() { return; }
-
-    /** A half's bits as float32 without a branch, as llm's `GgufFile.halfBitsToF32Branchless`. */
-    @Device
-    static float32 halfBits(int32 h) {
-        int32 sgn = (h >> 15) << 31;
-        int32 exp = (h >> 10) & 31;
-        int32 man = h & 1023;
-        int32 norm = sgn | ((exp + 112) << 23) | (man << 13);
-        int32 inf = sgn | (255 << 23) | (man << 13);
-        int32 sub = Cajeta.f32ToBits((float32) man * 5.9604644775390625e-8f) | sgn;
-        int32 m0 = (exp - 1) >> 31;
-        int32 m31 = (30 - exp) >> 31;
-        int32 mn = (m0 | m31) ^ (0 - 1);
-        return Cajeta.bitsToF32((norm & mn) | (inf & m31) | (sub & m0));
-    }
 
     @Device
     static float32 scaleAt(KernelBuffer<int8> scales, int64 idx) {
@@ -34,7 +20,7 @@ public final class Q6SplitGemv {
         int32 w = ((int32) dh[0] & 255) | (((int32) dh[1] & 255) << 8)
             | (((int32) dh[2] & 255) << 16) | (((int32) dh[3] & 255) << 24);
         int32 sh = (int32) (so & 2L) * 8;
-        return Q6SplitGemv.halfBits((w >> sh) & 65535);
+        return Q4kBlock.halfBranchless((w >> sh) & 65535);
     }
 
     @Kernel(targets = {"gpu"})
@@ -609,7 +595,7 @@ public final class Q6SplitGemv {
     @Device
     static float32 halfOfWord(int32 w, int64 so) {
         int32 sh = (int32) (so & 2L) * 8;
-        return Q6SplitGemv.halfBits((w >> sh) & 65535);
+        return Q4kBlock.halfBranchless((w >> sh) & 65535);
     }
 
     static final int64 SLOTS = 4L;

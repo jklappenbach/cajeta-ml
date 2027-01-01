@@ -12,6 +12,7 @@ import cajeta.xpu.Shared;
 import cajeta.xpu.Vector;
 import cajeta.xpu.Wave;
 import cajeta.xpu.Workgroup;
+import dev.cajeta.ml.kernels.quant.Q4kBlock;
 
 /** llm's one-token expert kernels over stacked Q4_K and Q6_K expert banks, the experts chosen on the device: gate, up and the GLU in one launch, and the down projection with the weighted sum added onto a row (kernel-patterns 9h.2.2). */
 public final class MoeId {
@@ -69,9 +70,9 @@ public final class MoeId {
                     + os1[4] + os1[5] + os1[6] + os1[7];
 
                 Vector<int8,16> hv = packedG.vload<16>((int64) ro);
-                float32 d = Q6SplitGemv.halfBits(((int32) hv[0] & 255)
+                float32 d = Q4kBlock.halfBranchless(((int32) hv[0] & 255)
                     | (((int32) hv[1] & 255) << 8));
-                float32 dmin = Q6SplitGemv.halfBits(((int32) hv[2] & 255)
+                float32 dmin = Q4kBlock.halfBranchless(((int32) hv[2] & 255)
                     | (((int32) hv[3] & 255) << 8));
                 Vector<int32,4> hvw = hv.asWords();
                 int32 hvsA = (hvw[1] >> sh0) & 255;
@@ -106,9 +107,9 @@ public final class MoeId {
                             - dmin * xs * (float32) dmins;
 
                 Vector<int8,16> hvU = packedU.vload<16>((int64) ro);
-                float32 dU = Q6SplitGemv.halfBits(((int32) hvU[0] & 255)
+                float32 dU = Q4kBlock.halfBranchless(((int32) hvU[0] & 255)
                     | (((int32) hvU[1] & 255) << 8));
-                float32 dminU = Q6SplitGemv.halfBits(((int32) hvU[2] & 255)
+                float32 dminU = Q4kBlock.halfBranchless(((int32) hvU[2] & 255)
                     | (((int32) hvU[3] & 255) << 8));
                 Vector<int32,4> hvUw = hvU.asWords();
                 int32 hvUsA = (hvUw[1] >> sh0) & 255;
@@ -202,9 +203,9 @@ public final class MoeId {
                 uint32 rw = ro + (uint32) (32 * g);
 
                 Vector<int8,16> hv = packed.vload<16>((int64) ro);
-                float32 d = Q6SplitGemv.halfBits(((int32) hv[0] & 255)
+                float32 d = Q4kBlock.halfBranchless(((int32) hv[0] & 255)
                     | (((int32) hv[1] & 255) << 8));
-                float32 dmin = Q6SplitGemv.halfBits(((int32) hv[2] & 255)
+                float32 dmin = Q4kBlock.halfBranchless(((int32) hv[2] & 255)
                     | (((int32) hv[3] & 255) << 8));
                 Vector<int32,4> hvw = hv.asWords();
                 int32 hvsA = (hvw[1] >> sh0) & 255;
