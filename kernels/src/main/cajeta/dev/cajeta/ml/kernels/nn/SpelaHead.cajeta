@@ -8,6 +8,7 @@ import cajeta.xpu.Wave;
 import cajeta.xpu.Workgroup;
 import dev.cajeta.ml.kernels.Gemm;
 import dev.cajeta.ml.kernels.Reduce;
+import dev.cajeta.ml.kernels.pattern.Patterns;
 
 /**
  * SPELA's few-class loss head (spela-kernels 4): a layer's output `h` (rows x d) against its
@@ -669,7 +670,7 @@ public final class SpelaHead {
         float32 invRows = 1.0f / (float32) rows;
         uint32 useMask = 0;
         if (mask != null) {
-            Reduce.segments<float32>(cb, mask, rows, 1L, Reduce.SUM);
+            Patterns.sum(s, cb, mask, rows, 1L);
             useMask = 1;
         }
         if (mode == 1) {
@@ -678,7 +679,7 @@ public final class SpelaHead {
             } else {
                 headCosine.launch(s, grid: [groups], block: [256])(dh, lb, h, v, labels, h, cb, ur, ud, useMask, invRows, eps);
             }
-            Reduce.segments<float32>(loss, lb, rows, 1L, Reduce.SUM);
+            Patterns.sum(s, loss, lb, rows, 1L);
             return;
         }
         headNorm.launch(s, grid: [groups], block: [256])(ib, mb, sb, qb, h, ur, ud, eps);
@@ -715,6 +716,6 @@ public final class SpelaHead {
         }
         uint32 total = ur * ud;
         headFinish.launch(s, grid: [(total + 255) / 256], block: [256])(dh, h, ab, qb, ib, ur, ud, uscale);
-        Reduce.segments<float32>(loss, lb, rows, 1L, Reduce.SUM);
+        Patterns.sum(s, loss, lb, rows, 1L);
     }
 }
