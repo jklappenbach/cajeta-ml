@@ -5539,18 +5539,6 @@ public final class Gemm {
         }
     }
 
-    /** Lane i sums the S slices of `parts` at i in split order into c[i]. */
-    @Kernel
-    public static void splitFixup(KernelBuffer<float32> c, KernelBuffer<float32> parts, uint32 mn, uint32 splits) {
-        uint32 i = KernelThread.globalIdX();
-        if (i < mn) {
-            float32 acc = 0.0f;
-            uint32 s = 0;
-            while (s < splits) { acc = acc + parts[s * mn + i]; s = s + 1; }
-            c[i] = acc;
-        }
-    }
-
     /** The f16 GEMM split S ways over K (S in 1, 2, 4, 8), fixed up in split order; synced, since it drops device temporaries. */
     public static void splitKF16(KernelBuffer<float32> c, KernelBuffer<float16> a, KernelBuffer<float16> b,
                                  int64 m, int64 n, int64 k, int64 splits) {
@@ -5565,7 +5553,7 @@ public final class Gemm {
         else if (splits == 4L) { split4.launch(s, grid: [tiles * 4], block: [64])(parts, a, b, um, un, uk); }
         else { split8.launch(s, grid: [tiles * 8], block: [64])(parts, a, b, um, un, uk); }
         uint32 mn = (uint32) (m * n);
-        splitFixup.launch(s, grid: [(mn + 255) / 256], block: [256])(c, parts, mn, (uint32) splits);
+        gemmSplitJoin.launch(s, grid: [(mn + 255) / 256], block: [256])(c, parts, mn, (uint32) splits);
         s.sync();
     }
 
