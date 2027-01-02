@@ -51,8 +51,19 @@ public final class TileFamily<S extends TileShape> {
 
     public String name() { return this.name; }
 
-    /** Tell `l` each choice this family settles; the family borrows it. */
-    public void onChoice(^TileChoiceListener l) { this.listener = l; }
+    /** Tell `l` each choice this family remembers now, as cached, and each it settles after; the family borrows it. */
+    public void onChoice(^TileChoiceListener l) {
+        this.listener = l;
+        if (l == null) { return; }
+        int32 m = 0;
+        while (m < this.memoN) {
+            if (this.memoIdx[m] >= 0) {
+                String k #= this.list.get(this.memoIdx[m]).kernel();
+                l.chose(this.name, k, this.memoRows[m], this.memoOut[m], this.memoCols[m], 0, true, false);
+            }
+            m = m + 1;
+        }
+    }
 
     /** Drop the remembered choices. */
     public void forget() {

@@ -4,6 +4,7 @@ import cajeta.lang.Cajeta;
 import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
+import cajeta.xpu.ShapeChoice;
 import dev.cajeta.unit.Assert;
 import dev.cajeta.ml.kernels.gemm.BlockGemmRef;
 import dev.cajeta.ml.kernels.gemm.BlockGemm;
@@ -60,6 +61,28 @@ public class Q4kGemmTest {
             pass = pass + 1;
         }
         ValueCheck.credit(m);
+    }
+
+    /** A choice `kernelFor` settled before the listener was registered is told to it, so a run on the cooperative tile is held to that tile's bound. */
+    @Test
+    public void aChoiceSettledBeforeTheListenerIsToldToIt() {
+        String coop = "BlockGemmCoopTile_dev_cajeta_ml_kernels_quant_Q4kBlock_128_128_64_32_64_coopTile";
+        if (!Device.kernelUsable(coop)) {
+            DeviceSkip.noKernel(coop, "kernel-patterns 10.2.6.3");
+            return;
+        }
+        ShapeChoice.setShapeOverride("blockGemmTile", coop);
+        BlockGemm<Q4kBlock> op = heap BlockGemm<Q4kBlock>();
+        String kernel #= op.kernelFor(128L, 256L, 512L);
+        ShapeChoice.clearShapeOverride("blockGemmTile");
+        ChosenBound bound = heap ChosenBound();
+        op.onChoice(bound);
+        Assert.equals(coop, kernel);
+        Assert.isTrue(bound.coop);
+        ChosenBound fresh = heap ChosenBound();
+        BlockGemm<Q4kBlock> unsettled = heap BlockGemm<Q4kBlock>();
+        unsettled.onChoice(fresh);
+        Assert.isFalse(fresh.coop);
     }
 
     @Test
