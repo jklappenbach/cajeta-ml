@@ -117,7 +117,10 @@ public class LayerFixture {
     KernelBuffer<float32> dSgv;
 
     /** Q4_K bytes for `rows` by `cols` with small scales, and the matrix they decode to in `into`. */
-    static #int8[] q4k(int64 rows, int64 cols, int64 seed, float64[] into) {
+    static #int8[] q4k(int64 rows, int64 cols, int64 seed, float64[] into) { return LayerFixture.q4kAt(rows, cols, seed, into, 0); }
+
+    /** {@link #q4k} with every block's scales halved `halvings` times: the gate and up of a layer whose inner activation stays inside float16's range. */
+    static #int8[] q4kAt(int64 rows, int64 cols, int64 seed, float64[] into, int32 halvings) {
         int64 bpr = cols / 256L;
         int64 blocks = rows * bpr;
         int8[] raw #= heap int8[blocks * 144L];
@@ -130,8 +133,8 @@ public class LayerFixture {
         }
         int64 b = 0L;
         while (b < blocks) {
-            raw[b * 144L + 1L] = (int8) (24 + (int32) (b % 3L));
-            raw[b * 144L + 3L] = (int8) (20 + (int32) (b % 2L));
+            raw[b * 144L + 1L] = (int8) (24 - 4 * halvings + (int32) (b % 3L));
+            raw[b * 144L + 3L] = (int8) (20 - 4 * halvings + (int32) (b % 2L));
             b = b + 1L;
         }
         int64 r = 0L;
@@ -465,8 +468,8 @@ public class LayerFixture {
         this.fk #= LayerFixture.q4k(this.kvd, LayerFixture.H, 202L, this.wk);
         this.fv #= LayerFixture.q4k(this.kvd, LayerFixture.H, 303L, this.wv);
         this.fo #= LayerFixture.q4k(LayerFixture.H, this.qd, 404L, this.wo);
-        this.fg #= LayerFixture.q4k(LayerFixture.F, LayerFixture.H, 505L, this.wg);
-        this.fu #= LayerFixture.q4k(LayerFixture.F, LayerFixture.H, 606L, this.wu);
+        this.fg #= LayerFixture.q4kAt(LayerFixture.F, LayerFixture.H, 505L, this.wg, 1);
+        this.fu #= LayerFixture.q4kAt(LayerFixture.F, LayerFixture.H, 606L, this.wu, 1);
         this.fd #= LayerFixture.q4k(LayerFixture.H, LayerFixture.F, 707L, this.wd);
         this.q #= Weight.blocks<Q4kBlock, O>(this.fq, 0L, this.qd, LayerFixture.H);
         this.k #= Weight.blocks<Q4kBlock, O>(this.fk, 0L, this.kvd, LayerFixture.H);
@@ -487,8 +490,8 @@ public class LayerFixture {
         this.fk #= LayerFixture.q4k(this.kvd, LayerFixture.H, 202L, this.wk);
         if (v6) { this.fv #= LayerFixture.q6k(this.kvd, LayerFixture.H, 303L, this.wv); } else { this.fv #= LayerFixture.q4k(this.kvd, LayerFixture.H, 303L, this.wv); }
         this.fo #= LayerFixture.q4k(LayerFixture.H, this.qd, 404L, this.wo);
-        this.fg #= LayerFixture.q4k(LayerFixture.F, LayerFixture.H, 505L, this.wg);
-        this.fu #= LayerFixture.q4k(LayerFixture.F, LayerFixture.H, 606L, this.wu);
+        this.fg #= LayerFixture.q4kAt(LayerFixture.F, LayerFixture.H, 505L, this.wg, 1);
+        this.fu #= LayerFixture.q4kAt(LayerFixture.F, LayerFixture.H, 606L, this.wu, 1);
         if (d6) { this.fd #= LayerFixture.q6k(LayerFixture.H, LayerFixture.F, 707L, this.wd); } else { this.fd #= LayerFixture.q4k(LayerFixture.H, LayerFixture.F, 707L, this.wd); }
         this.q #= Weight.blocks<Q4kBlock, O>(this.fq, 0L, this.qd, LayerFixture.H);
         this.k #= Weight.blocks<Q4kBlock, O>(this.fk, 0L, this.kvd, LayerFixture.H);

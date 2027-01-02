@@ -6,6 +6,7 @@ import cajeta.lang.System;
 import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
+import cajeta.xpu.ShapeChoice;
 import cajeta.xpu.XpuLaunchException;
 import dev.cajeta.unit.Assert;
 import dev.cajeta.ml.kernels.pattern.At;
@@ -408,6 +409,38 @@ public class PatternLayerTest {
         LayerPlan pm #= Patterns.decoderLayer<Free>(d);
         PatternLayerTest.check(d, pm, mix, prefill, tab, inv, PatternLayerTest.F16_PREFILL);
         PatternLayerTest.check(d, pm, mix, decode, tab, inv, 0.005);
+        ValueCheck.credit(m);
+    }
+
+    /** Spec 15.3.14: under Free a layer whose projections all run the cooperative float16 tile equals the host, its activations inside float16's range. */
+    @Test
+    public void underFreeTheCooperativeTileEqualsTheHost() {
+        String coop = "BlockGemmCoopTile_dev_cajeta_ml_kernels_quant_Q4kBlock_128_128_64_32_64_coopTile";
+        if (!Device.kernelUsable(coop)) {
+            DeviceSkip.noKernel(coop, "kernel-patterns 10.2.6.3.2");
+            return;
+        }
+        int64[] m #= ValueCheck.mark();
+        float32[] inv #= PatternLayerTest.inverse(10000.0);
+        KernelBuffer<float32> ib #= LayerFixture.on(inv);
+        Rotary rot #= Rotary.of(ib);
+        int32[] tab #= PatternAttentionTest.pageTable(2);
+        At prefill #= At.from(2, 100, 37);
+        At decode #= At.from(2, 250, 1);
+        Decoder d #= PatternLayerTest.llama(2, rot);
+        LayerFixture fast #= heap LayerFixture(2);
+        fast.blocks<Free>();
+        LayerPlan pf #= Patterns.decoderLayer<Free>(d);
+        ShapeChoice.setShapeOverride("blockGemmTile", coop);
+        float32[] x0 #= PatternPrepTest.rows((int64) prefill.rows * LayerFixture.H, 4321L, 1.0f);
+        float16[] gk #= PatternAttentionTest.plane(LayerFixture.HD, 0L);
+        float16[] gv #= PatternAttentionTest.plane(LayerFixture.HD, 999L);
+        float32[] settled #= PatternLayerTest.run(pf, fast, prefill, tab, x0, gk, gv);
+        ShapeChoice.clearShapeOverride("blockGemmTile");
+        String st #= pf.steps();
+        Assert.isTrue(st.contains("\nq\t" + coop) && st.contains("\ngate\t" + coop) && st.contains("\ndown\t" + coop));
+        PatternLayerTest.check(d, pf, fast, prefill, tab, inv, 0.05);
+        PatternLayerTest.check(d, pf, fast, decode, tab, inv, 0.05);
         ValueCheck.credit(m);
     }
 
